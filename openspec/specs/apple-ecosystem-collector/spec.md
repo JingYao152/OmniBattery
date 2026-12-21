@@ -29,3 +29,17 @@
 #### Scenario: 首次安装启动全流程不弹出系统蓝牙隐私授权框
 - **WHEN** 用户首次安装并启动 `OmniBattery`（`enableL1ContinuityBLE == false`）
 - **THEN** 应用通过 L0 通道读取已连接的 AirPods 与蓝牙键鼠电量，且不初始化 `CBCentralManager`、不触发 macOS 蓝牙 TCC 弹窗
+
+### Requirement: `usbmuxd` 单设备查询硬超时与防抖触发隔离
+`idevice_worker` 在通过 `/var/run/usbmuxd` 枚举并连接每台 iOS / iPadOS 设备时 MUST 施加单设备 `<= 4` 秒异步超时与 `5` 秒手动刷新防抖窗口；当某台无线配对设备已离开当前局域网或尚未完成首次有线信任时，MUST 在超时后静默跳过并保留其余在线设备快照。
+
+#### Scenario: 局域网离线 Wi-Fi iPhone 不阻塞其他在线 Apple 设备电量刷新
+- **WHEN** `usbmuxd` 列表中同时存在一台已离开局域网的旧配对 iPhone 与一台当前在线的 iPad
+- **THEN** 离线 iPhone 在 `4` 秒超时内静默降级跳过，在线 iPad 的最新电量仍正常写入 `UnifiedSnapshot`
+
+### Requirement: 系统睡眠暂停轮询与唤醒即时重采
+`BatteryDashboardStore` MUST 监听 `NSWorkspace` 睡眠与唤醒通知：在 Mac 进入系统睡眠期间暂停周期性采集定时器以保持零无效唤醒开销，并在系统唤醒后自动触发一次全通道刷新。
+
+#### Scenario: Mac 从睡眠唤醒后自动刷新全部在线设备快照
+- **WHEN** 系统广播 `NSWorkspace.didWakeNotification`
+- **THEN** `BatteryDashboardStore` 在唤醒后自动执行一次 `refreshNow(userInitiated: false)` 并更新共享快照

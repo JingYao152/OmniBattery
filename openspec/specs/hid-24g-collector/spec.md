@@ -29,3 +29,10 @@ HID 枚举与打开层 MUST 严格过滤 `usage_page >= 0xFF00` 的厂商自定�
 #### Scenario: VGN 无线鼠标静置进入浅休眠时保持最后有效电量
 - **WHEN** `0x3554:0xF503` 鼠标前一次在线读数为 `84%`（`4030 mV`），随后静置超过 10 秒使状态查询返回浅休眠
 - **THEN** 设备快照保持 `capacityPct = 84`、`voltageMv = 4030`，同时将 `presence` 更新为 `asleep`
+
+### Requirement: 未知 2.4G 接收器 30 秒开关机特征差分扫描
+`hub-core-fork` MUST 提供 `UnknownDeviceInspector` 状态机，在 30 秒窗口内仅监听目标接收器 `>= 0xFF00` 厂商集合的上电输入帧与非零 Feature Report，提取落在 `1..=100`（或可配置比例尺）范围内的候选电量字节偏移并持久化为本地读取规则。
+
+#### Scenario: 扫描窗口内捕获设备上电电量字节并生成候选列表
+- **WHEN** 用户对未知接收器（如 `0x1A2C:0x7FFF` 的 `0xFF01:0x0001` 集合）启动 30 秒扫描并拨动设备电源开关触发上电帧 `[0x04, 0x01, 0x4B, 0x00]`
+- **THEN** `UnknownDeviceInspector` 识别出偏移 `2` 处的候选值 `75%` 并返回供用户确认绑定
