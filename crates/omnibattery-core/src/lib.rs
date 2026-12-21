@@ -535,9 +535,14 @@ fn run_regular_hid_poll_cycle(
             .is_some_and(|c| c.last_reading.is_some());
         let custom_profile = (!is_builtin).then(|| custom_rule.map(|r| &r.profile)).flatten();
 
-        if let Some((driver_id, outcome)) = registry.poll_device(hid, dev, custom_profile, ever_read)
+        if let Some((driver_id, report)) =
+            registry.poll_device_with_diagnostics(hid, dev, custom_profile, ever_read)
         {
-            cached_readings.entry(key.clone()).or_default().apply(outcome);
+            let outcome = report.outcome;
+            cached_readings
+                .entry(key.clone())
+                .or_default()
+                .apply_report(report);
             if let PollOutcome::Online(reading) = outcome {
                 let now_ms = unix_now_ms();
                 reading_timestamps.insert(key.clone(), now_ms / 1000);
@@ -862,6 +867,7 @@ pub fn build_hid_snapshots_with_custom_rules(
                     last_updated_unix,
                     is_stale: !cached.is_online,
                     has_known_reading: true,
+                    conflict_process: cached.conflict_process.clone(),
                 });
             }
             None if cached.is_online && cached.is_asleep => {
@@ -880,6 +886,26 @@ pub fn build_hid_snapshots_with_custom_rules(
                     last_updated_unix: now_unix,
                     is_stale: false,
                     has_known_reading: false,
+                    conflict_process: cached.conflict_process.clone(),
+                });
+            }
+            None if cached.conflict_process.is_some() => {
+                out.push(UnifiedDeviceSnapshot {
+                    id: key,
+                    display_name,
+                    category,
+                    transport,
+                    source_driver,
+                    capacity_pct: 0,
+                    voltage_mv: None,
+                    parts: None,
+                    charging_state: ChargingState::Unknown,
+                    charging_confirmed_at_unix: None,
+                    presence: PresenceState::Offline,
+                    last_updated_unix: now_unix,
+                    is_stale: true,
+                    has_known_reading: false,
+                    conflict_process: cached.conflict_process.clone(),
                 });
             }
             None => continue,
@@ -1876,5 +1902,199 @@ mod tests {
             ob_engine_destroy(eng);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injected_vendor_processes_surface_conflict_process_in_snapshot_json() {
+        use hub_core_fork::platform::processes;
+        use hub_core_fork::poller::diagnose_poll_result;
+
+        // Serialize access to the global injected process list inside this test.
+        processes::set_running_processes(Some(vec![
+            "/Applications/lghub.app/Contents/MacOS/lghub_agent".to_string(),
+            "Razer Synapse 3".to_string(),
+            "iCUE".to_string(),
+            "SteelSeries GG".to_string(),
+        ]));
+
+        let devices = group_vendor_only(vec![
+            // Logitech Lightspeed receiver (0x046D) -> matches G Hub (`lghub_agent`)
+            RawCollectionInfo {
+                path: CString::new("logi-ff00").unwrap(),
+                vendor_id: 0x046D,
+                product_id: 0xC547,
+                serial: "logi1".to_string(),
+                product: "PRO X SUPERLIGHT Receiver".to_string(),
+                manufacturer: "Logitech".to_string(),
+                usage_page: 0xFF00,
+                usage: 0x0002,
+                interface: 2,
+            },
+            // Razer HyperSpeed dongle (0x1532) -> matches `Razer Synapse 3`
+            RawCollectionInfo {
+                path: CString::new("razer-ff00").unwrap(),
+                vendor_id: 0x1532,
+                product_id: 0x00B2,
+                serial: "rzr1".to_string(),
+                product: "Razer Viper V2 Pro".to_string(),
+                manufacturer: "Razer".to_string(),
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                interface: 1,
+            },
+            // Corsair receiver (0x1B1C) -> matches `iCUE`
+            RawCollectionInfo {
+                path: CString::new("corsair-ff42").unwrap(),
+                vendor_id: 0x1B1C,
+                product_id: 0x1B7A,
+                serial: "crs1".to_string(),
+                product: "CORSAIR SLIPSTREAM Receiver".to_string(),
+                manufacturer: "Corsair".to_string(),
+                usage_page: 0xFF42,
+                usage: 0x0001,
+                interface: 1,
+            },
+            // SteelSeries receiver (0x1038) -> matches `SteelSeries GG`
+            RawCollectionInfo {
+                path: CString::new("ss-ffc0").unwrap(),
+                vendor_id: 0x1038,
+                product_id: 0x12E0,
+                serial: "ss1".to_string(),
+                product: "Arctis Nova Pro Wireless".to_string(),
+                manufacturer: "SteelSeries".to_string(),
+                usage_page: 0xFFC0,
+                usage: 0x0001,
+                interface: 3,
+            },
+            // Compx VGN receiver (0x3554) -> no matching official conflicting process
+            RawCollectionInfo {
+                path: CString::new("vgn-ff02").unwrap(),
+                vendor_id: 0x3554,
+                product_id: 0xF503,
+                serial: "vgn1".to_string(),
+                product: "VGN Mouse 2.4G Receiver".to_string(),
+                manufacturer: "Compx".to_string(),
+                usage_page: 0xFF02,
+                usage: 0x0002,
+                interface: 1,
+            },
+        ]);
+
+        let mut cached = BTreeMap::new();
+
+        // 1) Logitech has a cached reading, then times out -> preserves 78% + Asleep + lghub_agent.
+        let mut logi = CachedDeviceReading::default();
+        logi.apply_report(diagnose_poll_result(
+            Ok(hub_core_fork::Reading::new(78, false)),
+            false,
+            0x046D,
+            Some("hidpp"),
+        ));
+        logi.apply_report(diagnose_poll_result(
+            Err("timeout waiting for battery response".into()),
+            true,
+            0x046D,
+            Some("hidpp"),
+        ));
+        cached.insert("hid:046d:c547:logi1".to_string(), logi);
+
+        // 2) Razer cold-start poll refused/timed out -> Offline placeholder + Razer Synapse 3.
+        let mut razer = CachedDeviceReading::default();
+        razer.apply_report(diagnose_poll_result(
+            Err("Cannot open hid device".into()),
+            false,
+            0x1532,
+            Some("razer"),
+        ));
+        cached.insert("hid:1532:00b2:rzr1".to_string(), razer);
+
+        // 3) Corsair cold-start poll timed out -> Offline placeholder + iCUE.
+        let mut corsair = CachedDeviceReading::default();
+        corsair.apply_report(diagnose_poll_result(
+            Err("timeout waiting for battery response".into()),
+            false,
+            0x1B1C,
+            Some("corsair-nxp"),
+        ));
+        cached.insert("hid:1b1c:1b7a:crs1".to_string(), corsair);
+
+        // 4) SteelSeries cold-start not answering -> Asleep placeholder + SteelSeries GG.
+        let mut steelseries = CachedDeviceReading::default();
+        steelseries.apply_report(diagnose_poll_result(
+            Err("headset is not answering".into()),
+            false,
+            0x1038,
+            Some("tabled"),
+        ));
+        cached.insert("hid:1038:12e0:ss1".to_string(), steelseries);
+
+        // 5) Compx VGN healthy online reading -> no conflict_process field in JSON.
+        let mut vgn = CachedDeviceReading::default();
+        vgn.apply_report(diagnose_poll_result(
+            Ok(hub_core_fork::Reading::new(84, false)),
+            false,
+            0x3554,
+            Some("kysona"),
+        ));
+        cached.insert("hid:3554:f503:vgn1".to_string(), vgn);
+
+        let snapshots = build_hid_snapshots_from_cache(&devices, &cached, 1_797_900_000);
+        processes::set_running_processes(None);
+
+        assert_eq!(snapshots.len(), 5);
+
+        let by_id: BTreeMap<&str, &UnifiedDeviceSnapshot> =
+            snapshots.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let logi_snap = by_id["hid:046d:c547:logi1"];
+        assert_eq!(logi_snap.capacity_pct, 78);
+        assert_eq!(logi_snap.presence, PresenceState::Asleep);
+        assert!(logi_snap.has_known_reading);
+        assert_eq!(logi_snap.conflict_process.as_deref(), Some("lghub_agent"));
+
+        let razer_snap = by_id["hid:1532:00b2:rzr1"];
+        assert_eq!(razer_snap.presence, PresenceState::Offline);
+        assert!(!razer_snap.has_known_reading);
+        assert_eq!(
+            razer_snap.conflict_process.as_deref(),
+            Some("Razer Synapse 3")
+        );
+
+        let corsair_snap = by_id["hid:1b1c:1b7a:crs1"];
+        assert_eq!(corsair_snap.conflict_process.as_deref(), Some("iCUE"));
+
+        let ss_snap = by_id["hid:1038:12e0:ss1"];
+        assert_eq!(ss_snap.presence, PresenceState::Asleep);
+        assert_eq!(ss_snap.conflict_process.as_deref(), Some("SteelSeries GG"));
+
+        let vgn_snap = by_id["hid:3554:f503:vgn1"];
+        assert_eq!(vgn_snap.conflict_process, None);
+        let vgn_json = serde_json::to_string(vgn_snap).unwrap();
+        assert!(!vgn_json.contains("conflictProcess"));
+
+        let logi_json = serde_json::to_string(logi_snap).unwrap();
+        assert!(logi_json.contains("\"conflictProcess\":\"lghub_agent\""));
+
+        // Verify recovery clears conflict_process from JSON.
+        cached
+            .get_mut("hid:046d:c547:logi1")
+            .unwrap()
+            .apply_report(diagnose_poll_result(
+                Ok(hub_core_fork::Reading::new(79, false)),
+                true,
+                0x046D,
+                Some("hidpp"),
+            ));
+        let recovered = build_hid_snapshots_from_cache(&devices, &cached, 1_797_900_030);
+        let logi_recovered = recovered
+            .iter()
+            .find(|s| s.id == "hid:046d:c547:logi1")
+            .unwrap();
+        assert_eq!(logi_recovered.presence, PresenceState::Online);
+        assert_eq!(logi_recovered.capacity_pct, 79);
+        assert_eq!(logi_recovered.conflict_process, None);
+        assert!(!serde_json::to_string(logi_recovered)
+            .unwrap()
+            .contains("conflictProcess"));
     }
 }

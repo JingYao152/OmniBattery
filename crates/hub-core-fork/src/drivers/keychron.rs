@@ -29,9 +29,11 @@ fn vendor_channel(device: &LogicalDevice) -> Option<&Channel> {
 }
 
 /// Parses a Keychron `0x52` feature report reply into a [`Reading`].
+///
+/// Rejects truncated frames, mismatched report IDs, and out-of-range battery percentages (`> 100`).
 pub fn parse_feature_reply(frame: &[u8]) -> Option<Reading> {
-    if frame.len() >= 5 && frame[0] == REPORT_REPLY {
-        let pct = frame[1].min(100);
+    if frame.len() >= 5 && frame[0] == REPORT_REPLY && frame[1] <= 100 {
+        let pct = frame[1];
         let charging = frame[4] != 0;
         Some(Reading::new(pct, charging))
     } else {

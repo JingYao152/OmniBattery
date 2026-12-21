@@ -133,6 +133,11 @@ pub struct UnifiedDeviceSnapshot {
     /// for cold-start light-sleep receiver placeholders awaiting first peripheral wake.
     #[serde(default = "default_true", rename = "hasKnownReading")]
     pub has_known_reading: bool,
+    /// Optional read-only name of a running official vendor driver process (such as `lghub_agent`,
+    /// `Razer Synapse 3`, `iCUE`, or `SteelSeries GG`) detected when the latest 2.4GHz HID poll
+    /// timed out or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_process: Option<String>,
 }
 
 /// Top-level versioned snapshot payload serialized across FFI and written to App Group storage.
@@ -238,6 +243,7 @@ mod tests {
             last_updated_unix: 1_000,
             is_stale: false,
             has_known_reading: true,
+            conflict_process: None,
         }
     }
 
@@ -258,6 +264,21 @@ mod tests {
         let decoded: UnifiedDeviceSnapshot = serde_json::from_str(legacy_json).unwrap();
         assert!(decoded.has_known_reading);
         assert_eq!(decoded.capacity_pct, 84);
+        assert_eq!(decoded.conflict_process, None);
+    }
+
+    #[test]
+    fn conflict_process_is_omitted_when_none_and_roundtrips_when_some() {
+        let mut dev = sample_device("hid:046d:c547", TransportKind::Usb24g, 72);
+        let json_without = serde_json::to_string(&dev).unwrap();
+        assert!(!json_without.contains("conflictProcess"));
+
+        dev.conflict_process = Some("lghub_agent".to_string());
+        let json_with = serde_json::to_string(&dev).unwrap();
+        assert!(json_with.contains("\"conflictProcess\":\"lghub_agent\""));
+
+        let decoded: UnifiedDeviceSnapshot = serde_json::from_str(&json_with).unwrap();
+        assert_eq!(decoded.conflict_process.as_deref(), Some("lghub_agent"));
     }
 
     #[test]

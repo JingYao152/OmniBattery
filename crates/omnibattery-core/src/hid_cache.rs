@@ -128,6 +128,7 @@ impl HidCacheStore {
                     last_reading: Some(entry.reading),
                     is_asleep: true,
                     is_online: false,
+                    conflict_process: None,
                 });
             reading_timestamps
                 .entry(key.clone())

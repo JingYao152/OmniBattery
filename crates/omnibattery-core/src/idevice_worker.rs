@@ -272,6 +272,7 @@ pub fn build_ios_device_snapshot(
         last_updated_unix: now_unix,
         is_stale: false,
         has_known_reading: true,
+        conflict_process: None,
     }
 }
 
@@ -309,6 +310,7 @@ pub fn build_watch_device_snapshot(
         last_updated_unix: now_unix,
         is_stale: false,
         has_known_reading: true,
+        conflict_process: None,
     }
 }
 
