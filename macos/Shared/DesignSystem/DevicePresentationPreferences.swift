@@ -83,7 +83,10 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
                 return false
             }
         case .lowBattery:
-            return device.presence != .offline && device.chargingState != .charging && device.capacityPct <= 20
+            return device.hasKnownReading
+                && device.presence != .offline
+                && device.chargingState != .charging
+                && device.capacityPct <= 20
         }
     }
 }

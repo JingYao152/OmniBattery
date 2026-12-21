@@ -79,7 +79,10 @@ struct MenuBarPopoverView: View {
 
     private var lowBatteryCount: Int {
         visibleDevices.filter {
-            $0.presence != .offline && $0.chargingState != .charging && $0.capacityPct <= 20
+            $0.hasKnownReading
+                && $0.presence != .offline
+                && $0.chargingState != .charging
+                && $0.capacityPct <= 20
         }.count
     }
 
@@ -236,9 +239,11 @@ struct MenuBarPopoverView: View {
                                     .font(.system(size: 7.5, weight: .semibold))
                                     .foregroundStyle(Color.accentColor)
                             }
-                            Text("\(dev.capacityPct)%")
+                            Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
                                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
+                                .contentTransition(.numericText())
+                                .foregroundStyle(dev.hasKnownReading ? .primary : .secondary)
                         }
                         Text(resolvedName)
                             .font(.system(size: 10))

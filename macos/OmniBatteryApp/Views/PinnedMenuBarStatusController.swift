@@ -51,7 +51,10 @@ final class PinnedMenuBarStatusController: NSObject {
         if let button = item.button {
             button.attributedTitle = buildAttributedTitle(for: pinnedDevices, preferences: preferences)
             let summary = pinnedDevices
-                .map { "\(preferences.resolvedName(for: $0)) \($0.capacityPct)%" }
+                .map { dev in
+                    let readout = dev.hasKnownReading ? "\(dev.capacityPct)%" : "—"
+                    return "\(preferences.resolvedName(for: dev)) \(readout)"
+                }
                 .joined(separator: " · ")
             button.toolTip = "OmniBattery 已固定外设：\(summary)"
             button.setAccessibilityLabel("已固定外设电量：\(summary)")
@@ -122,9 +125,9 @@ final class PinnedMenuBarStatusController: NSObject {
                 result.append(NSAttributedString(attachment: attachment))
             }
 
-            let pctText = " \(dev.capacityPct)%"
+            let pctText = dev.hasKnownReading ? " \(dev.capacityPct)%" : " —"
             var textAttributes: [NSAttributedString.Key: Any] = [.font: roundedFont]
-            if dev.presence == .offline || dev.isStale {
+            if !dev.hasKnownReading || dev.presence == .offline || dev.isStale {
                 textAttributes[.foregroundColor] = NSColor.secondaryLabelColor
             } else if dev.chargingState != .charging && dev.capacityPct <= 10 {
                 textAttributes[.foregroundColor] = NSColor.systemRed
@@ -133,7 +136,7 @@ final class PinnedMenuBarStatusController: NSObject {
             }
             result.append(NSAttributedString(string: pctText, attributes: textAttributes))
 
-            if dev.presence != .offline && !dev.isStale && dev.chargingState == .charging,
+            if dev.hasKnownReading && dev.presence != .offline && !dev.isStale && dev.chargingState == .charging,
                let bolt = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "充电中")?
                 .withSymbolConfiguration(boltConfig) {
                 bolt.isTemplate = true
@@ -166,7 +169,8 @@ final class PinnedMenuBarStatusController: NSObject {
         for dev in pinnedDevices {
             let name = preferences.resolvedName(for: dev)
             let status = AppleDesignTokens.statusDescription(for: dev)
-            let info = NSMenuItem(title: "\(name)  \(dev.capacityPct)% · \(status)", action: nil, keyEquivalent: "")
+            let readout = dev.hasKnownReading ? "\(dev.capacityPct)%" : "—"
+            let info = NSMenuItem(title: "\(name)  \(readout) · \(status)", action: nil, keyEquivalent: "")
             info.isEnabled = false
             menu.addItem(info)
 

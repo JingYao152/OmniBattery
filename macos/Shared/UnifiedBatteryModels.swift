@@ -89,6 +89,95 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
     public var lastUpdatedUnix: UInt64
     /// `true` when the reading exceeded its freshness window.
     public var isStale: Bool
+    /// `true` when `capacityPct` reflects a live or cached hardware battery reading; `false` for
+    /// cold-start light-sleep receiver placeholders awaiting first peripheral wake.
+    public var hasKnownReading: Bool
+
+    /// Creates a normalized cross-target device battery snapshot.
+    ///
+    /// - Parameters:
+    ///   - id: Stable deduplication primary key across polling cycles.
+    ///   - displayName: Localized user-facing device name.
+    ///   - category: Semantic hardware category driving SF Symbol icon selection.
+    ///   - transport: Underlying transport badge kind.
+    ///   - sourceDriver: Diagnostic identifier of the producing driver module.
+    ///   - capacityPct: Clamped battery percentage (`0...100`).
+    ///   - voltageMv: Optional raw pack voltage in millivolts (`mV`).
+    ///   - parts: Optional Left / Right / Case breakdown for split earbuds.
+    ///   - chargingState: Normalized charging direction.
+    ///   - chargingConfirmedAtUnix: Unix timestamp when charging was last confirmed.
+    ///   - presence: Online, light-sleep, or disconnected status.
+    ///   - lastUpdatedUnix: Unix timestamp of the last successful hardware read or receiver check.
+    ///   - isStale: `true` when the reading exceeded its freshness window.
+    ///   - hasKnownReading: `true` for real/cached readings; `false` for cold-start asleep placeholders.
+    public init(
+        id: String,
+        displayName: String,
+        category: DeviceCategory,
+        transport: TransportKind,
+        sourceDriver: String,
+        capacityPct: UInt8,
+        voltageMv: UInt32?,
+        parts: EarbudParts?,
+        chargingState: ChargingState,
+        chargingConfirmedAtUnix: UInt64?,
+        presence: PresenceState,
+        lastUpdatedUnix: UInt64,
+        isStale: Bool,
+        hasKnownReading: Bool = true
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.category = category
+        self.transport = transport
+        self.sourceDriver = sourceDriver
+        self.capacityPct = capacityPct
+        self.voltageMv = voltageMv
+        self.parts = parts
+        self.chargingState = chargingState
+        self.chargingConfirmedAtUnix = chargingConfirmedAtUnix
+        self.presence = presence
+        self.lastUpdatedUnix = lastUpdatedUnix
+        self.isStale = isStale
+        self.hasKnownReading = hasKnownReading
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case displayName
+        case category
+        case transport
+        case sourceDriver
+        case capacityPct
+        case voltageMv
+        case parts
+        case chargingState
+        case chargingConfirmedAtUnix
+        case presence
+        case lastUpdatedUnix
+        case isStale
+        case hasKnownReading
+    }
+
+    /// Decodes a `UnifiedDeviceSnapshot` while defaulting omitted `hasKnownReading` keys to `true`
+    /// for backward compatibility with older `snapshot.v1.json` payloads.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.category = try container.decode(DeviceCategory.self, forKey: .category)
+        self.transport = try container.decode(TransportKind.self, forKey: .transport)
+        self.sourceDriver = try container.decode(String.self, forKey: .sourceDriver)
+        self.capacityPct = try container.decode(UInt8.self, forKey: .capacityPct)
+        self.voltageMv = try container.decodeIfPresent(UInt32.self, forKey: .voltageMv)
+        self.parts = try container.decodeIfPresent(EarbudParts.self, forKey: .parts)
+        self.chargingState = try container.decode(ChargingState.self, forKey: .chargingState)
+        self.chargingConfirmedAtUnix = try container.decodeIfPresent(UInt64.self, forKey: .chargingConfirmedAtUnix)
+        self.presence = try container.decode(PresenceState.self, forKey: .presence)
+        self.lastUpdatedUnix = try container.decode(UInt64.self, forKey: .lastUpdatedUnix)
+        self.isStale = try container.decode(Bool.self, forKey: .isStale)
+        self.hasKnownReading = try container.decodeIfPresent(Bool.self, forKey: .hasKnownReading) ?? true
+    }
 }
 
 /// Top-level versioned JSON snapshot persisted in `group.com.jingyao.omnibattery/snapshot.v1.json`.

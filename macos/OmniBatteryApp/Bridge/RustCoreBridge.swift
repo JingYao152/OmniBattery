@@ -14,10 +14,24 @@ public final class RustCoreBridge: @unchecked Sendable {
 
     /// Creates and starts the native Rust background polling engine.
     ///
-    /// - Parameter hostName: Localized Mac host name embedded into emitted `UnifiedSnapshot` payloads.
-    public init(hostName: String = Host.current().localizedName ?? "Mac") {
+    /// - Parameters:
+    ///   - hostName: Localized Mac host name embedded into emitted `UnifiedSnapshot` payloads.
+    ///   - cachePath: Optional local JSON path (`hid-cache.v1.json`) for persisting 2.4GHz HID
+    ///     battery readings across restarts. Defaults to the shared App Group container path.
+    public init(
+        hostName: String = Host.current().localizedName ?? "Mac",
+        cachePath: String? = AppGroupStore.containerURL()
+            .appendingPathComponent("hid-cache.v1.json", isDirectory: false)
+            .path
+    ) {
         let escapedHost = Self.escapeJSONString(hostName)
-        let cfg = #"{"hostName":"\#(escapedHost)"}"#
+        let cfg: String
+        if let cachePath, !cachePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let escapedCachePath = Self.escapeJSONString(cachePath)
+            cfg = #"{"hostName":"\#(escapedHost)","cachePath":"\#(escapedCachePath)"}"#
+        } else {
+            cfg = #"{"hostName":"\#(escapedHost)"}"#
+        }
         self.enginePtr = cfg.withCString { ob_engine_create($0) }
     }
 
