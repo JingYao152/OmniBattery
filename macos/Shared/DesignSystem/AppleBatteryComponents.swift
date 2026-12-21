@@ -436,40 +436,58 @@ public struct AppleDeviceCardActions {
     }
 }
 
-/// Interactive Control-Center-style device battery row supporting 2.4G millivolt telemetry,
-/// light-sleep badges, AirPods Left / Right / Case split pills, and a full native macOS
-/// `.contextMenu` (pin to menu bar, custom alias, hide/unhide, copy diagnostics).
+/// Interactive Control-Center-style device battery row implementing two-tier progressive disclosure:
+/// - **Collapsed row (`~50pt`)**: single circular ring gauge (`36pt`), two-line hardware title +
+///   honest contextual status/age subtitle, on-hover quick actions (`Pin` + `⋯` menu), and tabular
+///   rounded battery percentage (dimmed automatically when asleep, stale, or offline).
+/// - **Expanded drawer (left-click or `⌥` Option key peek)**: recessed inline telemetry tray
+///   revealing Mac `AppleSmartBattery` health/cycles/capacity/adapter watts, split AirPods
+///   Left / Right / Case bars, pack millivolts (`mV`), driver identifier, and quick action pills.
 public struct AppleGlassDeviceCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
+    @State private var internalExpanded = false
 
     /// Underlying hardware battery snapshot.
     public let device: UnifiedDeviceSnapshot
     /// Optional user-defined custom alias replacing `device.displayName`.
     public var displayNameOverride: String?
-    /// Indicates whether this device is pinned beside the macOS menu bar icon.
+    /// Indicates whether this device is pinned in the unified macOS menu bar status item.
     public var isPinned: Bool
     /// Indicates whether this card is rendered inside the hidden-devices disclosure list.
     public var isHiddenDevice: Bool
-    /// Optional native `.contextMenu` actions; when `nil`, the card is non-interactive (e.g. static preview).
+    /// Optional external expansion flag (true when clicked open or while holding `⌥` Option).
+    public var isExpanded: Bool?
+    /// Optional Mac internal battery health/cycle/wattage summary for `.mac` devices.
+    public var macDiagnostics: AppleMacDiagnosticsSummary?
+    /// Optional callback invoked when the user left-clicks the card row to toggle detail expansion.
+    public var onToggleExpand: (@MainActor () -> Void)?
+    /// Optional `@MainActor` card actions (pin, rename, hide/unhide, copy diagnostics).
     public var actions: AppleDeviceCardActions?
     /// Optional explicit resolved display language (defaults to `OmniL10n.shared.resolved`).
     public var language: ResolvedLanguage?
 
-    /// Creates an Apple HIG device battery card.
+    /// Creates an Apple HIG progressive-disclosure device battery card.
     ///
     /// - Parameters:
     ///   - device: Hardware battery snapshot.
     ///   - displayNameOverride: Optional custom user alias.
-    ///   - isPinned: Whether the device is pinned beside the macOS menu bar icon.
+    ///   - isPinned: Whether the device is pinned in the macOS menu bar status item.
     ///   - isHiddenDevice: Whether the device is currently hidden from primary views.
-    ///   - actions: Optional `@MainActor` context menu handlers.
+    ///   - isExpanded: Optional external expansion state; when `nil`, managed internally on click.
+    ///   - macDiagnostics: Optional `AppleSmartBattery` summary for `.mac` internal battery rows.
+    ///   - onToggleExpand: Optional `@MainActor` tap handler toggling external expansion state.
+    ///   - actions: Optional `@MainActor` action handlers for hover controls and context menu.
     ///   - language: Optional resolved language override.
     public init(
         device: UnifiedDeviceSnapshot,
         displayNameOverride: String? = nil,
         isPinned: Bool = false,
         isHiddenDevice: Bool = false,
+        isExpanded: Bool? = nil,
+        macDiagnostics: AppleMacDiagnosticsSummary? = nil,
+        onToggleExpand: (@MainActor () -> Void)? = nil,
         actions: AppleDeviceCardActions? = nil,
         language: ResolvedLanguage? = nil
     ) {
@@ -477,12 +495,19 @@ public struct AppleGlassDeviceCard: View {
         self.displayNameOverride = displayNameOverride
         self.isPinned = isPinned
         self.isHiddenDevice = isHiddenDevice
+        self.isExpanded = isExpanded
+        self.macDiagnostics = macDiagnostics
+        self.onToggleExpand = onToggleExpand
         self.actions = actions
         self.language = language
     }
 
     private var effectiveLanguage: ResolvedLanguage {
         language ?? OmniL10n.shared.resolved
+    }
+
+    private var effectiveExpanded: Bool {
+        isExpanded ?? internalExpanded
     }
 
     private var resolvedName: String {
@@ -503,224 +528,473 @@ public struct AppleGlassDeviceCard: View {
         )
     }
 
-    private var hasSecondaryMetadataRow: Bool {
-        !device.hasKnownReading || device.parts != nil || device.voltageMv != nil || device.isStale || device.presence == .offline
+    private var isDimmedReadout: Bool {
+        !device.hasKnownReading || device.presence == .offline || device.isStale || device.presence == .asleep
     }
 
     public var body: some View {
         cardContent
-            .opacity(isHiddenDevice ? 0.72 : 1.0)
+            .opacity(isHiddenDevice ? 0.76 : 1.0)
             .onHover { hovering in
                 if reduceMotion {
                     isHovered = hovering
                 } else {
-                    withAnimation(.snappy(duration: 0.16)) {
+                    withAnimation(.snappy(duration: 0.15)) {
                         isHovered = hovering
                     }
                 }
             }
             .contextMenu {
-                if let actions {
-                    let lang = effectiveLanguage
-                    if !isHiddenDevice {
-                        Button {
-                            actions.onTogglePin()
-                        } label: {
-                            Label(
-                                isPinned
-                                    ? OmniL10n.text(zh: "取消固定菜单栏", en: "Unpin from Menu Bar", language: lang)
-                                    : OmniL10n.text(zh: "固定到菜单栏", en: "Pin to Menu Bar", language: lang),
-                                systemImage: isPinned ? "pin.slash" : "pin"
-                            )
-                        }
-                    }
-
-                    Button {
-                        actions.onRename()
-                    } label: {
-                        Label(
-                            OmniL10n.text(zh: "自定义设备别名…", en: "Rename Device…", language: lang),
-                            systemImage: "pencil"
-                        )
-                    }
-
-                    Button {
-                        actions.onToggleHide()
-                    } label: {
-                        Label(
-                            isHiddenDevice
-                                ? OmniL10n.text(zh: "取消隐藏设备", en: "Show Device", language: lang)
-                                : OmniL10n.text(zh: "隐藏此设备", en: "Hide Device", language: lang),
-                            systemImage: isHiddenDevice ? "eye" : "eye.slash"
-                        )
-                    }
-
-                    Divider()
-
-                    Button {
-                        actions.onCopyDiagnostics()
-                    } label: {
-                        Label(
-                            OmniL10n.text(zh: "复制单设备诊断信息", en: "Copy Diagnostics", language: lang),
-                            systemImage: "doc.on.doc"
-                        )
-                    }
-                }
+                contextMenuItems
             }
             .accessibilityHint(
-                actions == nil
-                    ? ""
-                    : OmniL10n.text(
-                        zh: "右键可固定到菜单栏、修改别名、隐藏或复制诊断信息",
-                        en: "Right-click to pin to the menu bar, rename, hide, or copy diagnostics",
-                        language: effectiveLanguage
-                    )
+                OmniL10n.text(
+                    zh: "左键点击展开硬件详情，悬停或右键可固定到菜单栏、改名、隐藏或复制诊断",
+                    en: "Click to toggle hardware details; hover or right-click to pin, rename, hide, or copy diagnostics",
+                    language: effectiveLanguage
+                )
             )
+    }
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        if let actions {
+            let lang = effectiveLanguage
+            if !isHiddenDevice {
+                Button {
+                    actions.onTogglePin()
+                } label: {
+                    Label(
+                        isPinned
+                            ? OmniL10n.text(zh: "取消固定菜单栏", en: "Unpin from Menu Bar", language: lang)
+                            : OmniL10n.text(zh: "固定到菜单栏", en: "Pin to Menu Bar", language: lang),
+                        systemImage: isPinned ? "pin.slash" : "pin"
+                    )
+                }
+            }
+
+            Button {
+                actions.onRename()
+            } label: {
+                Label(
+                    OmniL10n.text(zh: "自定义设备别名…", en: "Rename Device…", language: lang),
+                    systemImage: "pencil"
+                )
+            }
+
+            Button {
+                actions.onToggleHide()
+            } label: {
+                Label(
+                    isHiddenDevice
+                        ? OmniL10n.text(zh: "取消隐藏设备", en: "Show Device", language: lang)
+                        : OmniL10n.text(zh: "隐藏此设备", en: "Hide Device", language: lang),
+                    systemImage: isHiddenDevice ? "eye" : "eye.slash"
+                )
+            }
+
+            Divider()
+
+            Button {
+                actions.onCopyDiagnostics()
+            } label: {
+                Label(
+                    OmniL10n.text(zh: "复制单设备诊断信息", en: "Copy Diagnostics", language: lang),
+                    systemImage: "doc.on.doc"
+                )
+            }
+        }
     }
 
     private var cardContent: some View {
         let lang = effectiveLanguage
         return AppleGlassSurface(
-            isHighlighted: isHovered,
+            isHighlighted: isHovered || effectiveExpanded,
             style: isHiddenDevice ? .recessed : .card
         ) {
-            HStack(spacing: 11) {
-                AppleBatteryRingGauge(
-                    device: device,
-                    diameter: 38,
-                    lineWidth: 3.6,
-                    displayNameOverride: resolvedName,
-                    language: lang
-                )
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        AppleBatteryRingGauge(
+                            device: device,
+                            diameter: 36,
+                            lineWidth: 3.5,
+                            displayNameOverride: resolvedName,
+                            language: lang
+                        )
 
-                VStack(alignment: .leading, spacing: 5) {
-                    headerRow(language: lang)
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            titleLine(language: lang)
+                            subtitleLine(language: lang)
+                        }
 
-                    AppleBatteryCapsuleBar(
-                        percentage: device.hasKnownReading ? device.capacityPct : 0,
-                        tint: tint,
-                        hasKnownReading: device.hasKnownReading
-                    )
-
-                    if hasSecondaryMetadataRow {
-                        metadataRow(language: lang)
+                        Spacer(minLength: 4)
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        toggleExpansion()
+                    }
+
+                    trailingReadoutAndActions(language: lang)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8.5)
+
+                if effectiveExpanded {
+                    expandedTelemetryDrawer(language: lang)
+                        .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
         }
     }
 
-    private func headerRow(language lang: ResolvedLanguage) -> some View {
+    private func toggleExpansion() {
+        if let onToggleExpand {
+            onToggleExpand()
+        } else if reduceMotion {
+            internalExpanded.toggle()
+        } else {
+            withAnimation(.snappy(duration: 0.18)) {
+                internalExpanded.toggle()
+            }
+        }
+    }
+
+    private func titleLine(language lang: ResolvedLanguage) -> some View {
         HStack(alignment: .center, spacing: 5) {
             if isPinned {
                 Image(systemName: "pin.fill")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                    .help(OmniL10n.text(zh: "已固定到菜单栏状态项旁", en: "Pinned to Menu Bar", language: lang))
+                    .help(OmniL10n.text(zh: "已固定到菜单栏状态项", en: "Pinned in Menu Bar", language: lang))
             }
 
             Text(resolvedName)
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .layoutPriority(1)
-
-            AppleMicroPill(
-                AppleDesignTokens.transportBadgeTitle(for: device.transport, language: lang),
-                systemImage: device.transport == .usb24g ? "antenna.radiowaves.left.and.right" : nil
-            )
-
-            if device.hasKnownReading && device.presence == .asleep && !device.isStale {
-                AppleMicroPill(
-                    OmniL10n.text(zh: "浅休眠", en: "Asleep", language: lang),
-                    systemImage: "moon.zzz.fill"
-                )
-            } else if device.hasKnownReading && device.presence != .offline && !device.isStale && device.chargingState == .charging {
-                AppleMicroPill(
-                    OmniL10n.text(zh: "充电", en: "Charging", language: lang),
-                    systemImage: "bolt.fill",
-                    tint: Color(nsColor: .systemGreen),
-                    isTintedBackground: true
-                )
-            }
-
-            Spacer(minLength: 4)
-
-            Text(device.hasKnownReading ? "\(device.capacityPct)%" : "—")
-                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .foregroundStyle(
-                    device.hasKnownReading && device.capacityPct <= 20 && device.chargingState != .charging && device.presence != .offline
-                        ? tint
-                        : (device.hasKnownReading ? .primary : .secondary)
-                )
-                .layoutPriority(2)
         }
     }
 
-    private func metadataRow(language lang: ResolvedLanguage) -> some View {
-        HStack(spacing: 5) {
-            if !device.hasKnownReading {
-                AppleMicroPill(
-                    AppleDesignTokens.asleepPlaceholderStatusText(for: lang),
-                    systemImage: "moon.zzz.fill"
+    private func subtitleLine(language lang: ResolvedLanguage) -> some View {
+        let bus = AppleDesignTokens.transportBadgeTitle(for: device.transport, language: lang)
+        let age = AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix, language: lang)
+
+        let detailText: String
+        let detailColor: Color
+
+        if !device.hasKnownReading {
+            detailText = "\(bus) · \(AppleDesignTokens.asleepPlaceholderStatusText(for: lang))"
+            detailColor = .secondary
+        } else if let parts = device.parts {
+            var segments: [String] = [bus]
+            if let left = parts.left {
+                segments.append("L \(left)%")
+            }
+            if let right = parts.right {
+                segments.append("R \(right)%")
+            }
+            if let casePct = parts.case {
+                segments.append(OmniL10n.text(zh: "盒 \(casePct)%", en: "Case \(casePct)%", language: lang))
+            }
+            detailText = segments.joined(separator: " · ")
+            detailColor = .secondary
+        } else if device.category == .mac, let diag = macDiagnostics {
+            var segments: [String] = []
+            if let health = diag.healthPercent {
+                segments.append(
+                    OmniL10n.text(
+                        zh: String(format: "健康度 %.1f%%", health),
+                        en: String(format: "Health %.1f%%", health),
+                        language: lang
+                    )
                 )
+            }
+            if let cycles = diag.cycleCount {
+                segments.append(
+                    OmniL10n.text(zh: "循环 \(cycles)", en: "\(cycles) cycles", language: lang)
+                )
+            }
+            if let watts = diag.adapterWatts, diag.isExternalConnected {
+                segments.append("\(watts)W")
+            }
+            if segments.isEmpty {
+                segments.append(AppleDesignTokens.statusDescription(for: device, language: lang))
+            }
+            detailText = segments.joined(separator: " · ")
+            detailColor = device.chargingState == .charging ? Color(nsColor: .systemGreen) : .secondary
+        } else if device.presence == .offline {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "离线缓存", en: "Offline", language: lang)) · \(age)"
+            detailColor = .secondary
+        } else if device.isStale {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "数据过期", en: "Stale", language: lang)) · \(age)"
+            detailColor = .secondary
+        } else if device.presence == .asleep {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "浅休眠缓存", en: "Asleep", language: lang)) · \(age)"
+            detailColor = .secondary
+        } else if device.chargingState == .charging {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "充电中", en: "Charging", language: lang))"
+            detailColor = Color(nsColor: .systemGreen)
+        } else if device.chargingState == .full {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "已充满", en: "Charged", language: lang))"
+            detailColor = .secondary
+        } else {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "在线", en: "Active", language: lang))"
+            detailColor = .secondary
+        }
+
+        return Text(detailText)
+            .font(.system(size: 10.5, weight: .regular, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(detailColor)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    @ViewBuilder
+    private func trailingReadoutAndActions(language lang: ResolvedLanguage) -> some View {
+        HStack(spacing: 5) {
+            if let actions, isHovered {
+                if !isHiddenDevice {
+                    Button {
+                        actions.onTogglePin()
+                    } label: {
+                        Image(systemName: isPinned ? "pin.slash.fill" : "pin")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isPinned ? Color.accentColor : .secondary)
+                            .frame(width: 22, height: 22)
+                            .background {
+                                Circle().fill(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07))
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help(
+                        isPinned
+                            ? OmniL10n.text(zh: "取消固定菜单栏", en: "Unpin from Menu Bar", language: lang)
+                            : OmniL10n.text(zh: "固定到菜单栏", en: "Pin to Menu Bar", language: lang)
+                    )
+                }
+
+                Menu {
+                    contextMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background {
+                            Circle().fill(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07))
+                        }
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(OmniL10n.text(zh: "设备操作菜单", en: "Device Actions", language: lang))
+            }
+
+            HStack(spacing: 3) {
+                Text(device.hasKnownReading ? "\(device.capacityPct)%" : "—")
+                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(
+                        !isDimmedReadout && device.capacityPct <= 20 && device.chargingState != .charging
+                            ? tint
+                            : (isDimmedReadout ? .secondary : .primary)
+                    )
+
+                Image(systemName: effectiveExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .opacity(isHovered || effectiveExpanded ? 1.0 : 0.0)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleExpansion()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func expandedTelemetryDrawer(language lang: ResolvedLanguage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07))
+                .frame(height: AppleDesignTokens.hairlineWidth)
+
+            if device.category == .mac, let diag = macDiagnostics {
+                macDiagnosticsGrid(diag, language: lang)
             }
 
             if let parts = device.parts {
-                if let left = parts.left {
-                    let leftTint = AppleDesignTokens.partPillTint(for: left)
-                    AppleMicroPill(
-                        "L \(left)%",
-                        tint: leftTint,
-                        isTintedBackground: left <= 20
-                    )
-                }
-                if let right = parts.right {
-                    let rightTint = AppleDesignTokens.partPillTint(for: right)
-                    AppleMicroPill(
-                        "R \(right)%",
-                        tint: rightTint,
-                        isTintedBackground: right <= 20
-                    )
-                }
-                if let casePct = parts.case {
-                    let caseTint = AppleDesignTokens.partPillTint(for: casePct)
-                    AppleMicroPill(
-                        OmniL10n.text(zh: "盒 \(casePct)%", en: "Case \(casePct)%", language: lang),
-                        tint: caseTint,
-                        isTintedBackground: casePct <= 20
-                    )
-                }
+                earbudPartsBreakdown(parts, language: lang)
             }
 
-            if let mv = device.voltageMv {
-                AppleMicroPill("\(mv) mV", systemImage: "bolt.horizontal")
+            HStack(spacing: 5) {
+                if let mv = device.voltageMv {
+                    AppleMicroPill("\(mv) mV", systemImage: "bolt.horizontal")
+                }
+
+                AppleMicroPill(device.sourceDriver, systemImage: "cpu")
+
+                Spacer(minLength: 4)
+
+                Text(AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix, language: lang))
+                    .font(.system(size: 9.5, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
 
-            if device.presence == .offline {
-                AppleMicroPill(
-                    OmniL10n.text(zh: "离线缓存", en: "Offline", language: lang),
-                    systemImage: "wifi.slash"
-                )
-            } else if device.isStale {
-                AppleMicroPill(
-                    OmniL10n.text(zh: "数据过期", en: "Stale", language: lang),
-                    systemImage: "clock.badge.exclamationmark"
-                )
+            if let actions {
+                HStack(spacing: 6) {
+                    if !isHiddenDevice {
+                        drawerActionPill(
+                            title: isPinned
+                                ? OmniL10n.text(zh: "取消置顶", en: "Unpin", language: lang)
+                                : OmniL10n.text(zh: "置顶菜单栏", en: "Pin", language: lang),
+                            systemImage: isPinned ? "pin.slash" : "pin",
+                            isAccented: isPinned
+                        ) {
+                            actions.onTogglePin()
+                        }
+                    }
+
+                    drawerActionPill(
+                        title: OmniL10n.text(zh: "改名", en: "Rename", language: lang),
+                        systemImage: "pencil"
+                    ) {
+                        actions.onRename()
+                    }
+
+                    drawerActionPill(
+                        title: isHiddenDevice
+                            ? OmniL10n.text(zh: "恢复", en: "Show", language: lang)
+                            : OmniL10n.text(zh: "隐藏", en: "Hide", language: lang),
+                        systemImage: isHiddenDevice ? "eye" : "eye.slash"
+                    ) {
+                        actions.onToggleHide()
+                    }
+
+                    Spacer(minLength: 2)
+
+                    drawerActionPill(
+                        title: OmniL10n.text(zh: "复制诊断", en: "Copy", language: lang),
+                        systemImage: "doc.on.doc"
+                    ) {
+                        actions.onCopyDiagnostics()
+                    }
+                }
             }
-
-            Spacer(minLength: 4)
-
-            Text(AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix, language: lang))
-                .font(.system(size: 9.5, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
         }
+        .padding(.horizontal, 11)
+        .padding(.bottom, 9)
+    }
+
+    @ViewBuilder
+    private func macDiagnosticsGrid(
+        _ diag: AppleMacDiagnosticsSummary,
+        language lang: ResolvedLanguage
+    ) -> some View {
+        HStack(spacing: 6) {
+            if let health = diag.healthPercent {
+                AppleMicroPill(
+                    OmniL10n.text(
+                        zh: String(format: "健康 %.1f%%", health),
+                        en: String(format: "Health %.1f%%", health),
+                        language: lang
+                    ),
+                    systemImage: "heart.text.square",
+                    tint: health < 80.0 ? Color(nsColor: .systemOrange) : Color(nsColor: .systemGreen),
+                    isTintedBackground: true
+                )
+            }
+            if let cycles = diag.cycleCount {
+                AppleMicroPill(
+                    OmniL10n.text(zh: "循环 \(cycles) 次", en: "\(cycles) Cycles", language: lang),
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
+            }
+            if let nom = diag.nominalChargeCapacityMah, let des = diag.designCapacityMah {
+                AppleMicroPill("\(nom)/\(des) mAh", systemImage: "battery.100percent")
+            } else if let watts = diag.adapterWatts, diag.isExternalConnected {
+                AppleMicroPill("\(watts)W AC", systemImage: "powerplug")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func earbudPartsBreakdown(
+        _ parts: EarbudParts,
+        language lang: ResolvedLanguage
+    ) -> some View {
+        HStack(spacing: 8) {
+            if let left = parts.left {
+                earbudPartColumn(
+                    label: OmniL10n.text(zh: "左耳", en: "Left", language: lang),
+                    pct: left
+                )
+            }
+            if let right = parts.right {
+                earbudPartColumn(
+                    label: OmniL10n.text(zh: "右耳", en: "Right", language: lang),
+                    pct: right
+                )
+            }
+            if let casePct = parts.case {
+                earbudPartColumn(
+                    label: OmniL10n.text(zh: "充电盒", en: "Case", language: lang),
+                    pct: casePct
+                )
+            }
+        }
+    }
+
+    private func earbudPartColumn(label: String, pct: UInt8) -> some View {
+        let barTint = pct <= 10
+            ? Color(nsColor: .systemRed)
+            : (pct <= 20 ? Color(nsColor: .systemOrange) : Color(nsColor: .systemGreen))
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 3) {
+                Text(label)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text("\(pct)%")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            }
+            AppleBatteryCapsuleBar(percentage: pct, tint: barTint, height: 4.5)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func drawerActionPill(
+        title: String,
+        systemImage: String,
+        isAccented: Bool = false,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+            }
+            .foregroundStyle(isAccented ? Color.accentColor : .secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(
+                        isAccented
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06)
+                    )
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 

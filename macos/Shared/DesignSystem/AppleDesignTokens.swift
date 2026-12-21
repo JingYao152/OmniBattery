@@ -1,6 +1,50 @@
 import AppKit
 import SwiftUI
 
+/// Cross-target value summary of `AppleSmartBattery` health, cycle count, pack capacity, and
+/// AC adapter wattage surfaced inside `AppleGlassDeviceCard` progressive-disclosure drawers.
+public struct AppleMacDiagnosticsSummary: Sendable, Equatable {
+    /// True battery health percentage (`0.0...100.0`) computed from `NominalChargeCapacity / DesignCapacity`.
+    public let healthPercent: Double?
+    /// Total charge/discharge cycle count reported by `AppleSmartBattery`.
+    public let cycleCount: Int?
+    /// Current full-charge nominal capacity in milliamp-hours (`mAh`).
+    public let nominalChargeCapacityMah: Int?
+    /// Factory design capacity in milliamp-hours (`mAh`).
+    public let designCapacityMah: Int?
+    /// Negotiated AC power adapter wattage (`W`), when connected and reported.
+    public let adapterWatts: Int?
+    /// `true` when external AC/USB-C wall power is attached.
+    public let isExternalConnected: Bool
+
+    /// Creates a cross-target Mac internal battery diagnostics summary.
+    public init(
+        healthPercent: Double?,
+        cycleCount: Int?,
+        nominalChargeCapacityMah: Int?,
+        designCapacityMah: Int?,
+        adapterWatts: Int?,
+        isExternalConnected: Bool
+    ) {
+        self.healthPercent = healthPercent
+        self.cycleCount = cycleCount
+        self.nominalChargeCapacityMah = nominalChargeCapacityMah
+        self.designCapacityMah = designCapacityMah
+        self.adapterWatts = adapterWatts
+        self.isExternalConnected = isExternalConnected
+    }
+
+    /// Deterministic showcase sample used when previewing UI on desktop Macs (e.g. Mac mini M4).
+    public static let showcaseSample = AppleMacDiagnosticsSummary(
+        healthPercent: 96.4,
+        cycleCount: 68,
+        nominalChargeCapacityMah: 6018,
+        designCapacityMah: 6240,
+        adapterWatts: 70,
+        isExternalConnected: true
+    )
+}
+
 /// Single-source-of-truth Apple Human Interface Guidelines (HIG) design tokens shared across
 /// `OmniBattery.app` (`MenuBarExtra` Control Center popover) and `OmniBatteryWidgetExtension`.
 ///
@@ -357,11 +401,13 @@ public enum AppleDesignTokens: Sendable {
     /// - Parameters:
     ///   - device: Target device snapshot.
     ///   - resolvedName: Optional user-configured alias if different from `device.displayName`.
+    ///   - macDiagnostics: Optional `AppleSmartBattery` health/cycle summary for internal Mac cards.
     ///   - language: Resolved display language for human-readable parenthetical labels.
     /// - Returns: Multi-line diagnostic block suitable for pasting into bug reports or support threads.
     public static func diagnosticSummary(
         for device: UnifiedDeviceSnapshot,
         resolvedName: String? = nil,
+        macDiagnostics: AppleMacDiagnosticsSummary? = nil,
         language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
     ) -> String {
         let formatter = ISO8601DateFormatter()
@@ -382,6 +428,21 @@ public enum AppleDesignTokens: Sendable {
         lines.append("Known Reading: \(device.hasKnownReading ? "true" : "false")")
         if let mv = device.voltageMv {
             lines.append("Pack Voltage: \(mv) mV")
+        }
+        if device.category == .mac, let macDiagnostics {
+            if let health = macDiagnostics.healthPercent {
+                lines.append(String(format: "Battery Health: %.1f%%", health))
+            }
+            if let cycles = macDiagnostics.cycleCount {
+                lines.append("Cycle Count: \(cycles)")
+            }
+            if let nom = macDiagnostics.nominalChargeCapacityMah,
+               let des = macDiagnostics.designCapacityMah {
+                lines.append("Capacity: \(nom) / \(des) mAh")
+            }
+            if let watts = macDiagnostics.adapterWatts {
+                lines.append("Adapter Power: \(watts) W")
+            }
         }
         if let parts = device.parts {
             let l = parts.left.map { "\($0)%" } ?? "—"
@@ -468,6 +529,21 @@ public enum AppleDesignTokens: Sendable {
                 chargingConfirmedAtUnix: nil,
                 presence: .online,
                 lastUpdatedUnix: nowUnix - 25,
+                isStale: false
+            ),
+            UnifiedDeviceSnapshot(
+                id: "mac:internal",
+                displayName: "MacBook Pro",
+                category: .mac,
+                transport: .internal,
+                sourceDriver: "macos::AppleSmartBattery",
+                capacityPct: 88,
+                voltageMv: 12180,
+                parts: nil,
+                chargingState: .charging,
+                chargingConfirmedAtUnix: nowUnix,
+                presence: .online,
+                lastUpdatedUnix: nowUnix - 4,
                 isStale: false
             ),
             UnifiedDeviceSnapshot(
