@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use hub_core_fork::device::{is_vendor_usage_page, LogicalDevice};
-use hub_core_fork::drivers::{keychron, kysona};
+use hub_core_fork::DriverRegistry;
 use serde::{Deserialize, Serialize};
 
 /// Default duration (`30` seconds) for the guided power-cycle unknown-device scan window.
@@ -326,7 +326,7 @@ impl UnknownScanStateMachine {
 }
 
 fn is_known_builtin_driver(device: &LogicalDevice) -> bool {
-    kysona::matches(device) || device.vendor_id == keychron::VENDOR_KEYCHRON
+    DriverRegistry::new().detect(device).is_some()
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ authors.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["hw-hid"]
+default = ["hw-hid", "idevice-backend"]
 hw-hid = ["hub-core-fork/hw-hid"]
 idevice-backend = ["dep:idevice", "dep:tokio"]
 

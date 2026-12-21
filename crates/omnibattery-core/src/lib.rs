@@ -26,9 +26,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hub_core_fork::cable::matching_dongle_pid;
 use hub_core_fork::device::LogicalDevice;
-use hub_core_fork::drivers::{keychron, kysona};
 use hub_core_fork::hid::Hid;
 use hub_core_fork::poller::CachedDeviceReading;
+use hub_core_fork::DriverRegistry;
 use idevice_worker::{
     spawn_idevice_worker, IdeviceWorkerConfig, IdeviceWorkerHandle,
     IDEVICE_DEFAULT_POLL_INTERVAL_SECS, IDEVICE_PER_DEVICE_TIMEOUT_SECS,
@@ -222,6 +222,7 @@ fn spawn_hid_poller(
             // this dedicated `hid-poller` thread and never moves across threads.
             let mut hid_backend = Hid::new().ok();
             let mut cached_readings: BTreeMap<String, CachedDeviceReading> = BTreeMap::new();
+            let registry = DriverRegistry::new();
 
             loop {
                 if flag_for_thread.load(Ordering::SeqCst) {
@@ -235,6 +236,21 @@ fn spawn_hid_poller(
                 if let Some(hid) = hid_backend.as_mut()
                     && let Ok(vendor_devices) = hid.list_vendor_devices()
                 {
+                    for dev in &vendor_devices {
+                        if flag_for_thread.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let key = hid_device_key(dev);
+                        let ever_read = cached_readings
+                            .get(&key)
+                            .is_some_and(|c| c.last_reading.is_some());
+                        if let Some((_driver_id, outcome)) =
+                            registry.poll_device(hid, dev, None, ever_read)
+                        {
+                            cached_readings.entry(key).or_default().apply(outcome);
+                        }
+                    }
+
                     let now_unix = unix_now();
                     let snapshots =
                         build_hid_snapshots_from_cache(&vendor_devices, &cached_readings, now_unix);
@@ -336,7 +352,7 @@ pub fn build_hid_snapshots_from_cache(
             display_name,
             category,
             transport,
-            source_driver: source_driver.to_string(),
+            source_driver,
             capacity_pct: reading.capacity.min(100),
             voltage_mv: reading.voltage_mv,
             parts: reading.parts,
@@ -366,22 +382,55 @@ pub fn hid_device_key(dev: &LogicalDevice) -> String {
     }
 }
 
-fn classify_hid_driver(dev: &LogicalDevice) -> (DeviceCategory, &'static str) {
-    if kysona::matches(dev) {
-        return (DeviceCategory::Mouse, "hub_core::kysona");
+fn classify_hid_driver(dev: &LogicalDevice) -> (DeviceCategory, String) {
+    let matched_driver = DriverRegistry::new().detect(dev).map(|d| d.id());
+    let driver_tag = match matched_driver {
+        Some(id) => format!("hub_core::{id}"),
+        None => "hub_core::generic".to_string(),
+    };
+
+    if let Some(dtype) = dev.device_type {
+        let cat = match dtype {
+            "mouse" => DeviceCategory::Mouse,
+            "keyboard" => DeviceCategory::Keyboard,
+            "headset" => DeviceCategory::Headset,
+            "earbuds" => DeviceCategory::Earbuds,
+            "controller" | "gamepad" => DeviceCategory::Controller,
+            _ => DeviceCategory::Other,
+        };
+        if cat != DeviceCategory::Other {
+            return (cat, driver_tag);
+        }
     }
-    if dev.vendor_id == keychron::VENDOR_KEYCHRON {
-        return (DeviceCategory::Keyboard, "hub_core::keychron");
+
+    match matched_driver {
+        Some("kysona" | "mchose-mouse" | "bitmouse" | "darmoshark" | "zowie" | "msi-gm41" | "bloody") => {
+            return (DeviceCategory::Mouse, driver_tag);
+        }
+        Some("compx" | "keychron" | "cherry" | "mchose") => {
+            return (DeviceCategory::Keyboard, driver_tag);
+        }
+        Some("inzone") => {
+            return (DeviceCategory::Earbuds, driver_tag);
+        }
+        Some("barracuda-x" | "pulse3d" | "audeze" | "turtle-beach" | "kraken-serial") => {
+            return (DeviceCategory::Headset, driver_tag);
+        }
+        Some("playstation" | "nintendo" | "controllers") => {
+            return (DeviceCategory::Controller, driver_tag);
+        }
+        _ => {}
     }
+
     let lower = dev.product.to_ascii_lowercase();
     if lower.contains("mouse") {
-        (DeviceCategory::Mouse, "hub_core::generic")
+        (DeviceCategory::Mouse, driver_tag)
     } else if lower.contains("keyboard") || lower.contains("kbd") {
-        (DeviceCategory::Keyboard, "hub_core::generic")
+        (DeviceCategory::Keyboard, driver_tag)
     } else if lower.contains("headset") || lower.contains("audio") {
-        (DeviceCategory::Headset, "hub_core::generic")
+        (DeviceCategory::Headset, driver_tag)
     } else {
-        (DeviceCategory::Other, "hub_core::generic")
+        (DeviceCategory::Other, driver_tag)
     }
 }
 

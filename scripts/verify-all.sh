@@ -18,7 +18,51 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 echo "[4/6] SPDX Permissive License & Zero-HTTP-Crate Dependency Audit..."
 python3 - << 'PY'
-import json, subprocess
+import json, re, subprocess
+
+ALLOWED = {
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+}
+
+def spdx_satisfied(expr: str) -> bool:
+    expr = expr.strip()
+    if not expr:
+        return False
+    # Evaluate top-level AND clauses; each clause may be a parenthesized OR disjunction.
+    # Replace parenthesized (A OR B) groups iteratively from innermost outward.
+    def eval_simple(s: str) -> bool:
+        s = s.strip()
+        if " AND " in s:
+            return all(eval_simple(part) for part in s.split(" AND "))
+        if " OR " in s:
+            return any(part.strip() in ALLOWED for part in s.split(" OR "))
+        return s in ALLOWED
+
+    cur = expr
+    while "(" in cur:
+        cur = re.sub(
+            r"\(([^()]+)\)",
+            lambda m: "__OK__" if eval_simple(m.group(1)) else "__BAD__",
+            cur,
+        )
+    ALLOWED_EXT = ALLOWED | {"__OK__"}
+    def eval_final(s: str) -> bool:
+        s = s.strip()
+        if " AND " in s:
+            return all(eval_final(part) for part in s.split(" AND "))
+        if " OR " in s:
+            return any(part.strip() in ALLOWED_EXT for part in s.split(" OR "))
+        return s in ALLOWED_EXT
+
+    return eval_final(cur)
 
 out = subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True)
 meta = json.loads(out)
@@ -26,12 +70,12 @@ bad_lic = []
 bad_http = []
 for pkg in meta["packages"]:
     lic = (pkg.get("license") or "")
-    if any(forbidden in lic.upper() for forbidden in ("GPL", "AGPL")):
+    if not spdx_satisfied(lic):
         bad_lic.append((pkg["name"], pkg["version"], lic))
     if pkg["name"] in {"reqwest", "ureq", "hyper", "curl"}:
         bad_http.append(pkg["name"])
 
-print(f"      Packages audited: {len(meta['packages'])}, GPL/AGPL: {len(bad_lic)}, HTTP crates: {len(bad_http)}")
+print(f"      Packages audited: {len(meta['packages'])}, Non-permissive SPDX: {len(bad_lic)}, HTTP crates: {len(bad_http)}")
 if bad_lic:
     raise SystemExit(f"SPDX license violation: {bad_lic}")
 if bad_http:

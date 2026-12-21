@@ -215,8 +215,8 @@ fn answer_channel(d: &LogicalDevice) -> Option<&Channel> {
     d.channels.iter().find(|c| c.usage_page == 0xff01)
 }
 
-/// kysona.js `matches`.
-pub(crate) fn matches(d: &LogicalDevice) -> bool {
+/// Returns `true` when `d` matches the Compx / VXE / Kysona wireless mouse receiver layout.
+pub fn matches(d: &LogicalDevice) -> bool {
     if compx::matches(d) {
         return false;
     }
