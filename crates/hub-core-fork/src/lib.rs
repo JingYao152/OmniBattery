@@ -1,5 +1,6 @@
 #![deny(missing_docs)]
-//! Pruned macOS-safe 2.4GHz USB HID battery driver layer (adapted from `battery-hub` `hub-core`, MIT).
+//! Pruned macOS-safe 2.4GHz USB HID battery driver layer (adapted from `battery-hub` `hub-core`,
+//! MIT `v3.0.0-beta.2`).
 //!
 //! # Architectural Invariants
 //! 1. **Single-Thread Handle Confinement**: All `HidDevice` handles stay strictly confined to the
@@ -8,13 +9,24 @@
 //! 2. **Zero Input Monitoring TCC Prompts**: On macOS, only Vendor-Defined HID Usage Pages
 //!    (`>= 0xFF00`) are enumerated or opened via [`device::is_vendor_usage_page`], guaranteeing zero
 //!    macOS Input Monitoring prompts and zero `kIOReturnExclusiveAccess` collisions.
+//! 3. **Zero Telemetry & Zero Windows Dependencies**: All Windows-only WinRT/COM/cfgmgr32 layers
+//!    and HTTP diagnostic relays have been pruned; macOS control-pipe transfers use [`platform::report`].
 
 pub mod cable;
 pub mod device;
+pub mod diagnostics;
 pub mod drivers;
 pub mod hid;
+pub mod icons;
+pub mod identity;
+pub(crate) mod js;
 pub mod platform;
 pub mod poller;
+pub mod unconfirmed;
+
+pub use device::{Channel, LogicalDevice, Profile, Receiver};
+pub use drivers::DriverRegistry;
+pub use hid::Hid;
 
 use serde::{Deserialize, Serialize};
 
