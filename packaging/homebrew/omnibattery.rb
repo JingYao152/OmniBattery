@@ -7,13 +7,28 @@ cask "omnibattery" do
   desc "Unified Apple ecosystem, Bluetooth, and 2.4GHz wireless HID battery monitor"
   homepage "https://github.com/JingYao152/OmniBattery"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   depends_on macos: ">= :sonoma"
 
   app "OmniBattery.app"
 
+  uninstall quit: "com.jingyao.omnibattery"
+
   zap trash: [
     "~/Library/Application Support/OmniBattery",
+    "~/Library/Caches/com.jingyao.omnibattery",
     "~/Library/Group Containers/group.com.jingyao.omnibattery",
     "~/Library/Preferences/com.jingyao.omnibattery.plist",
+    "~/Library/Saved Application State/com.jingyao.omnibattery.savedState",
   ]
+
+  caveats <<~EOS
+    OmniBattery #{version} is currently distributed without Apple notarization.
+    If macOS Gatekeeper blocks first launch, clear the quarantine attribute once:
+      xattr -cr "#{appdir}/OmniBattery.app"
+  EOS
 end
