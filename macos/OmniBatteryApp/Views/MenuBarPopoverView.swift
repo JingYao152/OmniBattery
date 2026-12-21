@@ -1,12 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Primary Apple Control-Center-style popover presenting a 4-ring quick summary Bento card,
-/// category filter capsules, interactive `AppleGlassDeviceCard` rows with native `.contextMenu`
-/// controls, a collapsible hidden-device management section, and one-tap 2.4GHz unknown-device scanning.
+/// Primary Apple Control-Center-style popover presenting an adaptive 4-ring quick summary Bento card,
+/// category filter capsules, interactive `AppleGlassDeviceCard` rows with in-place inline alias
+/// editing and native `.contextMenu` controls, and a collapsible hidden-device management section.
 ///
-/// Runs on `@MainActor` as a SwiftUI `View` and coordinates with `DevicePresentationPreferences`
-/// and `PinnedMenuBarStatusController`.
+/// Remains strictly sheet-free at `340pt` Control Center width, runs on `@MainActor` as a SwiftUI
+/// `View`, and coordinates with `DevicePresentationPreferences` and `PinnedMenuBarStatusController`.
 struct MenuBarPopoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -24,8 +24,7 @@ struct MenuBarPopoverView: View {
     @State private var expandedDeviceIDs: Set<String> = []
     @State private var isOptionPeekActive = false
     @State private var keyEventMonitor: PopoverKeyboardMonitor?
-    @State private var showUnknownScanSheet = false
-    @State private var renamingDevice: UnifiedDeviceSnapshot?
+    @State private var renamingDeviceID: String?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
 
@@ -140,31 +139,6 @@ struct MenuBarPopoverView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .sheet(isPresented: $showUnknownScanSheet) {
-            UnknownDeviceScanSheet(
-                preferences: preferences,
-                l10n: l10n,
-                isShowcasePreview: store.useShowcasePreview,
-                driver: makeUnknownScanDriver()
-            )
-        }
-        .sheet(item: $renamingDevice) { device in
-            DeviceAliasEditorSheet(
-                device: device,
-                currentAlias: preferences.customAlias(for: device.id),
-                l10n: l10n,
-                onSave: { newAlias in
-                    preferences.setAlias(newAlias, for: device.id)
-                    let effective = preferences.resolvedName(for: device)
-                    showToast(
-                        l10n.text(
-                            zh: "已将设备名称更新为「\(effective)」",
-                            en: "Renamed to “\(effective)”"
-                        )
-                    )
-                }
-            )
-        }
         .onAppear {
             syncPinnedStatusBar()
             installKeyboardMonitor()
@@ -172,12 +146,14 @@ struct MenuBarPopoverView: View {
         .onDisappear {
             toastDismissTask?.cancel()
             toastDismissTask = nil
+            renamingDeviceID = nil
             isOptionPeekActive = false
             keyEventMonitor?.stop()
             keyEventMonitor = nil
         }
         .onChange(of: store.snapshot.devices) { _, _ in
             syncPinnedStatusBar()
+            reconcileActiveRenameTarget()
         }
         .onChange(of: preferences.pinnedDeviceIDs) { _, _ in
             syncPinnedStatusBar()
@@ -187,6 +163,13 @@ struct MenuBarPopoverView: View {
         }
         .onChange(of: preferences.hiddenDeviceIDs) { _, _ in
             syncPinnedStatusBar()
+            reconcileActiveRenameTarget()
+        }
+        .onChange(of: selectedFilter) { _, _ in
+            reconcileActiveRenameTarget()
+        }
+        .onChange(of: isHiddenSectionExpanded) { _, _ in
+            reconcileActiveRenameTarget()
         }
         .onChange(of: l10n.language) { _, _ in
             syncPinnedStatusBar()
@@ -227,17 +210,6 @@ struct MenuBarPopoverView: View {
             }
 
             Spacer(minLength: 4)
-
-            HeaderIconButton(
-                systemImage: "sensor.tag.radiowaves.forward.fill",
-                isActive: showUnknownScanSheet,
-                helpText: l10n.text(
-                    zh: "30 秒未知 2.4G 接收器特征扫描向导",
-                    en: "30-Second Unknown 2.4G Receiver Scanner"
-                )
-            ) {
-                showUnknownScanSheet = true
-            }
 
             HeaderIconButton(
                 systemImage: "arrow.clockwise",
@@ -424,6 +396,9 @@ struct MenuBarPopoverView: View {
                     )
                         .font(.system(size: 12.5, weight: .medium))
                     Button(l10n.text(zh: "恢复显示全部设备", en: "Show All Devices")) {
+                        if let activeID = renamingDeviceID, preferences.isHidden(activeID) {
+                            exitInlineRename()
+                        }
                         preferences.unhideAll()
                         selectedFilter = .all
                     }
@@ -483,6 +458,14 @@ struct MenuBarPopoverView: View {
                                 toggleCardExpansion(for: dev.id)
                             },
                             actions: cardActions(for: dev, isHidden: false),
+                            isRenaming: renamingDeviceID == dev.id,
+                            currentAlias: preferences.customAlias(for: dev.id),
+                            onCommitRename: { newAlias in
+                                commitInlineRename(newAlias, for: dev)
+                            },
+                            onCancelRename: {
+                                exitInlineRename()
+                            },
                             language: lang
                         )
                     }
@@ -529,6 +512,9 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(.plain)
 
                     Button(l10n.text(zh: "全部恢复", en: "Show All")) {
+                        if let activeID = renamingDeviceID, preferences.isHidden(activeID) {
+                            exitInlineRename()
+                        }
                         preferences.unhideAll()
                         isHiddenSectionExpanded = false
                         showToast(l10n.text(zh: "已恢复显示全部隐藏设备", en: "Restored all hidden devices"))
@@ -555,6 +541,14 @@ struct MenuBarPopoverView: View {
                                         toggleCardExpansion(for: dev.id)
                                     },
                                     actions: cardActions(for: dev, isHidden: true),
+                                    isRenaming: renamingDeviceID == dev.id,
+                                    currentAlias: preferences.customAlias(for: dev.id),
+                                    onCommitRename: { newAlias in
+                                        commitInlineRename(newAlias, for: dev)
+                                    },
+                                    onCancelRename: {
+                                        exitInlineRename()
+                                    },
                                     language: lang
                                 )
                             }
@@ -584,12 +578,14 @@ struct MenuBarPopoverView: View {
             Spacer()
 
             Text(
-                isOptionPeekActive
-                    ? l10n.text(zh: "⌥ 硬件遥测透视中", en: "⌥ Hardware Telemetry Active")
-                    : l10n.text(zh: "点击卡片或按住 ⌥ 查看详情", en: "Click card or hold ⌥ for details")
+                renamingDeviceID != nil
+                    ? l10n.text(zh: "回车保存别名 · Esc 取消编辑", en: "Return to Save · Esc to Cancel")
+                    : (isOptionPeekActive
+                        ? l10n.text(zh: "⌥ 硬件遥测透视中", en: "⌥ Hardware Telemetry Active")
+                        : l10n.text(zh: "点击卡片或按住 ⌥ 查看详情", en: "Click card or hold ⌥ for details"))
             )
-            .font(.system(size: 10, weight: isOptionPeekActive ? .medium : .regular))
-            .foregroundStyle(isOptionPeekActive ? Color.accentColor : .secondary.opacity(0.75))
+            .font(.system(size: 10, weight: (isOptionPeekActive || renamingDeviceID != nil) ? .medium : .regular))
+            .foregroundStyle((isOptionPeekActive || renamingDeviceID != nil) ? Color.accentColor : .secondary.opacity(0.75))
             .lineLimit(1)
 
             Spacer()
@@ -648,6 +644,12 @@ struct MenuBarPopoverView: View {
         let monitor = PopoverKeyboardMonitor()
         monitor.start(
             onOptionChanged: { held in
+                if renamingDeviceID != nil {
+                    if isOptionPeekActive {
+                        isOptionPeekActive = false
+                    }
+                    return
+                }
                 guard held != isOptionPeekActive else { return }
                 if reduceMotion {
                     isOptionPeekActive = held
@@ -658,6 +660,10 @@ struct MenuBarPopoverView: View {
                 }
             },
             onEscapePressed: {
+                if renamingDeviceID != nil {
+                    exitInlineRename()
+                    return true
+                }
                 guard !expandedDeviceIDs.isEmpty || isHiddenSectionExpanded else {
                     return false
                 }
@@ -676,6 +682,80 @@ struct MenuBarPopoverView: View {
         keyEventMonitor = monitor
     }
 
+    private func beginInlineRename(for device: UnifiedDeviceSnapshot) {
+        let mutate = {
+            isOptionPeekActive = false
+            if preferences.isHidden(device.id) {
+                isHiddenSectionExpanded = true
+            } else if selectedFilter != .all && !selectedFilter.matches(device) {
+                selectedFilter = .all
+            }
+            renamingDeviceID = device.id
+        }
+        if reduceMotion {
+            mutate()
+        } else {
+            withAnimation(.snappy(duration: 0.18)) {
+                mutate()
+            }
+        }
+    }
+
+    private func exitInlineRename() {
+        guard renamingDeviceID != nil else { return }
+        if reduceMotion {
+            renamingDeviceID = nil
+        } else {
+            withAnimation(.snappy(duration: 0.16)) {
+                renamingDeviceID = nil
+            }
+        }
+    }
+
+    private func isDeviceRenderedForRename(_ deviceID: String) -> Bool {
+        if filteredVisibleDevices.contains(where: { $0.id == deviceID }) {
+            return true
+        }
+        if isHiddenSectionExpanded && hiddenDevices.contains(where: { $0.id == deviceID }) {
+            return true
+        }
+        return false
+    }
+
+    private func reconcileActiveRenameTarget() {
+        guard let activeRenameID = renamingDeviceID else { return }
+        if !isDeviceRenderedForRename(activeRenameID) {
+            renamingDeviceID = nil
+        }
+    }
+
+    private func commitInlineRename(_ newAlias: String?, for device: UnifiedDeviceSnapshot) {
+        let hadAlias = !preferences.customAlias(for: device.id)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        preferences.setAlias(newAlias, for: device.id)
+        exitInlineRename()
+        let trimmed = newAlias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            if hadAlias {
+                showToast(
+                    l10n.text(
+                        zh: "已恢复原始名称「\(device.displayName)」",
+                        en: "Restored “\(device.displayName)”"
+                    )
+                )
+            }
+        } else {
+            let effective = preferences.resolvedName(for: device)
+            showToast(
+                l10n.text(
+                    zh: "已将设备名称更新为「\(effective)」",
+                    en: "Renamed to “\(effective)”"
+                )
+            )
+        }
+    }
+
     // MARK: - Context Menu & Action Helpers
 
     private func cardActions(for device: UnifiedDeviceSnapshot, isHidden: Bool) -> AppleDeviceCardActions {
@@ -691,9 +771,12 @@ struct MenuBarPopoverView: View {
                 )
             },
             onRename: {
-                renamingDevice = device
+                beginInlineRename(for: device)
             },
             onToggleHide: {
+                if renamingDeviceID == device.id {
+                    exitInlineRename()
+                }
                 let name = preferences.resolvedName(for: device)
                 preferences.setHidden(!isHidden, for: device.id)
                 showToast(
@@ -729,7 +812,7 @@ struct MenuBarPopoverView: View {
         Button {
             actions.onRename()
         } label: {
-            Label(l10n.text(zh: "自定义设备别名…", en: "Rename Device…"), systemImage: "pencil")
+            Label(l10n.text(zh: "自定义设备别名", en: "Rename Device"), systemImage: "pencil")
         }
 
         Button {
@@ -827,162 +910,13 @@ struct MenuBarPopoverView: View {
             preferences: preferences
         )
     }
-
-    private func makeUnknownScanDriver() -> UnknownScanDriver {
-        UnknownScanDriver(
-            startScan: {
-                Self.mapScanResponse(store.startUnknownScan(durationSec: 30))
-            },
-            pollScan: {
-                Self.mapScanResponse(store.pollUnknownScan())
-            },
-            stopScan: {
-                _ = store.stopUnknownScan()
-            },
-            bindRule: { candidate in
-                guard let (vid, pid) = Self.parseVidPidHex(candidate.vidPidHex),
-                      let usagePage = Self.parseHexUInt16(candidate.usagePageHex),
-                      let reportId = Self.parseHexUInt8(candidate.reportIdHex)
-                else {
-                    return false
-                }
-                let usageVal = candidate.usageHex.flatMap(Self.parseHexUInt16)
-                let kindRaw = (candidate.reportKind ?? "input").lowercased()
-                let isInput = kindRaw != "feature"
-                let readLen = candidate.readLength ?? max(candidate.frameBytes.count, candidate.byteOffset + 1)
-                let profile = CustomHIDProfile(
-                    usagePage: usagePage,
-                    usage: (usageVal == 0) ? nil : usageVal,
-                    reportKind: isInput ? "input" : "feature",
-                    reportId: reportId,
-                    readLength: readLen,
-                    trigger: isInput ? Array(repeating: 0, count: 17) : nil,
-                    byteOffset: candidate.byteOffset
-                )
-                let resp = store.bindCustomHIDRule(
-                    vendorID: vid,
-                    productID: pid,
-                    deviceLabel: candidate.deviceLabel,
-                    profile: profile
-                )
-                let ok = (resp != nil && resp?.status != .error)
-                if ok {
-                    await store.refreshNow(userInitiated: false)
-                }
-                return ok
-            },
-            removeRule: { boundRule in
-                guard let (vid, pid) = Self.parseVidPidHex(boundRule.vidPidHex) else {
-                    return false
-                }
-                let resp = store.removeCustomHIDRule(vendorID: vid, productID: pid)
-                let ok = (resp != nil && resp?.status != .error)
-                if ok {
-                    await store.refreshNow(userInitiated: false)
-                }
-                return ok
-            }
-        )
-    }
-
-    private static func mapScanResponse(_ response: UnknownScanStepResponse?) -> UnknownScanPollResult {
-        guard let response else {
-            return UnknownScanPollResult(
-                isActive: false,
-                capturedFrameCount: 0,
-                candidates: [],
-                statusMessage: nil
-            )
-        }
-        let mapped: [CandidateBatteryByte] = response.byteCandidates.map { item in
-            let bytes = parseSampleHexBytes(item.sampleHex)
-            let confidence = item.changedFromBaseline
-                ? min(0.98, 0.88 + Double(min(item.observationCount, 5)) * 0.02)
-                : min(0.84, 0.68 + Double(min(item.observationCount, 5)) * 0.03)
-            return CandidateBatteryByte(
-                id: item.id,
-                deviceLabel: item.productName,
-                vidPidHex: "\(item.vendorHex):\(item.productHex)",
-                usagePageHex: String(format: "0x%04X", item.usagePage),
-                usageHex: item.usage == 0 ? nil : String(format: "0x%04X", item.usage),
-                reportIdHex: String(format: "0x%02X", item.reportId),
-                reportKind: item.reportKind,
-                readLength: item.readLength,
-                byteOffset: item.byteOffset,
-                interpretedPct: item.percent,
-                voltageMv: nil,
-                confidence: confidence,
-                frameBytes: bytes.isEmpty ? [item.reportId, item.rawValue] : bytes,
-                isLiveTelemetry: true,
-                category: inferCategory(from: item.productName)
-            )
-        }
-        return UnknownScanPollResult(
-            isActive: response.status == .scanning,
-            capturedFrameCount: Int(response.capturedFrames),
-            candidates: mapped,
-            statusMessage: response.error
-        )
-    }
-
-    private static func parseSampleHexBytes(_ hex: String) -> [UInt8] {
-        hex.split(whereSeparator: \.isWhitespace).compactMap { token in
-            let cleaned = token.hasPrefix("0x") || token.hasPrefix("0X")
-                ? String(token.dropFirst(2))
-                : String(token)
-            return UInt8(cleaned, radix: 16)
-        }
-    }
-
-    private static func parseVidPidHex(_ raw: String) -> (UInt16, UInt16)? {
-        let parts = raw.split(separator: ":")
-        guard parts.count == 2,
-              let vid = parseHexUInt16(String(parts[0])),
-              let pid = parseHexUInt16(String(parts[1]))
-        else {
-            return nil
-        }
-        return (vid, pid)
-    }
-
-    private static func parseHexUInt16(_ raw: String) -> UInt16? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
-            ? String(trimmed.dropFirst(2))
-            : trimmed
-        return UInt16(stripped, radix: 16)
-    }
-
-    private static func parseHexUInt8(_ raw: String) -> UInt8? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
-            ? String(trimmed.dropFirst(2))
-            : trimmed
-        return UInt8(stripped, radix: 16)
-    }
-
-    private static func inferCategory(from productName: String) -> DeviceCategory {
-        let lower = productName.lowercased()
-        if lower.contains("keyboard") || lower.contains("kbd") || lower.contains("键盘") {
-            return .keyboard
-        }
-        if lower.contains("headset") || lower.contains("headphone") || lower.contains("耳机") {
-            return .headset
-        }
-        if lower.contains("controller") || lower.contains("gamepad") || lower.contains("手柄") {
-            return .controller
-        }
-        if lower.contains("trackpad") || lower.contains("触控板") {
-            return .trackpad
-        }
-        return .mouse
-    }
 }
 
 /// Scoped `@MainActor` AppKit local keyboard monitor active solely while `MenuBarPopoverView` is open.
 ///
 /// Tracks `⌥` (`Option`) modifier holds for zero-click telemetry peeking and handles `Esc` (`keyCode == 53`)
-/// to collapse expanded drawers before allowing `MenuBarExtra` to dismiss the window.
+/// in priority order: exit active inline alias editing first, then collapse expanded drawers and hidden
+/// section, before allowing `MenuBarExtra` to dismiss the window.
 @MainActor
 private final class PopoverKeyboardMonitor {
     private var token: Any?
@@ -1002,6 +936,10 @@ private final class PopoverKeyboardMonitor {
                     return false
                 }
                 if eventType == .keyDown && keyCode == 53 {
+                    if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                       textView.hasMarkedText() {
+                        return false
+                    }
                     return onEscapePressed()
                 }
                 return false
@@ -1121,111 +1059,6 @@ private struct FilterCapsuleButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-    }
-}
-
-/// Native macOS sheet for configuring or resetting a custom display alias on a tracked device.
-struct DeviceAliasEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    /// Target device snapshot being renamed.
-    let device: UnifiedDeviceSnapshot
-    /// Observable localization controller.
-    @Bindable var l10n: OmniL10n
-    /// Callback invoked with the new trimmed alias (or `nil` to restore hardware name).
-    let onSave: @MainActor (String?) -> Void
-
-    @State private var draftAlias: String
-
-    /// Creates the custom alias editor sheet.
-    ///
-    /// - Parameters:
-    ///   - device: Hardware device being customized.
-    ///   - currentAlias: Existing custom alias string, or empty if unset.
-    ///   - l10n: Observable localization controller (defaults to `.shared`).
-    ///   - onSave: `@MainActor` save handler.
-    init(
-        device: UnifiedDeviceSnapshot,
-        currentAlias: String,
-        l10n: OmniL10n = .shared,
-        onSave: @escaping @MainActor (String?) -> Void
-    ) {
-        self.device = device
-        self.l10n = l10n
-        self.onSave = onSave
-        self._draftAlias = State(initialValue: currentAlias)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 11) {
-                AppleBatteryRingGauge(
-                    device: device,
-                    diameter: 40,
-                    lineWidth: 3.8,
-                    language: l10n.resolved
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(l10n.text(zh: "自定义设备别名", en: "Rename Device"))
-                        .font(.system(size: 14.5, weight: .semibold))
-                    Text(l10n.text(zh: "原始名称：\(device.displayName)", en: "Hardware Name: \(device.displayName)"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                TextField(
-                    l10n.text(
-                        zh: "输入自定义别名（留空则恢复默认名称）",
-                        en: "Custom alias (leave empty to reset)"
-                    ),
-                    text: $draftAlias
-                )
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        commitAndDismiss()
-                    }
-                Text(
-                    l10n.text(
-                        zh: "别名将同步显示于菜单栏弹窗、菜单栏固定读数与桌面 WidgetKit 小组件。",
-                        en: "Aliases sync across the menu bar popover, pinned readouts, and desktop widgets."
-                    )
-                )
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack {
-                Button(l10n.text(zh: "恢复原名", en: "Reset")) {
-                    onSave(nil)
-                    dismiss()
-                }
-                .disabled(draftAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                Button(l10n.text(zh: "取消", en: "Cancel")) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button(l10n.text(zh: "保存", en: "Save")) {
-                    commitAndDismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(18)
-        .frame(width: 340)
-    }
-
-    private func commitAndDismiss() {
-        let trimmed = draftAlias.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave(trimmed.isEmpty ? nil : trimmed)
-        dismiss()
     }
 }
 
