@@ -130,18 +130,30 @@ public final class BatteryDashboardStore {
         }
         appliedEnableHeadsetCLI = enableHeadsetCLI
 
-        rustBridge.triggerRefresh(includeIDevice: userInitiated)
-        async let macDevicesTask = macPowerCollector.collect()
-        async let btDevicesTask = systemBTCollector.collect()
-        async let bleDevicesTask = enableL1BLE ? continuityBLECollector.collect(nowUnix: nowUnix) : []
-        async let headsetDevicesTask = enableHeadsetCLI ? headsetCLIBridge.collect(enabled: true) : []
+        let (macDevices, rustDevices, headsetDevices, btDevices, bleDevices) = await Self.collectRefreshPassInOrder(
+            triggerRustRefresh: { [rustBridge] in
+                rustBridge.triggerRefresh(includeIDevice: userInitiated)
+            },
+            collectAsyncCollectors: { [macPowerCollector, systemBTCollector, continuityBLECollector, headsetCLIBridge] in
+                async let macDevicesTask = macPowerCollector.collect()
+                async let btDevicesTask = systemBTCollector.collect()
+                async let bleDevicesTask = enableL1BLE ? continuityBLECollector.collect(nowUnix: nowUnix) : []
+                async let headsetDevicesTask = enableHeadsetCLI ? headsetCLIBridge.collect(enabled: true) : []
 
-        let rustDevices = rustBridge.readSnapshot()?.devices ?? []
-        let macDevices = await macDevicesTask
-        let btDevices = await btDevicesTask
-        let bleDevices = await bleDevicesTask
-        let headsetDevices = await headsetDevicesTask
-        self.macBatteryDiagnostics = await macPowerCollector.latestDiagnostics
+                let macDevices = await macDevicesTask
+                let btDevices = await btDevicesTask
+                let bleDevices = await bleDevicesTask
+                let headsetDevices = await headsetDevicesTask
+                let diagnostics = await macPowerCollector.latestDiagnostics
+                return (macDevices, btDevices, bleDevices, headsetDevices, diagnostics)
+            },
+            readRustSnapshot: { [rustBridge] in
+                rustBridge.readSnapshot()?.devices ?? []
+            },
+            applyMacDiagnostics: { diagnostics in
+                self.macBatteryDiagnostics = diagnostics
+            }
+        )
 
         let combined = macDevices + rustDevices + headsetDevices + btDevices + bleDevices
         let deduplicated = Self.mergeAndDeduplicate(combined)
@@ -171,6 +183,52 @@ public final class BatteryDashboardStore {
             devices: ordered
         )
         commit(next: next)
+    }
+
+    /// Executes a single collection pass in strict cold-start-friendly order:
+    /// 1. Signals the Rust background engine (`triggerRustRefresh`) first so `hid-poller` runs
+    ///    concurrently with native macOS collectors.
+    /// 2. Awaits all asynchronous macOS collectors (`collectAsyncCollectors`) and updates host
+    ///    battery diagnostics (`applyMacDiagnostics`).
+    /// 3. Reads the Rust snapshot (`readRustSnapshot`) only *after* those `await`s complete so
+    ///    the very first cold-start refresh pass absorbs `hid-poller`'s initial frame directly.
+    ///
+    /// - Parameters:
+    ///   - triggerRustRefresh: Closure that wakes the Rust `hid-poller` / `idevice` worker.
+    ///   - collectAsyncCollectors: Async closure gathering Mac power, Bluetooth, BLE, headset
+    ///     snapshots, and optional `MacBatteryDiagnostics`.
+    ///   - readRustSnapshot: Closure reading the latest non-blocking Rust snapshot devices.
+    ///   - applyMacDiagnostics: Main-actor callback storing host `MacBatteryDiagnostics`.
+    /// - Returns: Tuple of per-channel device arrays in canonical merge order.
+    public static func collectRefreshPassInOrder(
+        triggerRustRefresh: () -> Void,
+        collectAsyncCollectors: () async -> (
+            macDevices: [UnifiedDeviceSnapshot],
+            btDevices: [UnifiedDeviceSnapshot],
+            bleDevices: [UnifiedDeviceSnapshot],
+            headsetDevices: [UnifiedDeviceSnapshot],
+            diagnostics: MacBatteryDiagnostics?
+        ),
+        readRustSnapshot: () -> [UnifiedDeviceSnapshot],
+        applyMacDiagnostics: (MacBatteryDiagnostics?) -> Void
+    ) async -> (
+        macDevices: [UnifiedDeviceSnapshot],
+        rustDevices: [UnifiedDeviceSnapshot],
+        headsetDevices: [UnifiedDeviceSnapshot],
+        btDevices: [UnifiedDeviceSnapshot],
+        bleDevices: [UnifiedDeviceSnapshot]
+    ) {
+        triggerRustRefresh()
+        let collected = await collectAsyncCollectors()
+        applyMacDiagnostics(collected.diagnostics)
+        let rustDevices = readRustSnapshot()
+        return (
+            macDevices: collected.macDevices,
+            rustDevices: rustDevices,
+            headsetDevices: collected.headsetDevices,
+            btDevices: collected.btDevices,
+            bleDevices: collected.bleDevices
+        )
     }
 
     /// Updates the periodic polling interval (clamped to `15...3600` seconds) and reschedules

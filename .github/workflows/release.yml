@@ -1,0 +1,397 @@
+name: OmniBattery Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Create/update GitHub Release and optionally sync Homebrew Tap (default false = dry-run artifact only)"
+        required: false
+        type: boolean
+        default: false
+      target_tag:
+        description: "Exact existing Git tag pointing to this commit (required when publish_release=true, e.g. v0.1.0)"
+        required: false
+        type: string
+        default: ""
+      require_notarization:
+        description: "Fail fast if Developer ID signing & Apple notarization credentials are not configured"
+        required: false
+        type: boolean
+        default: false
+      sync_homebrew_tap:
+        description: "Dispatch omnibattery-release event to JingYao152/homebrew-tap after publishing Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: macOS 15 Dual-Mode Universal Build, Sign & Release
+    runs-on: macos-15
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable with Universal Darwin targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install XcodeGen & OpenSpec CLI
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          if ! command -v openspec >/dev/null 2>&1; then
+            npm install -g @fission-ai/openspec
+          fi
+          openspec --version
+
+      - name: Run Google SWE 6-gate presubmit suite
+        run: ./scripts/verify-all.sh
+
+      - name: Configure temporary Developer ID keychain (if Secrets present)
+        id: signing
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          DEVELOPER_ID_APP_SECRET: ${{ secrets.DEVELOPER_ID_APP }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" && -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" && -z "${APPLE_TEAM_ID:-}" && -z "${DEVELOPER_ID_APP_SECRET:-}" ]]; then
+            echo "has_signing=false" >> "${GITHUB_OUTPUT}"
+            echo "No Developer ID Secrets configured; automatically falling back to --unsigned Hardened Runtime mode."
+            exit 0
+          fi
+          if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" || -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Error: Partial Developer ID Secrets detected. Set all three of APPLE_DEVELOPER_ID_P12_BASE64, APPLE_DEVELOPER_ID_P12_PASSWORD, and APPLE_TEAM_ID (or leave all signing secrets unset for --unsigned fallback)." >&2
+            exit 1
+          fi
+
+          P12_PATH="${RUNNER_TEMP}/omnibattery-dev-id.p12"
+          TEMP_KEYCHAIN="${RUNNER_TEMP}/omnibattery-signing.keychain-db"
+          ORIG_KEYCHAINS_FILE="${RUNNER_TEMP}/omnibattery-orig-keychains.txt"
+
+          /usr/bin/python3 - "${P12_PATH}" <<'PY'
+          import base64, os, sys
+          dest = sys.argv[1]
+          raw = os.environ.get("APPLE_DEVELOPER_ID_P12_BASE64", "")
+          cleaned = "".join(raw.split())
+          if not cleaned:
+              sys.stderr.write("Error: APPLE_DEVELOPER_ID_P12_BASE64 is empty.\n")
+              sys.exit(1)
+          decoded = base64.b64decode(cleaned, validate=True)
+          fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          try:
+              os.write(fd, decoded)
+          finally:
+              os.close(fd)
+          PY
+
+          KEYCHAIN_PASS="$(/usr/bin/python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::${KEYCHAIN_PASS}"
+
+          security list-keychains -d user | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//' | awk 'NF > 0' > "${ORIG_KEYCHAINS_FILE}"
+          ORIG_KEYCHAINS=()
+          while IFS= read -r kc; do
+            ORIG_KEYCHAINS+=("${kc}")
+          done < "${ORIG_KEYCHAINS_FILE}"
+
+          rm -f "${TEMP_KEYCHAIN}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${TEMP_KEYCHAIN}"
+          security set-keychain-settings "${TEMP_KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${TEMP_KEYCHAIN}"
+
+          if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" "${TEMP_KEYCHAIN}"
+          else
+            security list-keychains -d user -s "${TEMP_KEYCHAIN}"
+          fi
+
+          security import "${P12_PATH}" \
+            -P "${APPLE_DEVELOPER_ID_P12_PASSWORD}" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "${TEMP_KEYCHAIN}"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "${KEYCHAIN_PASS}" \
+            "${TEMP_KEYCHAIN}"
+
+          RESOLVED_IDENTITY="${DEVELOPER_ID_APP_SECRET:-}"
+          if [[ -z "${RESOLVED_IDENTITY}" ]]; then
+            RESOLVED_IDENTITY="$(security find-identity -v -p codesigning "${TEMP_KEYCHAIN}" | sed -nE 's/.*"(Developer ID Application:[^"]+)".*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "${RESOLVED_IDENTITY}" ]]; then
+            echo "Error: Imported .p12 did not yield a valid 'Developer ID Application' identity." >&2
+            exit 1
+          fi
+
+          echo "has_signing=true" >> "${GITHUB_OUTPUT}"
+          echo "developer_id_app=${RESOLVED_IDENTITY}" >> "${GITHUB_OUTPUT}"
+          echo "Temporary Developer ID keychain configured."
+
+      - name: Build Universal .zip/.dmg, sign/notarize & run full preflight audit
+        id: build
+        env:
+          HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
+          DEVELOPER_ID_APP: ${{ steps.signing.outputs.developer_id_app }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          REQUIRE_NOTARIZATION: ${{ inputs.require_notarization || false }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=(--skip-tests)
+          if [[ "${REQUIRE_NOTARIZATION}" == "true" ]]; then
+            EXTRA_ARGS+=(--require-notarization)
+          fi
+
+          if [[ "${HAS_SIGNING}" == "true" ]]; then
+            ./scripts/release.sh "${EXTRA_ARGS[@]}"
+          else
+            ./scripts/release.sh --unsigned "${EXTRA_ARGS[@]}"
+          fi
+
+          ./scripts/preflight-release.sh
+
+          /usr/bin/python3 - dist/release-metadata.json "${GITHUB_OUTPUT}" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              m = json.load(fh)
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              out.write(f"version={m['version']}\n")
+              out.write(f"tag={m['tag']}\n")
+              out.write(f"zip_name={m['zip_name']}\n")
+              out.write(f"zip_path={m['zip_path']}\n")
+              out.write(f"zip_sha256={m['zip_sha256']}\n")
+              out.write(f"dmg_name={m['dmg_name']}\n")
+              out.write(f"dmg_path={m['dmg_path']}\n")
+              out.write(f"dmg_sha256={m['dmg_sha256']}\n")
+              out.write(f"signing_mode={m['signing_mode']}\n")
+              out.write(f"notarized={'true' if m['notarized'] else 'false'}\n")
+              out.write(f"unsigned={'true' if m['unsigned'] else 'false'}\n")
+          PY
+
+      - name: Validate tag and publish eligibility
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          PUBLISH_INPUT: ${{ inputs.publish_release || false }}
+          TARGET_TAG_INPUT: ${{ inputs.target_tag || '' }}
+          SYNC_TAP_INPUT: ${{ inputs.sync_homebrew_tap }}
+          BUILT_TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${REF_NAME}" != "${BUILT_TAG}" ]]; then
+              echo "Error: Pushed tag '${REF_NAME}' does not match built version tag '${BUILT_TAG}'." >&2
+              exit 1
+            fi
+            echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${REF_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "should_sync_tap=true" >> "${GITHUB_OUTPUT}"
+          else
+            if [[ "${PUBLISH_INPUT}" != "true" ]]; then
+              echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+              echo "release_tag=" >> "${GITHUB_OUTPUT}"
+              echo "should_sync_tap=false" >> "${GITHUB_OUTPUT}"
+              echo "workflow_dispatch dry-run (publish_release=false): skipping GitHub Release & Homebrew Tap dispatch."
+              exit 0
+            fi
+            if [[ -z "${TARGET_TAG_INPUT}" ]]; then
+              echo "Error: target_tag is required when publish_release=true." >&2
+              exit 1
+            fi
+            if [[ "${TARGET_TAG_INPUT}" != "${BUILT_TAG}" ]]; then
+              echo "Error: target_tag '${TARGET_TAG_INPUT}' does not match built version tag '${BUILT_TAG}'." >&2
+              exit 1
+            fi
+            TAG_COMMIT="$(git rev-parse -q --verify "refs/tags/${TARGET_TAG_INPUT}^{commit}" || true)"
+            if [[ -z "${TAG_COMMIT}" || "${TAG_COMMIT}" != "${COMMIT_SHA}" ]]; then
+              echo "Error: refs/tags/${TARGET_TAG_INPUT} (${TAG_COMMIT:-missing}) does not point to current commit ${COMMIT_SHA}." >&2
+              exit 1
+            fi
+            echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${TARGET_TAG_INPUT}" >> "${GITHUB_OUTPUT}"
+            if [[ "${SYNC_TAP_INPUT:-true}" == "true" ]]; then
+              echo "should_sync_tap=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "should_sync_tap=false" >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniBattery-${{ steps.build.outputs.tag }}-${{ steps.build.outputs.signing_mode }}
+          path: |
+            dist/OmniBattery-*-macos.zip
+            dist/OmniBattery-*-macos.zip.sha256
+            dist/OmniBattery-*-macos.dmg
+            dist/OmniBattery-*-macos.dmg.sha256
+            dist/release-metadata.json
+          retention-days: 14
+
+      - name: Publish or update GitHub Release (with --unsigned anti-clobber guard)
+        id: publish
+        if: steps.gate.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.gate.outputs.release_tag }}
+          BUILT_VERSION: ${{ steps.build.outputs.version }}
+          SIGNING_MODE: ${{ steps.build.outputs.signing_mode }}
+          ZIP_NAME: ${{ steps.build.outputs.zip_name }}
+          ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          DMG_NAME: ${{ steps.build.outputs.dmg_name }}
+          DMG_PATH: ${{ steps.build.outputs.dmg_path }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            # Fail-closed asset inspection (no `|| true`): any API or JSON parsing failure
+            # aborts non-zero rather than silently falling through to `--clobber`.
+            RELEASE_ASSETS_JSON="$(gh release view "${RELEASE_TAG}" --json assets)"
+            EXISTING_ASSETS="$(RELEASE_ASSETS_JSON="${RELEASE_ASSETS_JSON}" /usr/bin/python3 - "${ZIP_NAME}" "${DMG_NAME}" <<'PY'
+          import json, os, sys
+          targets = set(sys.argv[1:3])
+          data = json.loads(os.environ["RELEASE_ASSETS_JSON"])
+          names = [a.get("name", "") for a in data.get("assets", []) if isinstance(a, dict)]
+          hits = [n for n in names if n in targets]
+          print(", ".join(hits))
+          PY
+            )"
+            if [[ "${SIGNING_MODE}" == "unsigned" && -n "${EXISTING_ASSETS}" ]]; then
+              echo "Error: Refusing --clobber in --unsigned mode! Existing release '${RELEASE_TAG}' already contains: ${EXISTING_ASSETS}. Aborting to protect previously published/signed assets." >&2
+              exit 1
+            fi
+            echo "Updating existing GitHub Release '${RELEASE_TAG}'..."
+            gh release upload "${RELEASE_TAG}" \
+              "${ZIP_PATH}" "${ZIP_PATH}.sha256" \
+              "${DMG_PATH}" "${DMG_PATH}.sha256" \
+              --clobber
+          else
+            CREATE_ARGS=(
+              release create "${RELEASE_TAG}"
+              "${ZIP_PATH}" "${ZIP_PATH}.sha256"
+              "${DMG_PATH}" "${DMG_PATH}.sha256"
+              --title "OmniBattery ${RELEASE_TAG}"
+              --generate-notes
+            )
+            if [[ "${BUILT_VERSION}" == 0.* || "${RELEASE_TAG}" == *-* ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            echo "Creating GitHub Release '${RELEASE_TAG}'..."
+            gh "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Dispatch omnibattery-release to JingYao152/homebrew-tap
+        id: tap
+        if: steps.gate.outputs.should_publish == 'true' && steps.gate.outputs.should_sync_tap == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "dispatched=false" >> "${GITHUB_OUTPUT}"
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping JingYao152/homebrew-tap dispatch."
+            exit 0
+          fi
+
+          PAYLOAD="$(/usr/bin/python3 - dist/release-metadata.json <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              m = json.load(fh)
+          body = {
+              "event_type": "omnibattery-release",
+              "client_payload": {
+                  "version": m["version"],
+                  "sha256": m["zip_sha256"],
+                  "unsigned": bool(m["unsigned"]),
+              },
+          }
+          print(json.dumps(body))
+          PY
+          )"
+
+          GH_TOKEN="${HOMEBREW_TAP_TOKEN}" gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            repos/JingYao152/homebrew-tap/dispatches \
+            --input - <<< "${PAYLOAD}"
+
+          echo "dispatched=true" >> "${GITHUB_OUTPUT}"
+          echo "Dispatched omnibattery-release to JingYao152/homebrew-tap."
+
+      - name: Write workflow summary
+        if: always() && steps.build.outcome == 'success'
+        env:
+          BUILT_TAG: ${{ steps.build.outputs.tag }}
+          BUILT_VERSION: ${{ steps.build.outputs.version }}
+          SIGNING_MODE: ${{ steps.build.outputs.signing_mode }}
+          NOTARIZED: ${{ steps.build.outputs.notarized }}
+          ZIP_SHA256: ${{ steps.build.outputs.zip_sha256 }}
+          DMG_SHA256: ${{ steps.build.outputs.dmg_sha256 }}
+          RELEASE_PUBLISHED: ${{ steps.publish.outcome == 'success' }}
+          TAP_DISPATCHED: ${{ steps.tap.outputs.dispatched || 'false' }}
+        run: |
+          {
+            echo "## OmniBattery Universal Release Summary"
+            echo ""
+            echo "- **Tag / Version**: \`${BUILT_TAG}\` (\`${BUILT_VERSION}\`)"
+            echo "- **Signing Mode**: \`${SIGNING_MODE}\`"
+            echo "- **Notarized**: \`${NOTARIZED}\`"
+            echo "- **ZIP SHA-256**: \`${ZIP_SHA256}\`"
+            echo "- **DMG SHA-256**: \`${DMG_SHA256}\`"
+            echo "- **GitHub Release Published**: \`${RELEASE_PUBLISHED}\`"
+            echo "- **Homebrew Tap Dispatched**: \`${TAP_DISPATCHED}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean up temporary keychain & secret files
+        if: always()
+        run: |
+          set -euo pipefail
+          ORIG_KEYCHAINS_FILE="${RUNNER_TEMP}/omnibattery-orig-keychains.txt"
+          TEMP_KEYCHAIN="${RUNNER_TEMP}/omnibattery-signing.keychain-db"
+          P12_PATH="${RUNNER_TEMP}/omnibattery-dev-id.p12"
+
+          if [[ -f "${ORIG_KEYCHAINS_FILE}" ]]; then
+            ORIG_KEYCHAINS=()
+            while IFS= read -r kc; do
+              [[ -n "${kc}" ]] && ORIG_KEYCHAINS+=("${kc}")
+            done < "${ORIG_KEYCHAINS_FILE}"
+            if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" || true
+            fi
+          fi
+
+          if [[ -f "${TEMP_KEYCHAIN}" ]]; then
+            security delete-keychain "${TEMP_KEYCHAIN}" || true
+          fi
+
+          rm -f "${P12_PATH}" "${ORIG_KEYCHAINS_FILE}" "${RUNNER_TEMP}"/omnibattery-*.p8

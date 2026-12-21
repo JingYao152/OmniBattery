@@ -35,6 +35,11 @@ public enum AppGroupStore {
     }
 
     /// Evaluates whether `next` differs meaningfully enough from `previous` to wake `chronod`.
+    ///
+    /// Triggers an immediate timeline reload when `previous` is `nil`, the 15-minute quiet window
+    /// elapsed, device count changed, any device toggled `chargingState` / `presence` /
+    /// `hasKnownReading` (e.g., a cold-start light-sleep placeholder waking with its first real
+    /// battery reading), or any device's `capacityPct` changed by at least `2%`.
     public static func shouldReloadWidget(previous: UnifiedSnapshot?, next: UnifiedSnapshot) -> Bool {
         guard let previous else { return true }
         if next.generatedAtUnix >= previous.generatedAtUnix + widgetReloadMinIntervalSec {
@@ -46,7 +51,10 @@ public enum AppGroupStore {
         let prevById = Dictionary(uniqueKeysWithValues: previous.devices.map { ($0.id, $0) })
         for dev in next.devices {
             guard let old = prevById[dev.id] else { return true }
-            if old.chargingState != dev.chargingState || old.presence != dev.presence {
+            if old.chargingState != dev.chargingState
+                || old.presence != dev.presence
+                || old.hasKnownReading != dev.hasKnownReading
+            {
                 return true
             }
             if abs(Int(old.capacityPct) - Int(dev.capacityPct)) >= widgetReloadMinDeltaPct {

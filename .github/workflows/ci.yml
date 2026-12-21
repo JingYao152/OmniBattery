@@ -1,0 +1,57 @@
+name: OmniBattery CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: macOS 15 Presubmit, Universal Build & Preflight Gate
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with Universal Darwin targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install XcodeGen & OpenSpec CLI
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          if ! command -v openspec >/dev/null 2>&1; then
+            npm install -g @fission-ai/openspec
+          fi
+          openspec --version
+
+      - name: Run Google SWE 6-gate presubmit suite
+        run: ./scripts/verify-all.sh
+
+      - name: Build Universal unsigned Release (.zip + .dmg)
+        run: ./scripts/release.sh --unsigned --skip-tests
+
+      - name: Run full release preflight artifact audit
+        run: ./scripts/preflight-release.sh
+
+      - name: Run Homebrew Cask updater offline self-test
+        run: ./scripts/update-cask.sh --self-test

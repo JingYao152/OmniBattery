@@ -1,34 +1,73 @@
 #!/usr/bin/env bash
-# Builds Release OmniBattery.app (Rust staticlib + Swift 6 dual-target bundle),
-# installs it to ~/Applications/OmniBattery.app with ad-hoc signing, and launches it.
+# Builds a true Universal (arm64 + x86_64) Release OmniBattery.app with Apple HIG AppIcon
+# and Hardened Runtime (without restricted ad-hoc App Group entitlements for macOS 15 amfid safety),
+# installs it to ~/Applications/OmniBattery.app, verifies slices & signature, and launches it.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-echo "[1/3] Building Rust core staticlib (37 2.4G drivers + idevice-backend)..."
-./scripts/build-rust-universal.sh
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omnibattery-install.XXXXXX")"
+trap 'rm -rf "${TEMP_DIR}"' EXIT
 
-echo "[2/3] Generating Xcode project & compiling Swift 6 Release bundle..."
+echo "[1/4] Building Universal Rust core staticlib (arm64 + x86_64)..."
+./scripts/build-rust-universal.sh --require-universal
+
+echo "[2/4] Generating Xcode project & compiling Universal Swift 6 Release bundle..."
 (cd "${ROOT_DIR}/macos" && xcodegen generate)
 xcodebuild \
   -project "${ROOT_DIR}/macos/OmniBattery.xcodeproj" \
   -scheme OmniBattery \
   -configuration Release \
   -derivedDataPath "${ROOT_DIR}/macos/build/DerivedData" \
+  ARCHS="arm64 x86_64" \
+  ONLY_ACTIVE_ARCH=NO \
   CODE_SIGNING_ALLOWED=NO \
   build >/dev/null
 
-echo "[3/3] Installing & launching ~/Applications/OmniBattery.app..."
+echo "[3/4] Installing & inside-out Hardened Runtime signing ~/Applications/OmniBattery.app..."
+INSTALL_APP="${HOME}/Applications/OmniBattery.app"
+WIDGET_APPEX="${INSTALL_APP}/Contents/PlugIns/OmniBatteryWidgetExtension.appex"
+UNSIGNED_WIDGET_ENT="${TEMP_DIR}/OmniBatteryWidget.unsigned.entitlements"
+cat > "${UNSIGNED_WIDGET_ENT}" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
 mkdir -p "${HOME}/Applications"
 pkill -x OmniBattery 2>/dev/null || true
-rm -rf "${HOME}/Applications/OmniBattery.app"
-cp -R "${ROOT_DIR}/macos/build/DerivedData/Build/Products/Release/OmniBattery.app" "${HOME}/Applications/OmniBattery.app"
-xattr -cr "${HOME}/Applications/OmniBattery.app"
-codesign --force --deep --sign - "${HOME}/Applications/OmniBattery.app"
-codesign -vv "${HOME}/Applications/OmniBattery.app"
+rm -rf "${INSTALL_APP}"
+ditto "${ROOT_DIR}/macos/build/DerivedData/Build/Products/Release/OmniBattery.app" "${INSTALL_APP}"
+xattr -cr "${INSTALL_APP}"
+
+codesign --force --sign - --timestamp=none --options runtime --entitlements "${UNSIGNED_WIDGET_ENT}" "${WIDGET_APPEX}"
+codesign --force --sign - --timestamp=none --options runtime "${INSTALL_APP}"
+
+echo "[4/4] Verifying Universal slices, AppIcon.icns & signature, then launching..."
+codesign --verify --deep --strict "${INSTALL_APP}"
+APP_ARCHS="$(lipo -archs "${INSTALL_APP}/Contents/MacOS/OmniBattery")"
+WIDGET_ARCHS="$(lipo -archs "${WIDGET_APPEX}/Contents/MacOS/OmniBatteryWidgetExtension")"
+if [[ "${APP_ARCHS}" != *arm64* || "${APP_ARCHS}" != *x86_64* ]]; then
+  echo "[ERR] Installed app is not Universal: ${APP_ARCHS}" >&2
+  exit 1
+fi
+if [[ "${WIDGET_ARCHS}" != *arm64* || "${WIDGET_ARCHS}" != *x86_64* ]]; then
+  echo "[ERR] Installed widget extension is not Universal: ${WIDGET_ARCHS}" >&2
+  exit 1
+fi
+if [[ ! -s "${INSTALL_APP}/Contents/Resources/AppIcon.icns" ]]; then
+  echo "[ERR] Missing AppIcon.icns in ${INSTALL_APP}/Contents/Resources/" >&2
+  exit 1
+fi
+echo "      Verified Universal slices (App: ${APP_ARCHS}, Widget: ${WIDGET_ARCHS}) & AppIcon.icns."
 
 rm -rf "${ROOT_DIR}/macos/build" "${ROOT_DIR}/macos/OmniBattery.xcodeproj"
-open "${HOME}/Applications/OmniBattery.app"
-echo "Launched ${HOME}/Applications/OmniBattery.app successfully."
+open "${INSTALL_APP}"
+echo "Launched ${INSTALL_APP} successfully."
