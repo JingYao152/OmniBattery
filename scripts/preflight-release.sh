@@ -129,7 +129,7 @@ for wf in "${WORKFLOWS_DIR}"/*.yml; do
 done
 
 ruby -c "${CASK_FILE}" >/dev/null || fail "Ruby syntax check failed for ${CASK_FILE}"
-grep -Fq 'strategy :github_latest' "${CASK_FILE}" || fail "Cask missing livecheck strategy :github_latest"
+grep -Eq 'strategy :github_(latest|releases)' "${CASK_FILE}" || fail "Cask missing livecheck strategy :github_latest/:github_releases"
 grep -Fq 'xattr -cr' "${CASK_FILE}" || fail "Cask missing unnotarized xattr -cr caveats"
 grep -Fq 'zap trash:' "${CASK_FILE}" || fail "Cask missing zap trash block"
 ruby -e '
