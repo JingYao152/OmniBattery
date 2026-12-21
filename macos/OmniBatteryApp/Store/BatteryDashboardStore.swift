@@ -1,16 +1,36 @@
+import AppKit
 import Foundation
 import Observation
 
 /// `@MainActor` reactive state coordinator merging battery snapshots from the Rust C-FFI core
-/// (`RustCoreBridge`), internal `MacPowerCollector`, and zero-TCC `SystemBTCollector`, then
-/// persisting throttled snapshots to `AppGroupStore` for `WidgetKit`.
+/// (`RustCoreBridge`), internal `MacPowerCollector`, zero-TCC `SystemBTCollector`, opt-in
+/// `ContinuityBLECollector`, and opt-in `HeadsetCLIBridge`, then persisting throttled snapshots
+/// to `AppGroupStore` for `WidgetKit`.
+///
+/// Manages configurable background periodic polling, pauses all timers/BLE scanning during macOS
+/// sleep (`NSWorkspace.willSleepNotification`), and triggers an immediate full refresh on wake
+/// (`NSWorkspace.didWakeNotification`).
 @MainActor
 @Observable
 public final class BatteryDashboardStore {
+    /// Default periodic background polling cadence in seconds (`60s`).
+    public static let defaultPollIntervalSec: Int = 60
+    /// Minimum allowed background polling interval (`15s`) to keep idle CPU low.
+    public static let minPollIntervalSec: Int = 15
+    /// Maximum allowed background polling interval (`3600s`).
+    public static let maxPollIntervalSec: Int = 3600
+
     /// Latest unified device snapshot rendered by the Control Center menu bar popover.
     public private(set) var snapshot: UnifiedSnapshot = .empty()
     /// Indicates whether an asynchronous hardware refresh cycle is currently running.
     public private(set) var isRefreshing: Bool = false
+    /// Latest `AppleSmartBattery` health and cycle diagnostics (`nil` on battery-less desktop Macs).
+    public private(set) var macBatteryDiagnostics: MacBatteryDiagnostics?
+    /// Indicates whether the host Mac is currently asleep (polling paused).
+    public private(set) var isSystemSleeping: Bool = false
+    /// Active background polling interval in seconds synchronized from `UserDefaults`.
+    public private(set) var pollIntervalSeconds: Int = BatteryDashboardStore.defaultPollIntervalSec
+
     /// Enables the Apple HIG visual showcase dataset when previewing UI without live peripherals.
     public var useShowcasePreview: Bool = false {
         didSet {
@@ -21,23 +41,72 @@ public final class BatteryDashboardStore {
     private let rustBridge = RustCoreBridge()
     private let macPowerCollector = MacPowerCollector()
     private let systemBTCollector = SystemBTCollector()
+    private let continuityBLECollector = ContinuityBLECollector()
+    private let headsetCLIBridge = HeadsetCLIBridge()
+    private let defaults: UserDefaults
 
-    /// Initializes the store and triggers an initial non-blocking baseline collection pass.
-    public init() {
-        Task {
-            await refreshNow(userInitiated: false)
+    private var appliedEnableL1BLE: Bool = false
+    private var appliedEnableHeadsetCLI: Bool = false
+    private var pendingRefreshUserInitiated: Bool?
+    private var lastRefreshDate: Date = .distantPast
+    private let lifecycleBag = LifecycleObserverBag()
+
+    /// Initializes the store, subscribes to `NSWorkspace` sleep/wake and `UserDefaults` preference
+    /// updates, starts passive IOKit power-change listening, and launches the background polling loop.
+    ///
+    /// - Parameter defaults: `UserDefaults` backing user preferences (`pollIntervalSec`,
+    ///   `enableL1ContinuityBLE`, `enableExternalHeadsetCLI`). Defaults to `.standard`.
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.pollIntervalSeconds = Self.readClampedPollInterval(from: defaults)
+        self.appliedEnableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
+        self.appliedEnableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
+
+        registerWorkspaceSleepWakeObservers()
+        registerPreferenceObserver()
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.continuityBLECollector.setEnabled(self.appliedEnableL1BLE)
+            await self.macPowerCollector.startMonitoring { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.handlePassivePowerEvent()
+                }
+            }
+            await self.refreshNow(userInitiated: false)
+            self.restartPollingLoop()
         }
     }
 
-    /// Executes an immediate collection pass across all enabled local channels and atomically
-    /// updates the shared App Group JSON snapshot if widget throttle rules permit.
+    /// Executes an immediate collection pass across all enabled local channels, deduplicates
+    /// cross-channel records for the same physical device, and atomically updates the shared
+    /// App Group JSON snapshot if widget throttle rules permit.
+    ///
+    /// If another refresh pass is already in flight, coalesces at most one pending follow-up pass
+    /// (preserving `userInitiated: true` if either request was user-initiated) so system wake,
+    /// Settings toggles, and showcase switches are never silently dropped.
     ///
     /// - Parameter userInitiated: When `true`, forces an immediate Rust `idevice` + HID refresh.
     public func refreshNow(userInitiated: Bool) async {
-        guard !isRefreshing else { return }
+        if isRefreshing {
+            pendingRefreshUserInitiated = (pendingRefreshUserInitiated ?? false) || userInitiated
+            return
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            lastRefreshDate = Date()
+        }
 
+        var nextUserInitiated: Bool? = userInitiated
+        while let currentUserInitiated = nextUserInitiated {
+            pendingRefreshUserInitiated = nil
+            await executeRefreshPass(userInitiated: currentUserInitiated)
+            nextUserInitiated = pendingRefreshUserInitiated
+        }
+    }
+
+    private func executeRefreshPass(userInitiated: Bool) async {
         let nowUnix = UInt64(Date().timeIntervalSince1970)
         let hostName = Host.current().localizedName ?? "Mac"
 
@@ -52,18 +121,38 @@ public final class BatteryDashboardStore {
             return
         }
 
-        rustBridge.triggerRefresh(includeIDevice: userInitiated)
-        async let macDevices = macPowerCollector.collect()
-        async let btDevices = systemBTCollector.collect()
-        let rustDevices = rustBridge.readSnapshot()?.devices ?? []
+        let enableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
+        let enableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
 
-        var mergedById: [String: UnifiedDeviceSnapshot] = [:]
-        for dev in (await macDevices) + rustDevices + (await btDevices) {
-            mergedById[dev.id] = dev
+        if enableL1BLE != appliedEnableL1BLE {
+            appliedEnableL1BLE = enableL1BLE
+            await continuityBLECollector.setEnabled(enableL1BLE)
         }
+        appliedEnableHeadsetCLI = enableHeadsetCLI
 
-        let ordered = mergedById.values.sorted { lhs, rhs in
-            if lhs.capacityPct != rhs.capacityPct && (lhs.capacityPct <= 20 || rhs.capacityPct <= 20) {
+        rustBridge.triggerRefresh(includeIDevice: userInitiated)
+        async let macDevicesTask = macPowerCollector.collect()
+        async let btDevicesTask = systemBTCollector.collect()
+        async let bleDevicesTask = enableL1BLE ? continuityBLECollector.collect(nowUnix: nowUnix) : []
+        async let headsetDevicesTask = enableHeadsetCLI ? headsetCLIBridge.collect(enabled: true) : []
+
+        let rustDevices = rustBridge.readSnapshot()?.devices ?? []
+        let macDevices = await macDevicesTask
+        let btDevices = await btDevicesTask
+        let bleDevices = await bleDevicesTask
+        let headsetDevices = await headsetDevicesTask
+        self.macBatteryDiagnostics = await macPowerCollector.latestDiagnostics
+
+        let combined = macDevices + rustDevices + headsetDevices + btDevices + bleDevices
+        let deduplicated = Self.mergeAndDeduplicate(combined)
+        let lowThreshold = Self.readLowBatteryThreshold(from: defaults)
+        let ordered = deduplicated.sorted { lhs, rhs in
+            let lhsLow = lhs.presence != .offline && lhs.chargingState != .charging && Int(lhs.capacityPct) <= lowThreshold
+            let rhsLow = rhs.presence != .offline && rhs.chargingState != .charging && Int(rhs.capacityPct) <= lowThreshold
+            if lhsLow != rhsLow {
+                return lhsLow
+            }
+            if lhsLow && rhsLow && lhs.capacityPct != rhs.capacityPct {
                 return lhs.capacityPct < rhs.capacityPct
             }
             return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
@@ -78,9 +167,414 @@ public final class BatteryDashboardStore {
         commit(next: next)
     }
 
+    /// Updates the periodic polling interval (clamped to `15...3600` seconds) and reschedules
+    /// the background polling coroutine when the Mac is awake.
+    ///
+    /// - Parameter seconds: Desired polling cadence in seconds.
+    public func updatePollInterval(seconds: Int) {
+        let clamped = Self.clampPollInterval(seconds)
+        guard clamped != pollIntervalSeconds else { return }
+        pollIntervalSeconds = clamped
+        if !isSystemSleeping {
+            restartPollingLoop()
+        }
+    }
+
+    // MARK: - Multi-Channel Deduplication & Merging
+
+    /// Deduplicates and merges battery snapshots produced across multiple collection channels
+    /// (`MacPowerCollector`, `RustCoreBridge`, `HeadsetCLIBridge`, `SystemBTCollector`, and
+    /// `ContinuityBLECollector`).
+    ///
+    /// - Exact normalized ID matches are always merged.
+    /// - Cross-channel records from distinct drivers representing the same physical peripheral
+    ///   (matching normalized display name + compatible category, or single-AirPods Continuity
+    ///   broadcast matching a connected L0 AirPods entry) are merged into one card while preserving
+    ///   the higher-precision source (e.g., 2.4G HID++ 1% + `voltageMv` over Bluetooth cache) and
+    ///   inheriting complementary metadata (`voltageMv`, `parts`, `chargingState`, `category`).
+    ///
+    /// - Parameter devices: Raw concatenated snapshots from all active collectors.
+    /// - Returns: Deduplicated array with at most one card per physical device.
+    public nonisolated static func mergeAndDeduplicate(
+        _ devices: [UnifiedDeviceSnapshot]
+    ) -> [UnifiedDeviceSnapshot] {
+        var result: [UnifiedDeviceSnapshot] = []
+        result.reserveCapacity(devices.count)
+
+        for candidate in devices {
+            if let existingIndex = findMatchingIndex(for: candidate, in: result) {
+                result[existingIndex] = mergePair(result[existingIndex], candidate)
+            } else {
+                result.append(candidate)
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func findMatchingIndex(
+        for candidate: UnifiedDeviceSnapshot,
+        in existing: [UnifiedDeviceSnapshot]
+    ) -> Int? {
+        let candidateID = candidate.id.lowercased()
+        if let exact = existing.firstIndex(where: { $0.id.lowercased() == candidateID }) {
+            return exact
+        }
+
+        let candidateNameKey = normalizedMatchName(candidate.displayName)
+        guard !candidateNameKey.isEmpty else { return nil }
+
+        // Cross-channel match on normalized display name + compatible hardware category.
+        if let nameMatch = existing.firstIndex(where: { other in
+            other.sourceDriver != candidate.sourceDriver
+                && areCategoriesCompatible(other.category, candidate.category)
+                && normalizedMatchName(other.displayName) == candidateNameKey
+        }) {
+            return nameMatch
+        }
+
+        // Continuity 0x07 broadcasts carry Apple's generic model name (e.g. "AirPods Pro (2nd Gen)")
+        // whereas L0 SPBluetoothDataType carries the user's custom name (e.g. "JingYao 的 AirPods Pro").
+        // Collapse when there is an unambiguous single connected AirPods/Beats earbud match.
+        if candidate.sourceDriver == "macos::ContinuityBLE" && candidate.category == .earbuds {
+            let familyToken = airPodsFamilyToken(for: candidateNameKey)
+            let matches = existing.indices.filter { idx in
+                let other = existing[idx]
+                guard other.sourceDriver != candidate.sourceDriver,
+                      other.category == .earbuds
+                else {
+                    return false
+                }
+                let otherName = normalizedMatchName(other.displayName)
+                return !familyToken.isEmpty && otherName.contains(familyToken)
+            }
+            if matches.count == 1 {
+                return matches[0]
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func mergePair(
+        _ lhs: UnifiedDeviceSnapshot,
+        _ rhs: UnifiedDeviceSnapshot
+    ) -> UnifiedDeviceSnapshot {
+        let (winner, loser) = prefersFirst(lhs, over: rhs) ? (lhs, rhs) : (rhs, lhs)
+        var merged = winner
+
+        if merged.voltageMv == nil, let mv = loser.voltageMv {
+            merged.voltageMv = mv
+        }
+        if merged.parts == nil, let parts = loser.parts {
+            merged.parts = parts
+        }
+        if merged.chargingState == .unknown && loser.chargingState != .unknown {
+            merged.chargingState = loser.chargingState
+            merged.chargingConfirmedAtUnix = loser.chargingConfirmedAtUnix
+        } else if merged.chargingConfirmedAtUnix == nil, let confirmed = loser.chargingConfirmedAtUnix {
+            merged.chargingConfirmedAtUnix = confirmed
+        }
+        if merged.category == .other && loser.category != .other {
+            merged.category = loser.category
+        }
+        if loser.lastUpdatedUnix > merged.lastUpdatedUnix && !loser.isStale {
+            merged.lastUpdatedUnix = loser.lastUpdatedUnix
+        }
+        return merged
+    }
+
+    private nonisolated static func prefersFirst(
+        _ lhs: UnifiedDeviceSnapshot,
+        over rhs: UnifiedDeviceSnapshot
+    ) -> Bool {
+        if lhs.isStale != rhs.isStale {
+            return !lhs.isStale
+        }
+        let lhsPresence = presenceRank(lhs.presence)
+        let rhsPresence = presenceRank(rhs.presence)
+        if lhsPresence != rhsPresence {
+            return lhsPresence > rhsPresence
+        }
+        if (lhs.voltageMv != nil) != (rhs.voltageMv != nil) {
+            return lhs.voltageMv != nil
+        }
+        let lhsPriority = channelPriority(for: lhs.sourceDriver)
+        let rhsPriority = channelPriority(for: rhs.sourceDriver)
+        if lhsPriority != rhsPriority {
+            return lhsPriority > rhsPriority
+        }
+        return lhs.lastUpdatedUnix >= rhs.lastUpdatedUnix
+    }
+
+    private nonisolated static func channelPriority(for sourceDriver: String) -> Int {
+        if sourceDriver.hasPrefix("macos::AppleSmartBattery") || sourceDriver.hasPrefix("macos::IOPowerSources") {
+            return 100
+        }
+        if sourceDriver.hasPrefix("hub_core::") || sourceDriver.hasPrefix("idevice::") {
+            return 90
+        }
+        if sourceDriver.hasPrefix("external::headsetcontrol") {
+            return 80
+        }
+        if sourceDriver == "macos::CoreBluetoothGATT" {
+            return 75
+        }
+        if sourceDriver == "macos::IORegistryHID" {
+            return 70
+        }
+        if sourceDriver == "macos::SPBluetoothDataType" {
+            return 65
+        }
+        if sourceDriver == "macos::ContinuityBLE" {
+            return 55
+        }
+        return 50
+    }
+
+    private nonisolated static func presenceRank(_ presence: PresenceState) -> Int {
+        switch presence {
+        case .online: return 3
+        case .asleep: return 2
+        case .offline: return 1
+        }
+    }
+
+    private nonisolated static func areCategoriesCompatible(
+        _ lhs: DeviceCategory,
+        _ rhs: DeviceCategory
+    ) -> Bool {
+        if lhs == rhs || lhs == .other || rhs == .other {
+            return true
+        }
+        return (lhs == .earbuds && rhs == .headset) || (lhs == .headset && rhs == .earbuds)
+    }
+
+    private nonisolated static func normalizedMatchName(_ raw: String) -> String {
+        raw.lowercased()
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) }
+            .map(String.init)
+            .joined()
+    }
+
+    private nonisolated static func airPodsFamilyToken(for normalizedName: String) -> String {
+        if normalizedName.contains("airpodspro") { return "airpodspro" }
+        if normalizedName.contains("airpodsmax") { return "airpodsmax" }
+        if normalizedName.contains("airpods") { return "airpods" }
+        if normalizedName.contains("powerbeats") { return "powerbeats" }
+        if normalizedName.contains("beats") { return "beats" }
+        return ""
+    }
+
+    // MARK: - Sleep / Wake & Background Polling Lifecycle
+
+    private func registerWorkspaceSleepWakeObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+
+        let sleepToken = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemWillSleep()
+            }
+        }
+
+        let wakeToken = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemDidWake()
+            }
+        }
+
+        let screenWakeToken = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleScreensDidWake()
+            }
+        }
+
+        lifecycleBag.addWorkspaceObservers([sleepToken, wakeToken, screenWakeToken])
+    }
+
+    private func registerPreferenceObserver() {
+        let defaultsToken = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.syncPreferencesFromDefaults()
+            }
+        }
+        lifecycleBag.addDefaultObservers([defaultsToken])
+    }
+
+    private func handleSystemWillSleep() async {
+        isSystemSleeping = true
+        lifecycleBag.cancelPollingTask()
+        await continuityBLECollector.pauseForSleep()
+    }
+
+    private func handleSystemDidWake() async {
+        isSystemSleeping = false
+        await continuityBLECollector.resumeFromSleep()
+        await refreshNow(userInitiated: false)
+        restartPollingLoop()
+    }
+
+    private func handleScreensDidWake() async {
+        guard !isSystemSleeping else { return }
+        if Date().timeIntervalSince(lastRefreshDate) >= 10 {
+            await refreshNow(userInitiated: false)
+        }
+    }
+
+    private func handlePassivePowerEvent() async {
+        guard !isSystemSleeping else { return }
+        if Date().timeIntervalSince(lastRefreshDate) >= 2 {
+            await refreshNow(userInitiated: false)
+        }
+    }
+
+    private func syncPreferencesFromDefaults() async {
+        let nextInterval = Self.readClampedPollInterval(from: defaults)
+        if nextInterval != pollIntervalSeconds {
+            updatePollInterval(seconds: nextInterval)
+        }
+
+        let nextL1 = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
+        let nextHeadset = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
+        var shouldRefresh = false
+
+        if nextL1 != appliedEnableL1BLE {
+            appliedEnableL1BLE = nextL1
+            await continuityBLECollector.setEnabled(nextL1)
+            shouldRefresh = true
+        }
+        if nextHeadset != appliedEnableHeadsetCLI {
+            appliedEnableHeadsetCLI = nextHeadset
+            shouldRefresh = true
+        }
+
+        if shouldRefresh && !isSystemSleeping {
+            await refreshNow(userInitiated: false)
+        }
+    }
+
+    private func restartPollingLoop() {
+        guard !isSystemSleeping else {
+            lifecycleBag.cancelPollingTask()
+            return
+        }
+
+        let interval = pollIntervalSeconds
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(interval))
+                } catch {
+                    break
+                }
+                guard let self, !Task.isCancelled else { break }
+                if !self.isSystemSleeping {
+                    await self.refreshNow(userInitiated: false)
+                }
+            }
+        }
+        lifecycleBag.replacePollingTask(task)
+    }
+
     private func commit(next: UnifiedSnapshot) {
         let previous = self.snapshot
         self.snapshot = next
         try? AppGroupStore.writeSnapshotAtomically(next, previous: previous)
+    }
+
+    // MARK: - Preference Keys & Helpers
+
+    private enum PreferenceKey {
+        static let enableL1ContinuityBLE = "enableL1ContinuityBLE"
+        static let enableExternalHeadsetCLI = "enableExternalHeadsetCLI"
+        static let pollIntervalSec = "pollIntervalSec"
+        static let lowBatteryThresholdPct = "lowBatteryThresholdPct"
+    }
+
+    private static func readClampedPollInterval(from defaults: UserDefaults) -> Int {
+        let stored = defaults.integer(forKey: PreferenceKey.pollIntervalSec)
+        return clampPollInterval(stored == 0 ? defaultPollIntervalSec : stored)
+    }
+
+    private static func clampPollInterval(_ seconds: Int) -> Int {
+        min(max(seconds, minPollIntervalSec), maxPollIntervalSec)
+    }
+
+    private static func readLowBatteryThreshold(from defaults: UserDefaults) -> Int {
+        let stored = defaults.integer(forKey: PreferenceKey.lowBatteryThresholdPct)
+        return (5...50).contains(stored) ? stored : 20
+    }
+}
+
+// MARK: - Swift 6 Nonisolated Deinit Cleanup Bag
+
+private final class LifecycleObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var defaultTokens: [NSObjectProtocol] = []
+    private var pollingTask: Task<Void, Never>?
+
+    func addWorkspaceObservers(_ tokens: [NSObjectProtocol]) {
+        lock.lock()
+        workspaceTokens.append(contentsOf: tokens)
+        lock.unlock()
+    }
+
+    func addDefaultObservers(_ tokens: [NSObjectProtocol]) {
+        lock.lock()
+        defaultTokens.append(contentsOf: tokens)
+        lock.unlock()
+    }
+
+    func replacePollingTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        let previous = pollingTask
+        pollingTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelPollingTask() {
+        lock.lock()
+        let previous = pollingTask
+        pollingTask = nil
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    deinit {
+        lock.lock()
+        let wsTokens = workspaceTokens
+        let defTokens = defaultTokens
+        let task = pollingTask
+        workspaceTokens.removeAll()
+        defaultTokens.removeAll()
+        pollingTask = nil
+        lock.unlock()
+
+        task?.cancel()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in wsTokens {
+            workspaceCenter.removeObserver(token)
+        }
+        let defaultCenter = NotificationCenter.default
+        for token in defTokens {
+            defaultCenter.removeObserver(token)
+        }
     }
 }
