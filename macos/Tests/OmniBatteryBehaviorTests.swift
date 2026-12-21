@@ -1129,6 +1129,61 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testHistoryAtomicPersistenceAndCorruptRecovery")
     }
 
+    /// 13. Verifies cross-lane integration of Rust FFI `conflictProcess` JSON decoding, multi-channel
+    /// merge preservation, diagnostic export, and `BatteryDashboardStore` history/showcase sparkline wiring.
+    private static func testConflictProcessDecodeMergeAndStoreHistoryWiring() throws {
+        let rawJSON = Data(#"""
+        {
+          "id": "hid:046d:c547",
+          "displayName": "PRO X SUPERLIGHT 2",
+          "category": "mouse",
+          "transport": "usb_2_4g",
+          "sourceDriver": "hub_core::hidpp",
+          "capacityPct": 0,
+          "chargingState": "unknown",
+          "presence": "offline",
+          "lastUpdatedUnix": 1797870000,
+          "isStale": true,
+          "hasKnownReading": false,
+          "conflictProcess": "lghub_agent"
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(UnifiedDeviceSnapshot.self, from: rawJSON)
+        expect(decoded.conflictProcess == "lghub_agent" && !decoded.hasKnownReading,
+               "Swift UnifiedDeviceSnapshot must decode optional conflictProcess from Rust FFI JSON")
+
+        let btFallback = UnifiedDeviceSnapshot(
+            id: "bt:pro-x-superlight-2",
+            displayName: "PRO X SUPERLIGHT 2",
+            category: .mouse,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 72,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: 1_797_870_010,
+            isStale: false,
+            hasKnownReading: true
+        )
+        let merged = BatteryDashboardStore.mergeAndDeduplicate([decoded, btFallback])
+        expect(merged.count == 1 && merged[0].conflictProcess == "lghub_agent" && merged[0].capacityPct == 72,
+               "mergeAndDeduplicate must preserve conflictProcess metadata across channels")
+
+        let diagReport = AppleDesignTokens.diagnosticSummary(for: decoded, language: .en)
+        expect(diagReport.contains("HID Conflict Process: lghub_agent"),
+               "diagnosticSummary must include HID Conflict Process when present")
+
+        let showcaseDev = AppleDesignTokens.showcaseDevices(nowUnix: 1_797_880_000)[0]
+        let showcaseCurve = AppleDesignTokens.showcaseHistorySamples(for: showcaseDev, nowUnix: 1_797_880_000)
+        expect(showcaseCurve.count >= 4 && DischargeSlopeEstimator.estimate(from: showcaseCurve) != nil,
+               "Showcase history trajectory must yield a valid discharge estimate for expanded drawer preview")
+
+        print("[PASS] testConflictProcessDecodeMergeAndStoreHistoryWiring")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -1143,11 +1198,12 @@ private enum OmniBatteryBehaviorTests {
             testHistoryChargingResetAndReboundSegmentation()
             testHistoryLightSleepSpanAndMicroFluctuationSuppression()
             try testHistoryAtomicPersistenceAndCorruptRecovery()
+            try testConflictProcessDecodeMergeAndStoreHistoryWiring()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (12/12).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (13/13).")
     }
 }
 

@@ -30,10 +30,10 @@ brew install --cask JingYao152/tap/omnibattery
 
 ## 核心特性
 
-- **零 TCC 弹窗 2.4GHz 无线外设直读（`crates/hub-core-fork`）**：严格限定 `UsagePage >= 0xFF00` 与 `macos-shared-device` 共享句柄，永不触碰 `0x0001` / `0x000C` 标准键鼠页；原生支持 Logitech HID++ 2.0 / Lightspeed、Razer、Compx / VGN / VXE / Kysona、MCHOSE、Keychron Link、ATK / Beken、Sinowealth / Glorious、Akko / Telink、ROG Omni、Corsair、Sony INZONE / Pulse 等 37 个驱动家族，并内置 `hid-cache.v1.json` 原子电量缓存与冷启动浅休眠待唤醒占位卡。
+- **零 TCC 弹窗 2.4GHz 无线外设直读（`crates/hub-core-fork`）**：严格限定 `UsagePage >= 0xFF00` 与 `macos-shared-device` 共享句柄，永不触碰 `0x0001` / `0x000C` 标准键鼠页；原生支持 Logitech HID++ 2.0 / Lightspeed、Razer、Compx / VGN / VXE / Kysona、MCHOSE、Keychron Link、ATK / Beken、Sinowealth / Glorious、Akko / Telink、ROG Omni、Corsair、Sony INZONE / Pulse 等 37 个驱动家族，内置 `hid-cache.v1.json` 原子电量缓存、冷启动浅休眠待唤醒占位卡及只读官方驱动进程冲突检测（G HUB / Synapse / iCUE / SteelSeries GG 通道争抢提示）。
 - **Apple 生态无线轮询（`crates/omnibattery-core`）**：基于纯 Rust `idevice`（`usbmuxd` / Wi-Fi `companion_proxy` + `diagnostics_relay`）非阻塞采集局域网信任 iPhone / iPad 与配对 Apple Watch 电量，内置 Watch 180 秒充电缓存过期状态机。
 - **macOS 原生电源与双层蓝牙（`macos/OmniBatteryApp`）**：读取 `AppleSmartBattery` 真实健康度、循环次数与毫伏电压；L0 零权限采集妙控与已连接蓝牙外设，L1 按需开启 Continuity `0x004C` 广播捕获 AirPods 左右耳与充电盒分项电量；可选对接用户自装 `headsetcontrol -o json` 外部子进程（`<= 3s` 看门狗隔离）。
-- **Apple HIG 自适应控制中心与统一菜单栏（`macos/OmniBatteryApp` + `macos/OmniBatteryWidget`）**：单一统一 `MenuBarExtra` 状态栏入口（彻底消除双状态栏图标分裂与刘海屏挤压）支持 4 种显示模式（智能紧凑、极简仅图标、最低电量设备、置顶外设内联）与离线置顶自动隐藏；弹窗在 `1–3` 台设备时自动折叠重复的 4 圆环摘要条，收起态卡片保持清爽双行单圆环布局，悬停浮现一键置顶与 `⋯` 菜单，左键点击或按住 `⌥`（Option）键即刻展开 Mac 电池健康度/循环次数/容量/适配器功率、AirPods 分项电量条、毫伏电压与驱动来源抽屉，原生支持中英双语免重启切换、`⌘R`/`⌘,`/`⌘Q`/`Esc` 快捷键、防抖低电系统通知以及 Small / Medium / Large 桌面 `WidgetKit` 小组件。
+- **Apple HIG 自适应控制中心与统一菜单栏（`macos/OmniBatteryApp` + `macos/OmniBatteryWidget`）**：单一统一 `MenuBarExtra` 状态栏入口（彻底消除双状态栏图标分裂与刘海屏挤压）支持 4 种显示模式（智能紧凑、极简仅图标、最低电量设备、置顶外设内联）与离线置顶自动隐藏；弹窗在 `1–3` 台设备时自动折叠重复的 4 圆环摘要条，收起态卡片保持清爽双行单圆环布局，悬停浮现一键置顶与 `⋯` 菜单，左键点击或按住 `⌥`（Option）键即刻展开 Mac 电池健康度/循环次数/容量/适配器功率、AirPods 分项电量条、纯本地 `24–72h` 放电迷你折线图与保守剩余续航估算、毫伏电压及驱动冲突抽屉；原生支持中英双语免重启切换、`⌘R`/`⌘,`/`⌘Q`/`Esc` 快捷键、防抖低电系统通知以及同步诚实降噪与高对比无障碍适配的 Small / Medium / Large 桌面 `WidgetKit` 小组件。
 
 ## 源码构建与工程门禁（Google SWE × OpenSpec）
 
@@ -41,8 +41,8 @@ brew install --cask JingYao152/tap/omnibattery
 # 本地一键编译 Universal Release 并安装启动至 ~/Applications/OmniBattery.app
 ./scripts/install-local.sh
 
-# 运行全套 7 道 Google Presubmit 门禁（OpenSpec 6/6 主规格、666 项 Rust 测试、Rustdoc -D warnings、
-# 宽松 SPDX 与零 HTTP 依赖审计、Swift 6 双目标构建、8/8 Swift 6 行为单测、Mach-O 零外网符号审计）
+# 运行全套 7 道 Google Presubmit 门禁（OpenSpec 6/6 主规格、676 项 Rust 测试、Rustdoc -D warnings、
+# 宽松 SPDX 与零 HTTP 依赖审计、Swift 6 双目标构建、13/13 Swift 6 行为单测、Mach-O 零外网符号审计）
 ./scripts/verify-all.sh
 
 # 打包真 Universal (arm64 + x86_64) .zip + .dmg 分发产物并执行全量发布预检

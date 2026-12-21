@@ -37,6 +37,8 @@ public final class BatteryDashboardStore {
     public private(set) var unknownScanResponse: UnknownScanStepResponse?
     /// Currently persisted custom `Generic` HID rules loaded from `custom-profiles.v1.json`.
     public private(set) var customHIDRules: [CustomHIDRule] = []
+    /// Local ring-buffer battery history store powering 24–72h sparklines and discharge estimates.
+    public let historyStore: BatteryHistoryStore
 
     /// Enables the Apple HIG visual showcase dataset when previewing UI without live peripherals.
     public var useShowcasePreview: Bool = false {
@@ -77,12 +79,14 @@ public final class BatteryDashboardStore {
         defaults: UserDefaults = .standard,
         rustBridge: RustCoreBridge = RustCoreBridge(),
         alertNotifier: BatteryAlertNotifier? = nil,
+        historyStore: BatteryHistoryStore? = nil,
         startBackgroundTasks: Bool = true
     ) {
         self.defaults = defaults
         self.backgroundTasksEnabled = startBackgroundTasks
         self.rustBridge = rustBridge
         self.alertNotifier = alertNotifier ?? BatteryAlertNotifier(defaults: defaults)
+        self.historyStore = historyStore ?? BatteryHistoryStore(autoPersist: startBackgroundTasks)
         self.pollIntervalSeconds = Self.readClampedPollInterval(from: defaults)
         self.appliedEnableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
         self.appliedEnableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
@@ -516,6 +520,9 @@ public final class BatteryDashboardStore {
         if merged.category == .other && loser.category != .other {
             merged.category = loser.category
         }
+        if merged.conflictProcess == nil, let conflict = loser.conflictProcess {
+            merged.conflictProcess = conflict
+        }
         if loser.lastUpdatedUnix > merged.lastUpdatedUnix && !loser.isStale {
             merged.lastUpdatedUnix = loser.lastUpdatedUnix
         }
@@ -734,9 +741,28 @@ public final class BatteryDashboardStore {
         lifecycleBag.replacePollingTask(task)
     }
 
+    /// Returns retained 24–72h battery history samples for `device` (or showcase preview trajectory).
+    public func historySamples(for device: UnifiedDeviceSnapshot) -> [BatteryHistorySample] {
+        let refUnix = snapshot.generatedAtUnix > 0
+            ? snapshot.generatedAtUnix
+            : UInt64(max(0, Date().timeIntervalSince1970))
+        if useShowcasePreview {
+            return AppleDesignTokens.showcaseHistorySamples(for: device, nowUnix: refUnix)
+        }
+        return historyStore.samples(for: device.id, nowUnix: refUnix)
+    }
+
+    /// Computes a conservative discharge rate and remaining-runtime estimate for `device`.
+    public func dischargeEstimate(for device: UnifiedDeviceSnapshot) -> DischargeEstimate? {
+        DischargeSlopeEstimator.estimate(from: historySamples(for: device))
+    }
+
     private func commit(next: UnifiedSnapshot) {
         let previous = self.snapshot
         self.snapshot = next
+        if !useShowcasePreview {
+            historyStore.record(snapshot: next)
+        }
         alertNotifier.evaluate(snapshot: next, isShowcasePreview: useShowcasePreview)
         try? AppGroupStore.writeSnapshotAtomically(next, previous: previous)
     }

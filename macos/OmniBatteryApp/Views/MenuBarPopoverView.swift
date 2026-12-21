@@ -477,6 +477,8 @@ struct MenuBarPopoverView: View {
                             isHiddenDevice: false,
                             isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
                             macDiagnostics: macDiagnosticsSummary(for: dev),
+                            historySamples: store.historySamples(for: dev),
+                            dischargeEstimate: store.dischargeEstimate(for: dev),
                             onToggleExpand: {
                                 toggleCardExpansion(for: dev.id)
                             },
@@ -547,6 +549,8 @@ struct MenuBarPopoverView: View {
                                     isHiddenDevice: true,
                                     isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
                                     macDiagnostics: macDiagnosticsSummary(for: dev),
+                                    historySamples: store.historySamples(for: dev),
+                                    dischargeEstimate: store.dischargeEstimate(for: dev),
                                     onToggleExpand: {
                                         toggleCardExpansion(for: dev.id)
                                     },

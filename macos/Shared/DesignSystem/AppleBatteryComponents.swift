@@ -461,6 +461,10 @@ public struct AppleGlassDeviceCard: View {
     public var isExpanded: Bool?
     /// Optional Mac internal battery health/cycle/wattage summary for `.mac` devices.
     public var macDiagnostics: AppleMacDiagnosticsSummary?
+    /// Optional historical battery samples plotted inside the expanded telemetry drawer.
+    public var historySamples: [BatteryHistorySample]
+    /// Optional conservative discharge slope and remaining-runtime estimate.
+    public var dischargeEstimate: DischargeEstimate?
     /// Optional callback invoked when the user left-clicks the card row to toggle detail expansion.
     public var onToggleExpand: (@MainActor () -> Void)?
     /// Optional `@MainActor` card actions (pin, rename, hide/unhide, copy diagnostics).
@@ -477,6 +481,8 @@ public struct AppleGlassDeviceCard: View {
     ///   - isHiddenDevice: Whether the device is currently hidden from primary views.
     ///   - isExpanded: Optional external expansion state; when `nil`, managed internally on click.
     ///   - macDiagnostics: Optional `AppleSmartBattery` summary for `.mac` internal battery rows.
+    ///   - historySamples: Optional 24–72h history samples for the expanded sparkline tray.
+    ///   - dischargeEstimate: Optional conservative discharge rate and remaining-time estimate.
     ///   - onToggleExpand: Optional `@MainActor` tap handler toggling external expansion state.
     ///   - actions: Optional `@MainActor` action handlers for hover controls and context menu.
     ///   - language: Optional resolved language override.
@@ -487,6 +493,8 @@ public struct AppleGlassDeviceCard: View {
         isHiddenDevice: Bool = false,
         isExpanded: Bool? = nil,
         macDiagnostics: AppleMacDiagnosticsSummary? = nil,
+        historySamples: [BatteryHistorySample] = [],
+        dischargeEstimate: DischargeEstimate? = nil,
         onToggleExpand: (@MainActor () -> Void)? = nil,
         actions: AppleDeviceCardActions? = nil,
         language: ResolvedLanguage? = nil
@@ -497,6 +505,8 @@ public struct AppleGlassDeviceCard: View {
         self.isHiddenDevice = isHiddenDevice
         self.isExpanded = isExpanded
         self.macDiagnostics = macDiagnostics
+        self.historySamples = historySamples
+        self.dischargeEstimate = dischargeEstimate
         self.onToggleExpand = onToggleExpand
         self.actions = actions
         self.language = language
@@ -683,7 +693,13 @@ public struct AppleGlassDeviceCard: View {
         let detailText: String
         let detailColor: Color
 
-        if !device.hasKnownReading {
+        if let conflict = device.conflictProcess,
+           !conflict.isEmpty,
+           (!device.hasKnownReading || device.presence == .offline || device.isStale)
+        {
+            detailText = "\(bus) · \(OmniL10n.text(zh: "通道被 \(conflict) 占用", en: "HID busy (\(conflict))", language: lang))"
+            detailColor = Color(nsColor: .systemOrange)
+        } else if !device.hasKnownReading {
             detailText = "\(bus) · \(AppleDesignTokens.asleepPlaceholderStatusText(for: lang))"
             detailColor = .secondary
         } else if let parts = device.parts {
@@ -826,8 +842,52 @@ public struct AppleGlassDeviceCard: View {
                 macDiagnosticsGrid(diag, language: lang)
             }
 
+            if let conflict = device.conflictProcess, !conflict.isEmpty {
+                AppleMicroPill(
+                    OmniL10n.text(
+                        zh: "检测到 \(conflict) 可能争抢厂商 HID 通道",
+                        en: "Vendor HID may be contended by \(conflict)",
+                        language: lang
+                    ),
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: Color(nsColor: .systemOrange),
+                    isTintedBackground: true
+                )
+            }
+
             if let parts = device.parts {
                 earbudPartsBreakdown(parts, language: lang)
+            }
+
+            if device.hasKnownReading && !historySamples.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text(OmniL10n.text(zh: "电量趋势", en: "Battery Trend", language: lang))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Text(
+                            BatterySparklineFormatter.compactSummaryText(
+                                for: dischargeEstimate,
+                                language: lang
+                            ) ?? BatterySparklineFormatter.insufficientDataText(language: lang)
+                        )
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+
+                    if historySamples.count >= 2 {
+                        AppleBatterySparkline(
+                            samples: historySamples,
+                            tint: tint,
+                            height: 24,
+                            estimate: dischargeEstimate,
+                            language: lang
+                        )
+                    }
+                }
             }
 
             HStack(spacing: 5) {

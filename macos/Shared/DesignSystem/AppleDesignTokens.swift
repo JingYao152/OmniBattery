@@ -452,8 +452,43 @@ public enum AppleDesignTokens: Sendable {
         }
         lines.append("Charging State: \(device.chargingState.rawValue)")
         lines.append("Presence: \(device.presence.rawValue) | Stale: \(device.isStale ? "true" : "false")")
+        if let conflict = device.conflictProcess, !conflict.isEmpty {
+            lines.append("HID Conflict Process: \(conflict)")
+        }
         lines.append("Last Updated: \(updatedISO) (\(device.lastUpdatedUnix))")
         return lines.joined(separator: "\n")
+    }
+
+    /// Generates a deterministic 6-hour sample trajectory for showcase preview mode so expanded
+    /// cards can demonstrate `AppleBatterySparkline` and `DischargeSlopeEstimator` without live history.
+    ///
+    /// - Parameters:
+    ///   - device: Showcase device snapshot.
+    ///   - nowUnix: Reference timestamp in seconds.
+    /// - Returns: Chronological `[BatteryHistorySample]` leading up to `device.capacityPct`.
+    public static func showcaseHistorySamples(
+        for device: UnifiedDeviceSnapshot,
+        nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
+    ) -> [BatteryHistorySample] {
+        guard device.hasKnownReading else { return [] }
+        let endPct = Int(device.capacityPct)
+        let spanHours = 6
+        let stepCount = 6
+        let stepSec = UInt64((spanHours * 3600) / stepCount)
+        let deltaPerStep = device.chargingState == .charging ? -2 : 2
+        return (0...stepCount).map { idx in
+            let stepsFromEnd = stepCount - idx
+            let rawPct = min(100, max(1, endPct + stepsFromEnd * deltaPerStep))
+            let ts = nowUnix > UInt64(stepsFromEnd) * stepSec
+                ? nowUnix - UInt64(stepsFromEnd) * stepSec
+                : nowUnix
+            return BatteryHistorySample(
+                timestampUnix: ts,
+                capacityPct: UInt8(rawPct),
+                chargingState: device.chargingState,
+                presence: idx == stepCount ? device.presence : .online
+            )
+        }
     }
 
     // MARK: - Showcase Sample Dataset (Design Preview & Xcode Canvas)

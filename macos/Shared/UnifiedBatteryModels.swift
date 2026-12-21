@@ -92,6 +92,9 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
     /// `true` when `capacityPct` reflects a live or cached hardware battery reading; `false` for
     /// cold-start light-sleep receiver placeholders awaiting first peripheral wake.
     public var hasKnownReading: Bool
+    /// Optional read-only name of a conflicting official vendor driver process (e.g. `lghub_agent`,
+    /// `Razer Synapse 3`) surfaced when a 2.4GHz HID poll timed out or was refused.
+    public var conflictProcess: String?
 
     /// Creates a normalized cross-target device battery snapshot.
     ///
@@ -110,6 +113,7 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
     ///   - lastUpdatedUnix: Unix timestamp of the last successful hardware read or receiver check.
     ///   - isStale: `true` when the reading exceeded its freshness window.
     ///   - hasKnownReading: `true` for real/cached readings; `false` for cold-start asleep placeholders.
+    ///   - conflictProcess: Optional read-only vendor companion daemon holding the HID interface.
     public init(
         id: String,
         displayName: String,
@@ -124,7 +128,8 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
         presence: PresenceState,
         lastUpdatedUnix: UInt64,
         isStale: Bool,
-        hasKnownReading: Bool = true
+        hasKnownReading: Bool = true,
+        conflictProcess: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -140,6 +145,7 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
         self.lastUpdatedUnix = lastUpdatedUnix
         self.isStale = isStale
         self.hasKnownReading = hasKnownReading
+        self.conflictProcess = conflictProcess
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -157,6 +163,7 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
         case lastUpdatedUnix
         case isStale
         case hasKnownReading
+        case conflictProcess
     }
 
     /// Decodes a `UnifiedDeviceSnapshot` while defaulting omitted `hasKnownReading` keys to `true`
@@ -177,6 +184,7 @@ public struct UnifiedDeviceSnapshot: Codable, Equatable, Identifiable, Sendable 
         self.lastUpdatedUnix = try container.decode(UInt64.self, forKey: .lastUpdatedUnix)
         self.isStale = try container.decode(Bool.self, forKey: .isStale)
         self.hasKnownReading = try container.decodeIfPresent(Bool.self, forKey: .hasKnownReading) ?? true
+        self.conflictProcess = try container.decodeIfPresent(String.self, forKey: .conflictProcess)
     }
 }
 
