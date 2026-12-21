@@ -147,8 +147,14 @@ public final class BatteryDashboardStore {
         let deduplicated = Self.mergeAndDeduplicate(combined)
         let lowThreshold = Self.readLowBatteryThreshold(from: defaults)
         let ordered = deduplicated.sorted { lhs, rhs in
-            let lhsLow = lhs.presence != .offline && lhs.chargingState != .charging && Int(lhs.capacityPct) <= lowThreshold
-            let rhsLow = rhs.presence != .offline && rhs.chargingState != .charging && Int(rhs.capacityPct) <= lowThreshold
+            let lhsLow = lhs.hasKnownReading
+                && lhs.presence != .offline
+                && lhs.chargingState != .charging
+                && Int(lhs.capacityPct) <= lowThreshold
+            let rhsLow = rhs.hasKnownReading
+                && rhs.presence != .offline
+                && rhs.chargingState != .charging
+                && Int(rhs.capacityPct) <= lowThreshold
             if lhsLow != rhsLow {
                 return lhsLow
             }
@@ -286,6 +292,9 @@ public final class BatteryDashboardStore {
         _ lhs: UnifiedDeviceSnapshot,
         over rhs: UnifiedDeviceSnapshot
     ) -> Bool {
+        if lhs.hasKnownReading != rhs.hasKnownReading {
+            return lhs.hasKnownReading
+        }
         if lhs.isStale != rhs.isStale {
             return !lhs.isStale
         }

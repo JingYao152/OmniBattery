@@ -142,7 +142,8 @@ public struct AppleBatteryRingGauge: View {
     }
 
     private var progress: CGFloat {
-        CGFloat(min(max(Int(device.capacityPct), 0), 100)) / 100.0
+        guard device.hasKnownReading else { return 0 }
+        return CGFloat(min(max(Int(device.capacityPct), 0), 100)) / 100.0
     }
 
     private var tint: Color {
@@ -150,7 +151,8 @@ public struct AppleBatteryRingGauge: View {
             percentage: device.capacityPct,
             chargingState: device.chargingState,
             presence: device.presence,
-            isStale: device.isStale
+            isStale: device.isStale,
+            hasKnownReading: device.hasKnownReading
         )
     }
 
@@ -163,29 +165,35 @@ public struct AppleBatteryRingGauge: View {
             ZStack {
                 Circle()
                     .stroke(
-                        Color.primary.opacity(
-                            AppleDesignTokens.ringTrackOpacity(
-                                for: colorScheme,
-                                isHighContrast: isHighContrast
+                        device.hasKnownReading
+                            ? Color.primary.opacity(
+                                AppleDesignTokens.ringTrackOpacity(
+                                    for: colorScheme,
+                                    isHighContrast: isHighContrast
+                                )
                             )
-                        ),
+                            : Color.secondary.opacity(0.25),
                         lineWidth: lineWidth
                     )
 
-                Circle()
-                    .trim(from: 0, to: progress)
-                    .stroke(
-                        tint,
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: progress)
+                if progress > 0 {
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(
+                            tint,
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: progress)
+                }
 
                 Image(systemName: AppleDesignTokens.symbolName(for: device.category))
                     .font(.system(size: diameter * 0.36, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(
-                        device.presence == .offline || device.isStale ? .secondary : .primary
+                        !device.hasKnownReading || device.presence == .offline || device.isStale
+                            ? .secondary
+                            : .primary
                     )
             }
             .frame(width: diameter, height: diameter)
@@ -197,7 +205,11 @@ public struct AppleBatteryRingGauge: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(displayNameOverride ?? device.displayName)
-        .accessibilityValue("\(device.capacityPct)%，\(AppleDesignTokens.statusDescription(for: device))")
+        .accessibilityValue(
+            device.hasKnownReading
+                ? "\(device.capacityPct)%，\(AppleDesignTokens.statusDescription(for: device))"
+                : AppleDesignTokens.statusDescription(for: device)
+        )
     }
 
     @ViewBuilder
@@ -235,6 +247,9 @@ public struct AppleBatteryRingGauge: View {
         if device.isStale || device.presence == .offline {
             return ("exclamationmark.circle.fill", .secondary)
         }
+        if !device.hasKnownReading {
+            return ("moon.zzz.fill", .secondary)
+        }
         if device.chargingState == .charging || device.chargingState == .full {
             return ("bolt.fill", Color(nsColor: .systemGreen))
         }
@@ -257,6 +272,8 @@ public struct AppleBatteryCapsuleBar: View {
     public let tint: Color
     /// Capsule height in points (defaults to `6pt`).
     public var height: CGFloat
+    /// `true` when `percentage` reflects a known reading; `false` renders a neutral zero-fill track.
+    public var hasKnownReading: Bool
 
     /// Creates a horizontal battery progress capsule bar.
     ///
@@ -264,24 +281,30 @@ public struct AppleBatteryCapsuleBar: View {
     ///   - percentage: Clamped state-of-charge (`0...100`).
     ///   - tint: Dynamic semantic color from `AppleDesignTokens.batteryTint`.
     ///   - height: Bar thickness in points (defaults to `6pt`).
-    public init(percentage: UInt8, tint: Color, height: CGFloat = 6) {
+    ///   - hasKnownReading: `true` for real/cached readings; `false` for cold-start asleep placeholders.
+    public init(percentage: UInt8, tint: Color, height: CGFloat = 6, hasKnownReading: Bool = true) {
         self.percentage = percentage
         self.tint = tint
         self.height = height
+        self.hasKnownReading = hasKnownReading
     }
 
     public var body: some View {
         GeometryReader { proxy in
             let clamped = CGFloat(min(max(Int(percentage), 0), 100)) / 100.0
-            let fillWidth = percentage == 0 ? 0 : max(height, proxy.size.width * clamped)
+            let fillWidth: CGFloat = (!hasKnownReading || percentage == 0)
+                ? 0
+                : max(height, proxy.size.width * clamped)
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
                     .fill(
-                        Color.primary.opacity(
-                            colorSchemeContrast == .increased
-                                ? 0.20
-                                : (colorScheme == .dark ? 0.13 : 0.09)
-                        )
+                        hasKnownReading
+                            ? Color.primary.opacity(
+                                colorSchemeContrast == .increased
+                                    ? 0.20
+                                    : (colorScheme == .dark ? 0.13 : 0.09)
+                            )
+                            : Color.secondary.opacity(0.25)
                     )
 
                 if fillWidth > 0 {
@@ -450,12 +473,13 @@ public struct AppleGlassDeviceCard: View {
             percentage: device.capacityPct,
             chargingState: device.chargingState,
             presence: device.presence,
-            isStale: device.isStale
+            isStale: device.isStale,
+            hasKnownReading: device.hasKnownReading
         )
     }
 
     private var hasSecondaryMetadataRow: Bool {
-        device.parts != nil || device.voltageMv != nil || device.isStale || device.presence == .offline
+        !device.hasKnownReading || device.parts != nil || device.voltageMv != nil || device.isStale || device.presence == .offline
     }
 
     public var body: some View {
@@ -526,7 +550,11 @@ public struct AppleGlassDeviceCard: View {
                 VStack(alignment: .leading, spacing: 5) {
                     headerRow
 
-                    AppleBatteryCapsuleBar(percentage: device.capacityPct, tint: tint)
+                    AppleBatteryCapsuleBar(
+                        percentage: device.hasKnownReading ? device.capacityPct : 0,
+                        tint: tint,
+                        hasKnownReading: device.hasKnownReading
+                    )
 
                     if hasSecondaryMetadataRow {
                         metadataRow
@@ -558,9 +586,9 @@ public struct AppleGlassDeviceCard: View {
                 systemImage: device.transport == .usb24g ? "antenna.radiowaves.left.and.right" : nil
             )
 
-            if device.presence == .asleep && !device.isStale {
+            if device.hasKnownReading && device.presence == .asleep && !device.isStale {
                 AppleMicroPill("浅休眠", systemImage: "moon.zzz.fill")
-            } else if device.presence != .offline && !device.isStale && device.chargingState == .charging {
+            } else if device.hasKnownReading && device.presence != .offline && !device.isStale && device.chargingState == .charging {
                 AppleMicroPill(
                     "充电",
                     systemImage: "bolt.fill",
@@ -571,13 +599,14 @@ public struct AppleGlassDeviceCard: View {
 
             Spacer(minLength: 4)
 
-            Text("\(device.capacityPct)%")
+            Text(device.hasKnownReading ? "\(device.capacityPct)%" : "—")
                 .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                 .monospacedDigit()
+                .contentTransition(.numericText())
                 .foregroundStyle(
-                    device.capacityPct <= 20 && device.chargingState != .charging && device.presence != .offline
+                    device.hasKnownReading && device.capacityPct <= 20 && device.chargingState != .charging && device.presence != .offline
                         ? tint
-                        : .primary
+                        : (device.hasKnownReading ? .primary : .secondary)
                 )
                 .layoutPriority(2)
         }
@@ -585,6 +614,13 @@ public struct AppleGlassDeviceCard: View {
 
     private var metadataRow: some View {
         HStack(spacing: 5) {
+            if !device.hasKnownReading {
+                AppleMicroPill(
+                    AppleDesignTokens.asleepPlaceholderStatusText,
+                    systemImage: "moon.zzz.fill"
+                )
+            }
+
             if let parts = device.parts {
                 if let left = parts.left {
                     let leftTint = AppleDesignTokens.partPillTint(for: left)

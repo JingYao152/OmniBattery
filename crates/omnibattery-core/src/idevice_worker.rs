@@ -270,6 +270,7 @@ pub fn build_ios_device_snapshot(
         presence: PresenceState::Online,
         last_updated_unix: now_unix,
         is_stale: false,
+        has_known_reading: true,
     }
 }
 
@@ -306,6 +307,7 @@ pub fn build_watch_device_snapshot(
         presence: PresenceState::Online,
         last_updated_unix: now_unix,
         is_stale: false,
+        has_known_reading: true,
     }
 }
 

@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 /// Current wire-format schema version written to `snapshot.v1.json`.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// High-level device category driving SF Symbols 6 glyph selection in the Apple HIG frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +129,10 @@ pub struct UnifiedDeviceSnapshot {
     pub last_updated_unix: u64,
     /// `true` when the reading exceeded its staleness threshold without refresh.
     pub is_stale: bool,
+    /// `true` when `capacity_pct` reflects a live or persisted hardware battery reading; `false`
+    /// for cold-start light-sleep receiver placeholders awaiting first peripheral wake.
+    #[serde(default = "default_true", rename = "hasKnownReading")]
+    pub has_known_reading: bool,
 }
 
 /// Top-level versioned snapshot payload serialized across FFI and written to App Group storage.
@@ -229,7 +237,27 @@ mod tests {
             presence: PresenceState::Online,
             last_updated_unix: 1_000,
             is_stale: false,
+            has_known_reading: true,
         }
+    }
+
+    #[test]
+    fn legacy_snapshot_without_has_known_reading_defaults_to_true() {
+        let legacy_json = r#"{
+            "id": "hid:3554:f503",
+            "displayName": "Compx VGN Mouse 2.4G Receiver",
+            "category": "mouse",
+            "transport": "usb_2_4g",
+            "sourceDriver": "hub_core::kysona",
+            "capacityPct": 84,
+            "chargingState": "discharging",
+            "presence": "asleep",
+            "lastUpdatedUnix": 1700000000,
+            "isStale": false
+        }"#;
+        let decoded: UnifiedDeviceSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert!(decoded.has_known_reading);
+        assert_eq!(decoded.capacity_pct, 84);
     }
 
     #[test]

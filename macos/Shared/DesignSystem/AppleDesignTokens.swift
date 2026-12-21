@@ -24,6 +24,8 @@ public enum AppleDesignTokens: Sendable {
     public static let hairlineWidth: CGFloat = 0.5
     /// Maximum number of peripherals that can be pinned beside the macOS menu bar icon.
     public static let maxPinnedMenuBarDevices: Int = 2
+    /// Localized status label shown for connected 2.4GHz receivers awaiting first peripheral wake.
+    public static let asleepPlaceholderStatusText: String = "已连接接收器 · 浅休眠待唤醒"
 
     // MARK: - Control Center Material & Specular Border Tokens
 
@@ -111,14 +113,17 @@ public enum AppleDesignTokens: Sendable {
     ///   - chargingState: Current charging direction.
     ///   - presence: Live reachability or light-sleep status.
     ///   - isStale: Whether the reading has exceeded its freshness window.
+    ///   - hasKnownReading: `true` for real/cached battery readings; `false` for cold-start asleep
+    ///     placeholders (which always return neutral `.secondary` and never trigger `systemRed`).
     /// - Returns: Dynamic `Color` adapting automatically to Light Mode, Dark Mode, and High Contrast.
     public static func batteryTint(
         percentage: UInt8,
         chargingState: ChargingState,
         presence: PresenceState,
-        isStale: Bool
+        isStale: Bool,
+        hasKnownReading: Bool = true
     ) -> Color {
-        if presence == .offline || isStale {
+        if !hasKnownReading || presence == .offline || isStale {
             return .secondary
         }
         if chargingState == .charging || chargingState == .full {
@@ -269,6 +274,9 @@ public enum AppleDesignTokens: Sendable {
         if device.presence == .offline {
             return "离线"
         }
+        if !device.hasKnownReading {
+            return asleepPlaceholderStatusText
+        }
         if device.isStale {
             return "缓存过期"
         }
@@ -331,7 +339,9 @@ public enum AppleDesignTokens: Sendable {
         lines.append("Category: \(device.category.rawValue) (\(categoryDisplayName(for: device.category)))")
         lines.append("Transport: \(device.transport.rawValue) (\(transportBadgeTitle(for: device.transport)))")
         lines.append("Source Driver: \(device.sourceDriver)")
-        lines.append("Battery: \(device.capacityPct)% (\(statusDescription(for: device)))")
+        let batteryReadout = device.hasKnownReading ? "\(device.capacityPct)%" : "—"
+        lines.append("Battery: \(batteryReadout) (\(statusDescription(for: device)))")
+        lines.append("Known Reading: \(device.hasKnownReading ? "true" : "false")")
         if let mv = device.voltageMv {
             lines.append("Pack Voltage: \(mv) mV")
         }

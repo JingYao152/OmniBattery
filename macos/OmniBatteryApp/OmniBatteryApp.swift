@@ -30,7 +30,12 @@ private struct MenuBarStatusLabel: View {
 
     private var lowestAlertDevice: UnifiedDeviceSnapshot? {
         devices
-            .filter { $0.presence != .offline && $0.chargingState != .charging && $0.capacityPct <= 20 }
+            .filter {
+                $0.hasKnownReading
+                    && $0.presence != .offline
+                    && $0.chargingState != .charging
+                    && $0.capacityPct <= 20
+            }
             .min(by: { $0.capacityPct < $1.capacityPct })
     }
 

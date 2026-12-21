@@ -11,6 +11,7 @@
 //! 3. **Panic-Free C ABI Boundary**: Every `extern "C"` entrypoint wraps its body in
 //!    `std::panic::catch_unwind` so Rust panics never unwind across FFI into Swift.
 
+pub mod hid_cache;
 pub mod idevice_worker;
 pub mod snapshot;
 pub mod unknown_scan;
@@ -18,16 +19,18 @@ pub mod unknown_scan;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hid_cache::{HidCacheStore, PersistedHidEntry};
 use hub_core_fork::cable::matching_dongle_pid;
 use hub_core_fork::device::LogicalDevice;
 use hub_core_fork::hid::Hid;
-use hub_core_fork::poller::CachedDeviceReading;
+use hub_core_fork::poller::{CachedDeviceReading, PollOutcome};
 use hub_core_fork::DriverRegistry;
 use idevice_worker::{
     spawn_idevice_worker, IdeviceWorkerConfig, IdeviceWorkerHandle,
@@ -123,6 +126,8 @@ struct EngineConfigPayload {
     idevice_poll_interval_sec: Option<u64>,
     #[serde(default)]
     start_workers: Option<bool>,
+    #[serde(default, rename = "cachePath")]
+    cache_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +206,13 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn into_c_string_ptr(s: String) -> *mut c_char {
     CString::new(s)
         .unwrap_or_else(|_| CString::new("{}").expect("static valid json"))
@@ -209,6 +221,7 @@ fn into_c_string_ptr(s: String) -> *mut c_char {
 
 fn spawn_hid_poller(
     poll_interval: Duration,
+    cache_path: Option<PathBuf>,
     shared: Arc<EngineSharedState>,
 ) -> std::io::Result<HidPollerHandle> {
     let (tx, rx) = mpsc::channel::<HidCommand>();
@@ -221,7 +234,10 @@ fn spawn_hid_poller(
             // SAFETY INVARIANT (ADR-0001): `Hid` is constructed, polled, and dropped strictly on
             // this dedicated `hid-poller` thread and never moves across threads.
             let mut hid_backend = Hid::new().ok();
+            let mut cache_store = HidCacheStore::load(cache_path);
             let mut cached_readings: BTreeMap<String, CachedDeviceReading> = BTreeMap::new();
+            let mut reading_timestamps: BTreeMap<String, u64> = BTreeMap::new();
+            cache_store.preload_into_cache(&mut cached_readings, &mut reading_timestamps);
             let registry = DriverRegistry::new();
 
             loop {
@@ -244,16 +260,36 @@ fn spawn_hid_poller(
                         let ever_read = cached_readings
                             .get(&key)
                             .is_some_and(|c| c.last_reading.is_some());
-                        if let Some((_driver_id, outcome)) =
+                        if let Some((driver_id, outcome)) =
                             registry.poll_device(hid, dev, None, ever_read)
                         {
-                            cached_readings.entry(key).or_default().apply(outcome);
+                            cached_readings.entry(key.clone()).or_default().apply(outcome);
+                            if let PollOutcome::Online(reading) = outcome {
+                                let now_ms = unix_now_ms();
+                                reading_timestamps.insert(key.clone(), now_ms / 1000);
+                                let product_name = resolve_hid_display_name(dev, Some(driver_id));
+                                cache_store.record_reading(
+                                    key,
+                                    PersistedHidEntry {
+                                        reading,
+                                        vendor_id: dev.vendor_id,
+                                        product_id: dev.product_id,
+                                        product_name,
+                                        driver_id: driver_id.to_string(),
+                                        updated_at_ms: now_ms,
+                                    },
+                                );
+                            }
                         }
                     }
 
                     let now_unix = unix_now();
-                    let snapshots =
-                        build_hid_snapshots_from_cache(&vendor_devices, &cached_readings, now_unix);
+                    let snapshots = build_hid_snapshots_with_timestamps(
+                        &vendor_devices,
+                        &cached_readings,
+                        Some(&reading_timestamps),
+                        now_unix,
+                    );
 
                     if let Ok(mut guard) = shared.observed_vendor_devices.lock() {
                         *guard = vendor_devices;
@@ -289,12 +325,23 @@ fn spawn_hid_poller(
     })
 }
 
-/// Converts any populated [`CachedDeviceReading`] entries matching active vendor-page
-/// [`LogicalDevice`] handles into normalized [`UnifiedDeviceSnapshot`] records, merging companion
-/// wired charging PIDs via [`hub_core_fork::cable::matching_dongle_pid`].
+/// Converts populated [`CachedDeviceReading`] entries and cold-start light-sleep placeholders
+/// matching active vendor-page [`LogicalDevice`] handles into normalized [`UnifiedDeviceSnapshot`]
+/// records, merging companion wired charging PIDs via [`hub_core_fork::cable::matching_dongle_pid`].
 pub fn build_hid_snapshots_from_cache(
     vendor_devices: &[LogicalDevice],
     cached_readings: &BTreeMap<String, CachedDeviceReading>,
+    now_unix: u64,
+) -> Vec<UnifiedDeviceSnapshot> {
+    build_hid_snapshots_with_timestamps(vendor_devices, cached_readings, None, now_unix)
+}
+
+/// Variant of [`build_hid_snapshots_from_cache`] accepting optional per-device last-reading Unix
+/// timestamps so warm-started cached readings preserve their true observation age.
+pub fn build_hid_snapshots_with_timestamps(
+    vendor_devices: &[LogicalDevice],
+    cached_readings: &BTreeMap<String, CachedDeviceReading>,
+    reading_timestamps: Option<&BTreeMap<String, u64>>,
     now_unix: u64,
 ) -> Vec<UnifiedDeviceSnapshot> {
     let mut wired_dongle_keys: Vec<(u16, u16)> = Vec::new();
@@ -310,9 +357,6 @@ pub fn build_hid_snapshots_from_cache(
         let Some(cached) = cached_readings.get(&key) else {
             continue;
         };
-        let Some(reading) = cached.last_reading else {
-            continue;
-        };
 
         let is_wired_companion_present = wired_dongle_keys
             .iter()
@@ -324,50 +368,101 @@ pub fn build_hid_snapshots_from_cache(
             TransportKind::Usb24g
         };
 
-        let presence = if !cached.is_online {
-            PresenceState::Offline
-        } else if cached.is_asleep {
-            PresenceState::Asleep
-        } else {
-            PresenceState::Online
-        };
-
-        let capacity_pct = reading.capacity.min(100);
-        let charging_state = match (reading.charging, is_wired_companion_present, capacity_pct) {
-            (_, true, 100..) | (Some(true), _, 100..) => ChargingState::Full,
-            (_, true, _) | (Some(true), _, _) => ChargingState::Charging,
-            (Some(false), false, _) => ChargingState::Discharging,
-            (None, false, _) => ChargingState::Unknown,
-        };
-
         let (category, source_driver) = classify_hid_driver(dev);
-        let display_name = if dev.product.trim().is_empty() {
-            format!("2.4G Device {:04X}:{:04X}", dev.vendor_id, dev.product_id)
-        } else {
-            dev.product.trim().to_string()
-        };
+        let matched_driver = source_driver
+            .strip_prefix("hub_core::")
+            .filter(|d| *d != "generic");
+        let display_name = resolve_hid_display_name(dev, matched_driver);
 
-        out.push(UnifiedDeviceSnapshot {
-            id: key,
-            display_name,
-            category,
-            transport,
-            source_driver,
-            capacity_pct: reading.capacity.min(100),
-            voltage_mv: reading.voltage_mv,
-            parts: reading.parts,
-            charging_state,
-            charging_confirmed_at_unix: matches!(
-                charging_state,
-                ChargingState::Charging | ChargingState::Full
-            )
-            .then_some(now_unix),
-            presence,
-            last_updated_unix: now_unix,
-            is_stale: !cached.is_online,
-        });
+        match cached.last_reading {
+            Some(reading) => {
+                let presence = if !cached.is_online {
+                    PresenceState::Offline
+                } else if cached.is_asleep {
+                    PresenceState::Asleep
+                } else {
+                    PresenceState::Online
+                };
+
+                let capacity_pct = reading.capacity.min(100);
+                let charging_state =
+                    match (reading.charging, is_wired_companion_present, capacity_pct) {
+                        (_, true, 100..) | (Some(true), _, 100..) => ChargingState::Full,
+                        (_, true, _) | (Some(true), _, _) => ChargingState::Charging,
+                        (Some(false), false, _) => ChargingState::Discharging,
+                        (None, false, _) => ChargingState::Unknown,
+                    };
+
+                let last_updated_unix = reading_timestamps
+                    .and_then(|map| map.get(&key).copied())
+                    .filter(|&ts| ts > 0)
+                    .unwrap_or(now_unix);
+
+                out.push(UnifiedDeviceSnapshot {
+                    id: key,
+                    display_name,
+                    category,
+                    transport,
+                    source_driver,
+                    capacity_pct,
+                    voltage_mv: reading.voltage_mv,
+                    parts: reading.parts,
+                    charging_state,
+                    charging_confirmed_at_unix: matches!(
+                        charging_state,
+                        ChargingState::Charging | ChargingState::Full
+                    )
+                    .then_some(last_updated_unix),
+                    presence,
+                    last_updated_unix,
+                    is_stale: !cached.is_online,
+                    has_known_reading: true,
+                });
+            }
+            None if cached.is_online && cached.is_asleep => {
+                out.push(UnifiedDeviceSnapshot {
+                    id: key,
+                    display_name,
+                    category,
+                    transport,
+                    source_driver,
+                    capacity_pct: 0,
+                    voltage_mv: None,
+                    parts: None,
+                    charging_state: ChargingState::Unknown,
+                    charging_confirmed_at_unix: None,
+                    presence: PresenceState::Asleep,
+                    last_updated_unix: now_unix,
+                    is_stale: false,
+                    has_known_reading: false,
+                });
+            }
+            None => continue,
+        }
     }
     out
+}
+
+fn resolve_hid_display_name(dev: &LogicalDevice, matched_driver: Option<&str>) -> String {
+    let product = dev.product.trim();
+    let manufacturer = dev.manufacturer.trim();
+    if !product.is_empty() {
+        if !manufacturer.is_empty()
+            && !product
+                .to_ascii_lowercase()
+                .contains(&manufacturer.to_ascii_lowercase())
+        {
+            return format!("{manufacturer} {product}");
+        }
+        return product.to_string();
+    }
+    if !manufacturer.is_empty() {
+        return format!("{manufacturer} 2.4G Receiver");
+    }
+    if let Some(driver) = matched_driver {
+        return format!("{driver} ({:04X}:{:04X})", dev.vendor_id, dev.product_id);
+    }
+    format!("2.4G Device {:04X}:{:04X}", dev.vendor_id, dev.product_id)
 }
 
 /// Produces the stable deduplication key for a Vendor-Defined HID [`LogicalDevice`].
@@ -468,6 +563,11 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
                 .clamp(15, 600),
         );
         let start_workers = cfg.start_workers.unwrap_or(true);
+        let cache_path = cfg
+            .cache_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         let shared = Arc::new(EngineSharedState {
             accumulator: Mutex::new(SnapshotAccumulator::new(host_name, unix_now())),
@@ -477,7 +577,7 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
         });
 
         let hid_worker = if start_workers {
-            spawn_hid_poller(hid_poll_interval, Arc::clone(&shared)).ok()
+            spawn_hid_poller(hid_poll_interval, cache_path, Arc::clone(&shared)).ok()
         } else {
             None
         };
@@ -860,5 +960,126 @@ mod tests {
         assert_eq!(mouse.transport, TransportKind::UsbWired);
         assert_eq!(mouse.charging_state, ChargingState::Charging);
         assert_eq!(mouse.source_driver, "hub_core::kysona");
+        assert!(mouse.has_known_reading);
+    }
+
+    #[test]
+    fn cold_start_asleep_receiver_without_history_emits_unknown_reading_placeholder() {
+        let devices = group_vendor_only(vec![RawCollectionInfo {
+            path: CString::new("vgn-ff02").unwrap(),
+            vendor_id: 0x3554,
+            product_id: 0xF503,
+            serial: String::new(),
+            product: "VGN Mouse 2.4G Receiver".to_string(),
+            manufacturer: "Compx".to_string(),
+            usage_page: 0xFF02,
+            usage: 0x0002,
+            interface: 1,
+        }]);
+
+        let mut cached = BTreeMap::new();
+        let mut entry = CachedDeviceReading::default();
+        entry.apply(PollOutcome::Asleep);
+        cached.insert("hid:3554:f503".to_string(), entry);
+
+        let snapshots = build_hid_snapshots_from_cache(&devices, &cached, 1_797_838_900);
+        assert_eq!(snapshots.len(), 1);
+        let mouse = &snapshots[0];
+        assert_eq!(mouse.id, "hid:3554:f503");
+        assert_eq!(mouse.display_name, "Compx VGN Mouse 2.4G Receiver");
+        assert_eq!(mouse.category, DeviceCategory::Mouse);
+        assert_eq!(mouse.transport, TransportKind::Usb24g);
+        assert_eq!(mouse.source_driver, "hub_core::kysona");
+        assert_eq!(mouse.capacity_pct, 0);
+        assert_eq!(mouse.voltage_mv, None);
+        assert_eq!(mouse.charging_state, ChargingState::Unknown);
+        assert_eq!(mouse.presence, PresenceState::Asleep);
+        assert_eq!(mouse.last_updated_unix, 1_797_838_900);
+        assert!(!mouse.is_stale);
+        assert!(!mouse.has_known_reading);
+    }
+
+    #[test]
+    fn persisted_awake_reading_hydrates_asleep_snapshot_after_restart() {
+        let devices = group_vendor_only(vec![RawCollectionInfo {
+            path: CString::new("vgn-ff02").unwrap(),
+            vendor_id: 0x3554,
+            product_id: 0xF503,
+            serial: String::new(),
+            product: "VGN Mouse 2.4G Receiver".to_string(),
+            manufacturer: "Compx".to_string(),
+            usage_page: 0xFF02,
+            usage: 0x0002,
+            interface: 1,
+        }]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "omnibattery-engine-restart-test-{}",
+            std::process::id()
+        ));
+        let cache_path = dir.join("hid-cache.v1.json");
+
+        // Session 1: awake reading persisted atomically.
+        {
+            let mut store = HidCacheStore::load(Some(cache_path.clone()));
+            assert!(store.record_reading(
+                "hid:3554:f503".to_string(),
+                PersistedHidEntry {
+                    reading: Reading::new(84, false).with_voltage(4030),
+                    vendor_id: 0x3554,
+                    product_id: 0xF503,
+                    product_name: "Compx VGN Mouse 2.4G Receiver".to_string(),
+                    driver_id: "kysona".to_string(),
+                    updated_at_ms: 1_797_838_000_000,
+                },
+            ));
+        }
+
+        // Session 2: cold restart loads cache; receiver responds Asleep.
+        let reloaded = HidCacheStore::load(Some(cache_path));
+        let mut cached = BTreeMap::new();
+        let mut timestamps = BTreeMap::new();
+        reloaded.preload_into_cache(&mut cached, &mut timestamps);
+        cached
+            .entry("hid:3554:f503".to_string())
+            .or_default()
+            .apply(PollOutcome::Asleep);
+
+        let snapshots = build_hid_snapshots_with_timestamps(
+            &devices,
+            &cached,
+            Some(&timestamps),
+            1_797_838_900,
+        );
+        assert_eq!(snapshots.len(), 1);
+        let mouse = &snapshots[0];
+        assert!(mouse.has_known_reading);
+        assert_eq!(mouse.capacity_pct, 84);
+        assert_eq!(mouse.voltage_mv, Some(4030));
+        assert_eq!(mouse.presence, PresenceState::Asleep);
+        assert_eq!(mouse.last_updated_unix, 1_797_838_000);
+        assert!(!mouse.is_stale);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_create_accepts_optional_cache_path_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnibattery-ffi-cache-path-test-{}",
+            std::process::id()
+        ));
+        let cache_path = dir.join("hid-cache.v1.json");
+        let cfg_str = format!(
+            r#"{{"hostName":"Mac-mini-M4","startWorkers":false,"cachePath":"{}"}}"#,
+            cache_path.display()
+        );
+        let cfg = CString::new(cfg_str).unwrap();
+        unsafe {
+            let eng = ob_engine_create(cfg.as_ptr());
+            assert!(!eng.is_null());
+            ob_engine_destroy(eng);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

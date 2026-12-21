@@ -332,9 +332,12 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
 
     private func availabilitySortRank(for device: UnifiedDeviceSnapshot) -> Int {
         if device.presence == .offline {
-            return 3
+            return 4
         }
         if device.isStale {
+            return 3
+        }
+        if !device.hasKnownReading {
             return 2
         }
         if device.chargingState == .charging || device.chargingState == .full {
@@ -431,9 +434,10 @@ struct OmniBatteryWidgetEntryView: View {
                             let ringDiameter: CGFloat = entry.activeFilterBadge == nil ? 52 : 46
                             AppleBatteryRingGauge(device: dev, diameter: ringDiameter, lineWidth: 4.8)
 
-                            Text("\(dev.capacityPct)%")
+                            Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
                                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
+                                .contentTransition(.numericText())
                                 .foregroundStyle(percentageColor(for: dev))
                                 .lineLimit(1)
 
@@ -522,7 +526,8 @@ struct OmniBatteryWidgetEntryView: View {
             percentage: dev.capacityPct,
             chargingState: dev.chargingState,
             presence: dev.presence,
-            isStale: dev.isStale
+            isStale: dev.isStale,
+            hasKnownReading: dev.hasKnownReading
         )
 
         return HStack(spacing: 9) {
@@ -538,21 +543,32 @@ struct OmniBatteryWidgetEntryView: View {
 
                     AppleMicroPill(AppleDesignTokens.transportBadgeTitle(for: dev.transport))
 
-                    if let secondary = compactDetailBadge(for: dev) {
+                    if !dev.hasKnownReading {
+                        AppleMicroPill(
+                            AppleDesignTokens.asleepPlaceholderStatusText,
+                            systemImage: "moon.zzz.fill"
+                        )
+                    } else if let secondary = compactDetailBadge(for: dev) {
                         AppleMicroPill(secondary)
                     }
 
                     Spacer(minLength: 4)
 
-                    Text("\(dev.capacityPct)%")
+                    Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
                         .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
+                        .contentTransition(.numericText())
                         .foregroundStyle(percentageColor(for: dev))
                         .lineLimit(1)
                         .layoutPriority(3)
                 }
 
-                AppleBatteryCapsuleBar(percentage: dev.capacityPct, tint: tint, height: 5)
+                AppleBatteryCapsuleBar(
+                    percentage: dev.hasKnownReading ? dev.capacityPct : 0,
+                    tint: tint,
+                    height: 5,
+                    hasKnownReading: dev.hasKnownReading
+                )
             }
         }
         .padding(.vertical, 1)
@@ -587,7 +603,7 @@ struct OmniBatteryWidgetEntryView: View {
     }
 
     private func percentageColor(for dev: UnifiedDeviceSnapshot) -> Color {
-        if dev.presence == .offline || dev.isStale {
+        if !dev.hasKnownReading || dev.presence == .offline || dev.isStale {
             return .secondary
         }
         if dev.chargingState != .charging && dev.capacityPct <= 20 {
@@ -595,7 +611,8 @@ struct OmniBatteryWidgetEntryView: View {
                 percentage: dev.capacityPct,
                 chargingState: dev.chargingState,
                 presence: dev.presence,
-                isStale: dev.isStale
+                isStale: dev.isStale,
+                hasKnownReading: dev.hasKnownReading
             )
         }
         return .primary
