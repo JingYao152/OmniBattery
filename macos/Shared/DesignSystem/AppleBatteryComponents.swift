@@ -415,7 +415,7 @@ public struct AppleMicroPill: View {
 public struct AppleDeviceCardActions {
     /// Pins or unpins the device beside the macOS menu bar icon.
     public let onTogglePin: @MainActor () -> Void
-    /// Presents the custom alias rename sheet for the device.
+    /// Enters in-place inline custom alias editing for the device.
     public let onRename: @MainActor () -> Void
     /// Hides or restores visibility for the device.
     public let onToggleHide: @MainActor () -> Void
@@ -436,18 +436,27 @@ public struct AppleDeviceCardActions {
     }
 }
 
-/// Interactive Control-Center-style device battery row implementing two-tier progressive disclosure:
+/// Interactive Control-Center-style device battery row implementing two-tier progressive disclosure
+/// and sheet-free in-place alias editing:
 /// - **Collapsed row (`~50pt`)**: single circular ring gauge (`36pt`), two-line hardware title +
 ///   honest contextual status/age subtitle, on-hover quick actions (`Pin` + `⋯` menu), and tabular
 ///   rounded battery percentage (dimmed automatically when asleep, stale, or offline).
+/// - **Inline alias editor (`isRenaming == true`)**: in-place native rounded text field with
+///   automatic `@FocusState` focus acquisition, hardware-name placeholder, and compact Save /
+///   Restore Original Name / Cancel actions preserving the `340pt` Control Center proportion.
 /// - **Expanded drawer (left-click or `⌥` Option key peek)**: recessed inline telemetry tray
 ///   revealing Mac `AppleSmartBattery` health/cycles/capacity/adapter watts, split AirPods
 ///   Left / Right / Case bars, pack millivolts (`mV`), driver identifier, and quick action pills.
 public struct AppleGlassDeviceCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var isHovered = false
     @State private var internalExpanded = false
+    @State private var draftAlias = ""
+    @State private var focusTask: Task<Void, Never>?
+    @FocusState private var isRenameFieldFocused: Bool
 
     /// Underlying hardware battery snapshot.
     public let device: UnifiedDeviceSnapshot
@@ -469,6 +478,14 @@ public struct AppleGlassDeviceCard: View {
     public var onToggleExpand: (@MainActor () -> Void)?
     /// Optional `@MainActor` card actions (pin, rename, hide/unhide, copy diagnostics).
     public var actions: AppleDeviceCardActions?
+    /// Indicates whether this card is currently displaying the in-place inline alias editor.
+    public var isRenaming: Bool
+    /// Existing custom user alias prefilled when entering inline rename mode (empty when unset).
+    public var currentAlias: String
+    /// Optional `@MainActor` callback invoked with the trimmed alias (or `nil` to restore hardware name).
+    public var onCommitRename: (@MainActor (String?) -> Void)?
+    /// Optional `@MainActor` callback invoked when the user cancels inline alias editing.
+    public var onCancelRename: (@MainActor () -> Void)?
     /// Optional explicit resolved display language (defaults to `OmniL10n.shared.resolved`).
     public var language: ResolvedLanguage?
 
@@ -485,6 +502,10 @@ public struct AppleGlassDeviceCard: View {
     ///   - dischargeEstimate: Optional conservative discharge rate and remaining-time estimate.
     ///   - onToggleExpand: Optional `@MainActor` tap handler toggling external expansion state.
     ///   - actions: Optional `@MainActor` action handlers for hover controls and context menu.
+    ///   - isRenaming: Whether the card renders its in-place inline alias editor (defaults to `false`).
+    ///   - currentAlias: Existing custom alias prefilled into the inline editor (defaults to `""`).
+    ///   - onCommitRename: Optional `@MainActor` callback committing a trimmed alias or `nil` reset.
+    ///   - onCancelRename: Optional `@MainActor` callback dismissing inline alias editing without saving.
     ///   - language: Optional resolved language override.
     public init(
         device: UnifiedDeviceSnapshot,
@@ -497,6 +518,10 @@ public struct AppleGlassDeviceCard: View {
         dischargeEstimate: DischargeEstimate? = nil,
         onToggleExpand: (@MainActor () -> Void)? = nil,
         actions: AppleDeviceCardActions? = nil,
+        isRenaming: Bool = false,
+        currentAlias: String = "",
+        onCommitRename: (@MainActor (String?) -> Void)? = nil,
+        onCancelRename: (@MainActor () -> Void)? = nil,
         language: ResolvedLanguage? = nil
     ) {
         self.device = device
@@ -509,6 +534,10 @@ public struct AppleGlassDeviceCard: View {
         self.dischargeEstimate = dischargeEstimate
         self.onToggleExpand = onToggleExpand
         self.actions = actions
+        self.isRenaming = isRenaming
+        self.currentAlias = currentAlias
+        self.onCommitRename = onCommitRename
+        self.onCancelRename = onCancelRename
         self.language = language
     }
 
@@ -518,6 +547,10 @@ public struct AppleGlassDeviceCard: View {
 
     private var effectiveExpanded: Bool {
         isExpanded ?? internalExpanded
+    }
+
+    private var hasExistingAlias: Bool {
+        !currentAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var resolvedName: String {
@@ -557,6 +590,25 @@ public struct AppleGlassDeviceCard: View {
             .contextMenu {
                 contextMenuItems
             }
+            .onAppear {
+                if isRenaming {
+                    enterInlineRenameFocus()
+                }
+            }
+            .onDisappear {
+                focusTask?.cancel()
+                focusTask = nil
+                isRenameFieldFocused = false
+            }
+            .onChange(of: isRenaming) { _, nowRenaming in
+                if nowRenaming {
+                    enterInlineRenameFocus()
+                } else {
+                    focusTask?.cancel()
+                    focusTask = nil
+                    isRenameFieldFocused = false
+                }
+            }
             .accessibilityHint(
                 OmniL10n.text(
                     zh: "左键点击展开硬件详情，悬停或右键可固定到菜单栏、改名、隐藏或复制诊断",
@@ -587,7 +639,7 @@ public struct AppleGlassDeviceCard: View {
                 actions.onRename()
             } label: {
                 Label(
-                    OmniL10n.text(zh: "自定义设备别名…", en: "Rename Device…", language: lang),
+                    OmniL10n.text(zh: "自定义设备别名", en: "Rename Device", language: lang),
                     systemImage: "pencil"
                 )
             }
@@ -619,12 +671,12 @@ public struct AppleGlassDeviceCard: View {
     private var cardContent: some View {
         let lang = effectiveLanguage
         return AppleGlassSurface(
-            isHighlighted: isHovered || effectiveExpanded,
+            isHighlighted: isHovered || effectiveExpanded || isRenaming,
             style: isHiddenDevice ? .recessed : .card
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    HStack(spacing: 10) {
+                    if isRenaming {
                         AppleBatteryRingGauge(
                             device: device,
                             diameter: 36,
@@ -633,19 +685,31 @@ public struct AppleGlassDeviceCard: View {
                             language: lang
                         )
 
-                        VStack(alignment: .leading, spacing: 2.5) {
-                            titleLine(language: lang)
-                            subtitleLine(language: lang)
+                        inlineRenameEditor(language: lang)
+                    } else {
+                        HStack(spacing: 10) {
+                            AppleBatteryRingGauge(
+                                device: device,
+                                diameter: 36,
+                                lineWidth: 3.5,
+                                displayNameOverride: resolvedName,
+                                language: lang
+                            )
+
+                            VStack(alignment: .leading, spacing: 2.5) {
+                                titleLine(language: lang)
+                                subtitleLine(language: lang)
+                            }
+
+                            Spacer(minLength: 4)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleExpansion()
                         }
 
-                        Spacer(minLength: 4)
+                        trailingReadoutAndActions(language: lang)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        toggleExpansion()
-                    }
-
-                    trailingReadoutAndActions(language: lang)
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8.5)
@@ -656,6 +720,173 @@ public struct AppleGlassDeviceCard: View {
                 }
             }
         }
+    }
+
+    private func enterInlineRenameFocus() {
+        draftAlias = currentAlias
+        focusTask?.cancel()
+        focusTask = Task { @MainActor in
+            isRenameFieldFocused = true
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled, isRenaming else { return }
+            isRenameFieldFocused = true
+        }
+    }
+
+    private func commitInlineRename() {
+        focusTask?.cancel()
+        focusTask = nil
+        isRenameFieldFocused = false
+        let trimmed = draftAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        onCommitRename?(trimmed.isEmpty ? nil : trimmed)
+    }
+
+    private func restoreOriginalName() {
+        focusTask?.cancel()
+        focusTask = nil
+        isRenameFieldFocused = false
+        draftAlias = ""
+        onCommitRename?(nil)
+    }
+
+    private func cancelInlineRename() {
+        focusTask?.cancel()
+        focusTask = nil
+        isRenameFieldFocused = false
+        onCancelRename?()
+    }
+
+    private func inlineRenameEditor(language lang: ResolvedLanguage) -> some View {
+        let fieldShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                TextField(device.displayName, text: $draftAlias)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .focused($isRenameFieldFocused)
+                    .onSubmit {
+                        commitInlineRename()
+                    }
+                    .onExitCommand {
+                        cancelInlineRename()
+                    }
+                    .accessibilityLabel(
+                        OmniL10n.text(
+                            zh: "自定义设备别名",
+                            en: "Custom Device Alias",
+                            language: lang
+                        )
+                    )
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background {
+                        if reduceTransparency {
+                            fieldShape.fill(Color(nsColor: .textBackgroundColor))
+                        } else {
+                            fieldShape.fill(
+                                Color(nsColor: .textBackgroundColor)
+                                    .opacity(colorScheme == .dark ? 0.55 : 0.78)
+                            )
+                        }
+                    }
+                    .overlay {
+                        fieldShape.strokeBorder(
+                            isRenameFieldFocused
+                                ? Color.accentColor.opacity(colorSchemeContrast == .increased ? 0.95 : 0.72)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.16),
+                            lineWidth: isRenameFieldFocused ? 1.25 : AppleDesignTokens.hairlineWidth
+                        )
+                    }
+
+                HStack(spacing: 4) {
+                    inlineRenameIconButton(
+                        systemImage: "checkmark",
+                        isAccented: true,
+                        helpText: OmniL10n.text(zh: "保存别名 (回车)", en: "Save Alias (Return)", language: lang),
+                        accessibilityTitle: OmniL10n.text(zh: "保存", en: "Save", language: lang)
+                    ) {
+                        commitInlineRename()
+                    }
+
+                    if hasExistingAlias {
+                        inlineRenameIconButton(
+                            systemImage: "arrow.uturn.backward",
+                            isAccented: false,
+                            helpText: OmniL10n.text(
+                                zh: "恢复原始名称「\(device.displayName)」",
+                                en: "Restore “\(device.displayName)”",
+                                language: lang
+                            ),
+                            accessibilityTitle: OmniL10n.text(zh: "恢复原名", en: "Reset Name", language: lang)
+                        ) {
+                            restoreOriginalName()
+                        }
+                    }
+
+                    inlineRenameIconButton(
+                        systemImage: "xmark",
+                        isAccented: false,
+                        helpText: OmniL10n.text(zh: "取消重命名 (Esc)", en: "Cancel Rename (Esc)", language: lang),
+                        accessibilityTitle: OmniL10n.text(zh: "取消", en: "Cancel", language: lang)
+                    ) {
+                        cancelInlineRename()
+                    }
+                }
+            }
+
+            Text(
+                OmniL10n.text(
+                    zh: "原名：\(device.displayName) · ⏎ 保存 · Esc 取消",
+                    en: "Original: \(device.displayName) · ⏎ Save · Esc Cancel",
+                    language: lang
+                )
+            )
+            .font(.system(size: 9.5, weight: .regular))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+    }
+
+    private func inlineRenameIconButton(
+        systemImage: String,
+        isAccented: Bool,
+        helpText: String,
+        accessibilityTitle: String,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(isAccented ? Color.accentColor : .secondary)
+                .frame(width: 22, height: 22)
+                .background {
+                    if reduceTransparency {
+                        Circle().fill(
+                            isAccented
+                                ? Color.accentColor.opacity(0.22)
+                                : Color(nsColor: .windowBackgroundColor)
+                        )
+                    } else {
+                        Circle().fill(
+                            isAccented
+                                ? Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.16)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07)
+                        )
+                    }
+                }
+                .overlay {
+                    if colorSchemeContrast == .increased || reduceTransparency {
+                        Circle().strokeBorder(
+                            isAccented ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.28),
+                            lineWidth: AppleDesignTokens.hairlineWidth
+                        )
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(accessibilityTitle)
     }
 
     private func toggleExpansion() {
@@ -921,10 +1152,17 @@ public struct AppleGlassDeviceCard: View {
                     }
 
                     drawerActionPill(
-                        title: OmniL10n.text(zh: "改名", en: "Rename", language: lang),
-                        systemImage: "pencil"
+                        title: isRenaming
+                            ? OmniL10n.text(zh: "取消改名", en: "Cancel", language: lang)
+                            : OmniL10n.text(zh: "改名", en: "Rename", language: lang),
+                        systemImage: isRenaming ? "xmark" : "pencil",
+                        isAccented: isRenaming
                     ) {
-                        actions.onRename()
+                        if isRenaming {
+                            cancelInlineRename()
+                        } else {
+                            actions.onRename()
+                        }
                     }
 
                     drawerActionPill(

@@ -1,0 +1,6 @@
+# Tasks: popover-sheet-free-inline-rename
+
+- [x] 1. Author and strictly validate OpenSpec change package `openspec/changes/popover-sheet-free-inline-rename/` (`openspec validate --all --strict`).
+- [x] 2. Extend `AppleGlassDeviceCard` in `macos/Shared/DesignSystem/AppleBatteryComponents.swift` with backward-compatible inline alias editing (`isRenaming`, `currentAlias`, `onCommitRename`, `onCancelRename`), `@FocusState` auto-focus, compact Save / Restore Original Name / Cancel actions, `OmniL10n` bilingual copy, accessibility adaptations, and 100% `///` DocC coverage.
+- [x] 3. Refactor `macos/OmniBatteryApp/Views/MenuBarPopoverView.swift` to remove the header unknown-scan button, all `.sheet` presentations, `DeviceAliasEditorSheet`, and unused scan-bridge helpers; wire single-active inline rename state (with rendered-hierarchy reconciliation), CJK IME-safe 3-tier `Esc` keyboard priority (`inline rename` → `expanded drawers` → `popover dismiss`).
+- [x] 4. Run `./scripts/verify-all.sh` (7/7 EXIT 0), clean temporary `macos/build` and `macos/OmniBattery.xcodeproj`, complete independent read-only review (0 P0/P1), commit to `antigravity/feat/popover-sheet-free-inline-rename`, and post `done` to GemBridge `collab_board(scope="project:omnibattery")`.
