@@ -99,6 +99,235 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Unified macOS menu bar status item display style eliminating split multi-`NSStatusItem` clutter.
+public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Inline pinned peripherals when configured; otherwise compact icon expanding `%` only on low battery.
+    case smartCompact = "smart_compact"
+    /// Minimalist battery glyph with zero numeric text in the menu bar.
+    case iconOnly = "icon_only"
+    /// Dynamically displays the lowest known-battery active peripheral's category icon and `%`.
+    case lowestDevice = "lowest_device"
+    /// Inline readout for 1–2 pinned peripherals, falling back to the compact battery icon when unpinned.
+    case pinnedInline = "pinned_inline"
+
+    /// Stable SwiftUI identifier for `ForEach` and `Picker`.
+    public var id: String { rawValue }
+
+    /// Localized human-readable label for preferences pickers.
+    ///
+    /// - Parameter language: Active resolved display language.
+    /// - Returns: Localized menu bar style title.
+    public func title(for language: ResolvedLanguage) -> String {
+        switch self {
+        case .smartCompact:
+            return OmniL10n.text(
+                zh: "智能紧凑（置顶或低电时显示%）",
+                en: "Smart Compact (Pinned or Low %)",
+                language: language
+            )
+        case .iconOnly:
+            return OmniL10n.text(zh: "极简仅图标", en: "Minimal Icon Only", language: language)
+        case .lowestDevice:
+            return OmniL10n.text(zh: "始终显示最低电量设备", en: "Lowest Battery Device", language: language)
+        case .pinnedInline:
+            return OmniL10n.text(zh: "仅显示已固定外设读数", en: "Pinned Devices Inline", language: language)
+        }
+    }
+}
+
+/// Single resolved inline device readout rendered inside the unified `MenuBarExtra` status label.
+public struct MenuBarResolvedItem: Equatable, Identifiable, Sendable {
+    /// Backing `UnifiedDeviceSnapshot.id`.
+    public let id: String
+    /// Effective user-facing device name (honoring aliases).
+    public let displayName: String
+    /// Category SF Symbol name (e.g. `"computermouse.fill"`).
+    public let symbolName: String
+    /// Formatted tabular percentage or `"—"` for cold-start asleep placeholders.
+    public let readoutText: String
+    /// `true` when an active confirmed charging bolt should accompany the readout.
+    public let isCharging: Bool
+    /// `true` when the readout represents a cached asleep, stale, offline, or unknown placeholder state.
+    public let isDimmed: Bool
+    /// `true` when the device is actively discharging at or below the low-battery warning threshold.
+    public let isLowAlert: Bool
+    /// `true` when the device is actively discharging in the critical (`<= 10%`) band.
+    public let isCriticalAlert: Bool
+
+    /// Creates a resolved inline menu bar readout item.
+    public init(
+        id: String,
+        displayName: String,
+        symbolName: String,
+        readoutText: String,
+        isCharging: Bool,
+        isDimmed: Bool,
+        isLowAlert: Bool,
+        isCriticalAlert: Bool
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.symbolName = symbolName
+        self.readoutText = readoutText
+        self.isCharging = isCharging
+        self.isDimmed = isDimmed
+        self.isLowAlert = isLowAlert
+        self.isCriticalAlert = isCriticalAlert
+    }
+}
+
+/// Resolved layout plan for the unified `OmniBattery` `MenuBarExtra` status item.
+public struct MenuBarResolvedLayout: Equatable, Sendable {
+    /// Fallback battery SF Symbol rendered when `items` is empty (`"battery.100percent"` or `"battery.25percent"`).
+    public let fallbackSystemIcon: String
+    /// Inline device readouts (0 to 2 items) rendered directly inside the single `MenuBarExtra` button.
+    public let items: [MenuBarResolvedItem]
+
+    /// Creates a `MenuBarResolvedLayout`.
+    public init(fallbackSystemIcon: String, items: [MenuBarResolvedItem]) {
+        self.fallbackSystemIcon = fallbackSystemIcon
+        self.items = items
+    }
+}
+
+/// Pure, deterministic layout planner for the unified menu bar status item and adaptive popover density.
+public enum MenuBarLayoutPlanner: Sendable {
+    /// Computes the single-slot menu bar presentation for `devices` and `preferences`.
+    ///
+    /// - Parameters:
+    ///   - devices: Current normalized battery snapshots.
+    ///   - preferences: Immutable user presentation preferences.
+    ///   - lowBatteryThresholdPct: User-configured low-battery threshold percentage (default `20`).
+    /// - Returns: Deterministic `MenuBarResolvedLayout` with zero secondary `NSStatusItem` side effects.
+    public static func resolve(
+        devices: [UnifiedDeviceSnapshot],
+        preferences: DevicePresentationSnapshot,
+        lowBatteryThresholdPct: Int = 20
+    ) -> MenuBarResolvedLayout {
+        let visibleDevices = devices.filter { !preferences.isHidden($0.id) }
+        let lowestAlert = visibleDevices
+            .filter {
+                $0.hasKnownReading
+                    && $0.presence != .offline
+                    && $0.chargingState != .charging
+                    && Int($0.capacityPct) <= lowBatteryThresholdPct
+            }
+            .min(by: { $0.capacityPct < $1.capacityPct })
+
+        let fallbackIcon = lowestAlert != nil ? "battery.25percent" : "battery.100percent"
+        let byID = Dictionary(visibleDevices.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let pinnedDevices: [UnifiedDeviceSnapshot] = preferences.pinnedDeviceIDs
+            .prefix(AppleDesignTokens.maxPinnedMenuBarDevices)
+            .compactMap { id in
+                guard let dev = byID[id] else { return nil }
+                if preferences.hideOfflinePinnedInMenuBar && dev.presence == .offline {
+                    return nil
+                }
+                return dev
+            }
+
+        func makeItem(for dev: UnifiedDeviceSnapshot) -> MenuBarResolvedItem {
+            let readout = dev.hasKnownReading ? "\(dev.capacityPct)%" : "—"
+            let charging = dev.hasKnownReading
+                && dev.presence != .offline
+                && !dev.isStale
+                && dev.chargingState == .charging
+            let dimmed = !dev.hasKnownReading
+                || dev.presence == .offline
+                || dev.isStale
+                || dev.presence == .asleep
+            let dischargingActive = dev.hasKnownReading
+                && dev.presence != .offline
+                && dev.chargingState != .charging
+            return MenuBarResolvedItem(
+                id: dev.id,
+                displayName: preferences.displayName(for: dev),
+                symbolName: AppleDesignTokens.symbolName(for: dev.category),
+                readoutText: readout,
+                isCharging: charging,
+                isDimmed: dimmed,
+                isLowAlert: dischargingActive && Int(dev.capacityPct) <= lowBatteryThresholdPct,
+                isCriticalAlert: dischargingActive && dev.capacityPct <= 10
+            )
+        }
+
+        switch preferences.menuBarStyle {
+        case .iconOnly:
+            return MenuBarResolvedLayout(fallbackSystemIcon: fallbackIcon, items: [])
+
+        case .pinnedInline:
+            return MenuBarResolvedLayout(
+                fallbackSystemIcon: fallbackIcon,
+                items: pinnedDevices.map(makeItem)
+            )
+
+        case .lowestDevice:
+            let lowestKnown = visibleDevices
+                .filter { $0.hasKnownReading && $0.presence != .offline }
+                .min { lhs, rhs in
+                    if lhs.capacityPct != rhs.capacityPct {
+                        return lhs.capacityPct < rhs.capacityPct
+                    }
+                    return lhs.displayName < rhs.displayName
+                }
+            if let lowestKnown {
+                return MenuBarResolvedLayout(
+                    fallbackSystemIcon: fallbackIcon,
+                    items: [makeItem(for: lowestKnown)]
+                )
+            }
+            return MenuBarResolvedLayout(fallbackSystemIcon: fallbackIcon, items: [])
+
+        case .smartCompact:
+            if !pinnedDevices.isEmpty {
+                return MenuBarResolvedLayout(
+                    fallbackSystemIcon: fallbackIcon,
+                    items: pinnedDevices.map(makeItem)
+                )
+            }
+            if let lowestAlert {
+                return MenuBarResolvedLayout(
+                    fallbackSystemIcon: fallbackIcon,
+                    items: [makeItem(for: lowestAlert)]
+                )
+            }
+            return MenuBarResolvedLayout(fallbackSystemIcon: fallbackIcon, items: [])
+        }
+    }
+}
+
+/// Pure adaptive density rules avoiding 4-ring + card visual duplication on 1–3 device setups.
+public enum PopoverDensityPlanner: Sendable {
+    /// Minimum number of visible devices (`4`) required before rendering the top 4-ring Bento overview.
+    public static let minimumDevicesForRingOverview: Int = 4
+
+    /// Determines whether the top 4-ring Bento summary strip should appear.
+    ///
+    /// - Parameter visibleDeviceCount: Count of non-hidden devices.
+    /// - Returns: `true` only when `visibleDeviceCount >= 4` so 1–3 devices are never duplicated twice.
+    public static func shouldShowFeaturedRings(visibleDeviceCount: Int) -> Bool {
+        visibleDeviceCount >= minimumDevicesForRingOverview
+    }
+
+    /// Determines whether the horizontal category filter strip should appear.
+    ///
+    /// - Parameters:
+    ///   - visibleDeviceCount: Count of non-hidden devices.
+    ///   - availableFilterCount: Number of non-empty filter categories (including `.all`).
+    ///   - selectedFilter: Currently active filter category.
+    /// - Returns: `true` when at least 4 devices span multiple categories or a non-`.all` filter is active.
+    public static func shouldShowCategoryFilters(
+        visibleDeviceCount: Int,
+        availableFilterCount: Int,
+        selectedFilter: DeviceFilterCategory
+    ) -> Bool {
+        if selectedFilter != .all {
+            return true
+        }
+        return visibleDeviceCount >= minimumDevicesForRingOverview && availableFilterCount >= 3
+    }
+}
+
 /// Persisted local binding rule created by the 30-second unknown 2.4GHz HID scanner wizard.
 public struct BoundUnknownHIDRule: Codable, Equatable, Identifiable, Sendable {
     /// Stable rule key (`vidPidHex:usagePageHex:reportIdHex:byteOffset`).
@@ -151,18 +380,46 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
     public var hiddenDeviceIDs: Set<String>
     /// User-bound local unknown-HID battery byte mapping rules.
     public var boundHIDRules: [BoundUnknownHIDRule]
+    /// Selected unified macOS menu bar status item display style.
+    public var menuBarStyle: MenuBarDisplayStyle
+    /// When `true` (default), offline pinned devices auto-hide from the menu bar strip.
+    public var hideOfflinePinnedInMenuBar: Bool
 
     /// Creates a presentation preference snapshot.
     public init(
         pinnedDeviceIDs: [String] = [],
         customAliases: [String: String] = [:],
         hiddenDeviceIDs: Set<String> = [],
-        boundHIDRules: [BoundUnknownHIDRule] = []
+        boundHIDRules: [BoundUnknownHIDRule] = [],
+        menuBarStyle: MenuBarDisplayStyle = .smartCompact,
+        hideOfflinePinnedInMenuBar: Bool = true
     ) {
         self.pinnedDeviceIDs = pinnedDeviceIDs
         self.customAliases = customAliases
         self.hiddenDeviceIDs = hiddenDeviceIDs
         self.boundHIDRules = boundHIDRules
+        self.menuBarStyle = menuBarStyle
+        self.hideOfflinePinnedInMenuBar = hideOfflinePinnedInMenuBar
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pinnedDeviceIDs
+        case customAliases
+        case hiddenDeviceIDs
+        case boundHIDRules
+        case menuBarStyle
+        case hideOfflinePinnedInMenuBar
+    }
+
+    /// Decodes `DevicePresentationSnapshot` with backward-compatible defaults for older saved files.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pinnedDeviceIDs = try c.decodeIfPresent([String].self, forKey: .pinnedDeviceIDs) ?? []
+        self.customAliases = try c.decodeIfPresent([String: String].self, forKey: .customAliases) ?? [:]
+        self.hiddenDeviceIDs = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenDeviceIDs) ?? []
+        self.boundHIDRules = try c.decodeIfPresent([BoundUnknownHIDRule].self, forKey: .boundHIDRules) ?? []
+        self.menuBarStyle = try c.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCompact
+        self.hideOfflinePinnedInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .hideOfflinePinnedInMenuBar) ?? true
     }
 
     /// Resolves the effective display name for `device`, preferring any non-empty custom alias.
@@ -242,21 +499,22 @@ public enum DevicePresentationStore: Sendable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? data.write(to: fileURL(), options: .atomic)
 
-        if reloadWidgets {
+        if reloadWidgets,
+           ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {
             WidgetCenter.shared.reloadAllTimelines()
         }
     }
 }
 
-/// `@MainActor` observable presentation preference manager driving menu bar pinning, custom device
-/// aliases, hidden device visibility, and saved unknown-HID binding rules.
+/// `@MainActor` observable presentation preference manager driving unified menu bar display styles,
+/// inline peripheral pinning, custom device aliases, hidden device visibility, and unknown-HID rules.
 @MainActor
 @Observable
 public final class DevicePresentationPreferences {
     /// Shared app-wide singleton backed by `DevicePresentationStore`.
     public static let shared = DevicePresentationPreferences()
 
-    /// Ordered IDs of peripherals currently pinned beside the macOS menu bar icon (maximum 2).
+    /// Ordered IDs of peripherals currently pinned in the macOS menu bar status item (maximum 2).
     public private(set) var pinnedDeviceIDs: [String]
     /// Custom user aliases keyed by device identifier.
     public private(set) var customAliases: [String: String]
@@ -264,6 +522,22 @@ public final class DevicePresentationPreferences {
     public private(set) var hiddenDeviceIDs: Set<String>
     /// Locally persisted 2.4GHz unknown-HID battery byte rules.
     public private(set) var boundHIDRules: [BoundUnknownHIDRule]
+    /// Selected unified macOS menu bar status item display style.
+    public var menuBarStyle: MenuBarDisplayStyle {
+        didSet {
+            if menuBarStyle != oldValue {
+                persist(reloadWidgets: false)
+            }
+        }
+    }
+    /// Automatically hides offline pinned devices from the unified menu bar status item when `true`.
+    public var hideOfflinePinnedInMenuBar: Bool {
+        didSet {
+            if hideOfflinePinnedInMenuBar != oldValue {
+                persist(reloadWidgets: false)
+            }
+        }
+    }
 
     private let shouldPersist: Bool
 
@@ -271,13 +545,15 @@ public final class DevicePresentationPreferences {
     ///
     /// - Parameters:
     ///   - initial: Optional initial snapshot (defaults to loading from `DevicePresentationStore`).
-    ///   - shouldPersist: Set to `false` in SwiftUI `#Preview` blocks to avoid mutating disk state.
+    ///   - shouldPersist: Set to `false` in SwiftUI `#Preview` or unit tests to avoid disk mutation.
     public init(initial: DevicePresentationSnapshot? = nil, shouldPersist: Bool = true) {
         let loaded = initial ?? (shouldPersist ? DevicePresentationStore.load() : DevicePresentationSnapshot())
         self.pinnedDeviceIDs = Array(loaded.pinnedDeviceIDs.prefix(AppleDesignTokens.maxPinnedMenuBarDevices))
         self.customAliases = loaded.customAliases
         self.hiddenDeviceIDs = loaded.hiddenDeviceIDs
         self.boundHIDRules = loaded.boundHIDRules
+        self.menuBarStyle = loaded.menuBarStyle
+        self.hideOfflinePinnedInMenuBar = loaded.hideOfflinePinnedInMenuBar
         self.shouldPersist = shouldPersist
     }
 
@@ -287,7 +563,9 @@ public final class DevicePresentationPreferences {
             pinnedDeviceIDs: pinnedDeviceIDs,
             customAliases: customAliases,
             hiddenDeviceIDs: hiddenDeviceIDs,
-            boundHIDRules: boundHIDRules
+            boundHIDRules: boundHIDRules,
+            menuBarStyle: menuBarStyle,
+            hideOfflinePinnedInMenuBar: hideOfflinePinnedInMenuBar
         )
     }
 
@@ -316,12 +594,12 @@ public final class DevicePresentationPreferences {
         persist()
     }
 
-    /// Indicates whether `deviceID` is currently pinned beside the menu bar icon.
+    /// Indicates whether `deviceID` is currently pinned in the menu bar status item.
     public func isPinned(_ deviceID: String) -> Bool {
         pinnedDeviceIDs.contains(deviceID)
     }
 
-    /// Pins or unpins `deviceID` beside the macOS menu bar icon (FIFO capped at 2 devices).
+    /// Pins or unpins `deviceID` in the unified macOS menu bar status item (FIFO capped at 2 devices).
     ///
     /// Pinning a previously hidden device automatically restores its visibility.
     ///
@@ -346,7 +624,7 @@ public final class DevicePresentationPreferences {
         persist()
     }
 
-    /// Unpins all devices currently shown beside the menu bar icon.
+    /// Unpins all devices currently shown in the menu bar status item.
     public func unpinAll() {
         guard !pinnedDeviceIDs.isEmpty else { return }
         pinnedDeviceIDs.removeAll()
@@ -380,17 +658,17 @@ public final class DevicePresentationPreferences {
     public func saveBoundHIDRule(_ rule: BoundUnknownHIDRule) {
         boundHIDRules.removeAll { $0.id == rule.id || $0.vidPidHex == rule.vidPidHex }
         boundHIDRules.insert(rule, at: 0)
-        persist()
+        persist(reloadWidgets: false)
     }
 
     /// Removes a previously saved unknown-HID battery byte rule by identifier.
     public func removeBoundHIDRule(id: String) {
         boundHIDRules.removeAll { $0.id == id }
-        persist()
+        persist(reloadWidgets: false)
     }
 
-    private func persist() {
+    private func persist(reloadWidgets: Bool = true) {
         guard shouldPersist else { return }
-        DevicePresentationStore.save(snapshotValue, reloadWidgets: true)
+        DevicePresentationStore.save(snapshotValue, reloadWidgets: reloadWidgets)
     }
 }

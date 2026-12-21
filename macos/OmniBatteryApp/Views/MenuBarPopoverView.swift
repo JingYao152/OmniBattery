@@ -21,6 +21,9 @@ struct MenuBarPopoverView: View {
 
     @State private var selectedFilter: DeviceFilterCategory = .all
     @State private var isHiddenSectionExpanded = false
+    @State private var expandedDeviceIDs: Set<String> = []
+    @State private var isOptionPeekActive = false
+    @State private var keyEventMonitor: PopoverKeyboardMonitor?
     @State private var showUnknownScanSheet = false
     @State private var renamingDevice: UnifiedDeviceSnapshot?
     @State private var toastMessage: String?
@@ -104,8 +107,19 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 11) {
                 headerBar
 
-                if !visibleDevices.isEmpty {
+                if store.useShowcasePreview {
+                    showcaseActiveBanner
+                }
+
+                if PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: visibleDevices.count) {
                     featuredRingsStrip
+                }
+
+                if PopoverDensityPlanner.shouldShowCategoryFilters(
+                    visibleDeviceCount: visibleDevices.count,
+                    availableFilterCount: availableFilters.count,
+                    selectedFilter: selectedFilter
+                ) {
                     categoryFilterStrip
                 }
 
@@ -153,10 +167,14 @@ struct MenuBarPopoverView: View {
         }
         .onAppear {
             syncPinnedStatusBar()
+            installKeyboardMonitor()
         }
         .onDisappear {
             toastDismissTask?.cancel()
             toastDismissTask = nil
+            isOptionPeekActive = false
+            keyEventMonitor?.stop()
+            keyEventMonitor = nil
         }
         .onChange(of: store.snapshot.devices) { _, _ in
             syncPinnedStatusBar()
@@ -211,22 +229,6 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 4)
 
             HeaderIconButton(
-                systemImage: store.useShowcasePreview ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
-                isActive: store.useShowcasePreview,
-                helpText: store.useShowcasePreview
-                    ? l10n.text(
-                        zh: "退出 Apple HIG 预览数据并切回真机采集",
-                        en: "Exit Apple HIG Preview and Return to Live Devices"
-                    )
-                    : l10n.text(
-                        zh: "预览 Apple HIG 全生态卡片视觉效果",
-                        en: "Preview Apple HIG Showcase Dataset"
-                    )
-            ) {
-                store.useShowcasePreview.toggle()
-            }
-
-            HeaderIconButton(
                 systemImage: "sensor.tag.radiowaves.forward.fill",
                 isActive: showUnknownScanSheet,
                 helpText: l10n.text(
@@ -241,10 +243,43 @@ struct MenuBarPopoverView: View {
                 systemImage: "arrow.clockwise",
                 isActive: false,
                 isSpinning: store.isRefreshing && !reduceMotion,
-                helpText: l10n.text(zh: "立即刷新全部通道", en: "Refresh All Channels")
+                helpText: l10n.text(zh: "立即刷新全部通道 (⌘R)", en: "Refresh All Channels (⌘R)"),
+                shortcutKey: "r"
             ) {
                 Task { await store.refreshNow(userInitiated: true) }
             }
+        }
+    }
+
+    private var showcaseActiveBanner: some View {
+        AppleGlassSurface(
+            cornerRadius: AppleDesignTokens.recessedCornerRadius,
+            isHighlighted: true,
+            style: .recessed
+        ) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(
+                    l10n.text(
+                        zh: "演示数据预览中（非真机电量）",
+                        en: "Viewing Showcase Demo Data"
+                    )
+                )
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button(l10n.text(zh: "切回真机", en: "Exit Demo")) {
+                    store.useShowcasePreview = false
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
         }
     }
 
@@ -269,6 +304,8 @@ struct MenuBarPopoverView: View {
                 ForEach(Array(visibleDevices.prefix(4))) { dev in
                     let resolvedName = preferences.resolvedName(for: dev)
                     let pinned = preferences.isPinned(dev.id)
+                    let isSelectedRing = expandedDeviceIDs.contains(dev.id)
+                    let dimmed = !dev.hasKnownReading || dev.presence == .offline || dev.isStale || dev.presence == .asleep
                     VStack(spacing: 5) {
                         AppleBatteryRingGauge(
                             device: dev,
@@ -287,17 +324,20 @@ struct MenuBarPopoverView: View {
                                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .contentTransition(.numericText())
-                                .foregroundStyle(dev.hasKnownReading ? .primary : .secondary)
+                                .foregroundStyle(dimmed ? .secondary : .primary)
                         }
                         Text(resolvedName)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 10, weight: isSelectedRing ? .semibold : .regular))
+                            .foregroundStyle(isSelectedRing ? Color.accentColor : .secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: 68)
                     }
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
+                    .onTapGesture {
+                        toggleCardExpansion(for: dev.id)
+                    }
                     .contextMenu {
                         deviceContextMenuItems(for: dev, isHidden: false)
                     }
@@ -352,13 +392,18 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 12.5, weight: .medium))
                     Text(
                         l10n.text(
-                            zh: "移动 2.4G 鼠标唤醒接收器，或点击右上角星标按钮预览 Apple HIG 卡片布局。",
-                            en: "Move your 2.4G mouse to wake its receiver, or click the preview button above to explore the Apple HIG layout."
+                            zh: "移动 2.4G 鼠标唤醒接收器，或点击下方按钮预览多设备演示布局。",
+                            en: "Move your 2.4G mouse to wake its receiver, or preview the multi-device demo layout below."
                         )
                     )
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                    Button(l10n.text(zh: "预览多设备演示布局", en: "Preview Demo Layout")) {
+                        store.useShowcasePreview = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
@@ -430,13 +475,18 @@ struct MenuBarPopoverView: View {
                             displayNameOverride: preferences.resolvedName(for: dev),
                             isPinned: preferences.isPinned(dev.id),
                             isHiddenDevice: false,
+                            isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
+                            macDiagnostics: macDiagnosticsSummary(for: dev),
+                            onToggleExpand: {
+                                toggleCardExpansion(for: dev.id)
+                            },
                             actions: cardActions(for: dev, isHidden: false),
                             language: lang
                         )
                     }
                 }
             }
-            .frame(maxHeight: hiddenDevices.isEmpty ? 310 : 250)
+            .frame(maxHeight: hiddenDevices.isEmpty ? 320 : 260)
         }
     }
 
@@ -495,6 +545,11 @@ struct MenuBarPopoverView: View {
                                     displayNameOverride: preferences.resolvedName(for: dev),
                                     isPinned: false,
                                     isHiddenDevice: true,
+                                    isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
+                                    macDiagnostics: macDiagnosticsSummary(for: dev),
+                                    onToggleExpand: {
+                                        toggleCardExpansion(for: dev.id)
+                                    },
                                     actions: cardActions(for: dev, isHidden: true),
                                     language: lang
                                 )
@@ -519,14 +574,19 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .keyboardShortcut(",", modifiers: .command)
             .help(l10n.text(zh: "打开偏好设置 (⌘,)", en: "Open Settings (⌘,)"))
 
             Spacer()
 
-            Text(l10n.text(zh: "右键卡片可固定或重命名", en: "Right-click to pin or rename"))
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
+            Text(
+                isOptionPeekActive
+                    ? l10n.text(zh: "⌥ 硬件遥测透视中", en: "⌥ Hardware Telemetry Active")
+                    : l10n.text(zh: "点击卡片或按住 ⌥ 查看详情", en: "Click card or hold ⌥ for details")
+            )
+            .font(.system(size: 10, weight: isOptionPeekActive ? .medium : .regular))
+            .foregroundStyle(isOptionPeekActive ? Color.accentColor : .secondary.opacity(0.75))
+            .lineLimit(1)
 
             Spacer()
 
@@ -538,9 +598,78 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .keyboardShortcut("q", modifiers: .command)
             .help(l10n.text(zh: "退出 OmniBattery (⌘Q)", en: "Quit OmniBattery (⌘Q)"))
         }
         .padding(.top, 2)
+    }
+
+    // MARK: - Progressive Disclosure & Keyboard Helpers
+
+    private func toggleCardExpansion(for deviceID: String) {
+        let mutate = {
+            if expandedDeviceIDs.contains(deviceID) {
+                expandedDeviceIDs.remove(deviceID)
+            } else {
+                expandedDeviceIDs.insert(deviceID)
+            }
+        }
+        if reduceMotion {
+            mutate()
+        } else {
+            withAnimation(.snappy(duration: 0.18)) {
+                mutate()
+            }
+        }
+    }
+
+    private func macDiagnosticsSummary(for device: UnifiedDeviceSnapshot) -> AppleMacDiagnosticsSummary? {
+        guard device.category == .mac else { return nil }
+        if store.useShowcasePreview {
+            return .showcaseSample
+        }
+        guard let diag = store.macBatteryDiagnostics else { return nil }
+        return AppleMacDiagnosticsSummary(
+            healthPercent: diag.healthPercent,
+            cycleCount: diag.cycleCount,
+            nominalChargeCapacityMah: diag.nominalChargeCapacityMah,
+            designCapacityMah: diag.designCapacityMah,
+            adapterWatts: diag.adapterWatts,
+            isExternalConnected: diag.isExternalConnected
+        )
+    }
+
+    private func installKeyboardMonitor() {
+        keyEventMonitor?.stop()
+        let monitor = PopoverKeyboardMonitor()
+        monitor.start(
+            onOptionChanged: { held in
+                guard held != isOptionPeekActive else { return }
+                if reduceMotion {
+                    isOptionPeekActive = held
+                } else {
+                    withAnimation(.snappy(duration: 0.14)) {
+                        isOptionPeekActive = held
+                    }
+                }
+            },
+            onEscapePressed: {
+                guard !expandedDeviceIDs.isEmpty || isHiddenSectionExpanded else {
+                    return false
+                }
+                if reduceMotion {
+                    expandedDeviceIDs.removeAll()
+                    isHiddenSectionExpanded = false
+                } else {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        expandedDeviceIDs.removeAll()
+                        isHiddenSectionExpanded = false
+                    }
+                }
+                return true
+            }
+        )
+        keyEventMonitor = monitor
     }
 
     // MARK: - Context Menu & Action Helpers
@@ -624,6 +753,7 @@ struct MenuBarPopoverView: View {
         let summary = AppleDesignTokens.diagnosticSummary(
             for: device,
             resolvedName: resolvedName,
+            macDiagnostics: macDiagnosticsSummary(for: device),
             language: lang
         )
         let pasteboard = NSPasteboard.general
@@ -845,6 +975,45 @@ struct MenuBarPopoverView: View {
     }
 }
 
+/// Scoped `@MainActor` AppKit local keyboard monitor active solely while `MenuBarPopoverView` is open.
+///
+/// Tracks `⌥` (`Option`) modifier holds for zero-click telemetry peeking and handles `Esc` (`keyCode == 53`)
+/// to collapse expanded drawers before allowing `MenuBarExtra` to dismiss the window.
+@MainActor
+private final class PopoverKeyboardMonitor {
+    private var token: Any?
+
+    func start(
+        onOptionChanged: @escaping @MainActor (Bool) -> Void,
+        onEscapePressed: @escaping @MainActor () -> Bool
+    ) {
+        stop()
+        token = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+            let eventType = event.type
+            let optionDown = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option)
+            let keyCode = event.keyCode
+            let consumed: Bool = MainActor.assumeIsolated {
+                if eventType == .flagsChanged {
+                    onOptionChanged(optionDown)
+                    return false
+                }
+                if eventType == .keyDown && keyCode == 53 {
+                    return onEscapePressed()
+                }
+                return false
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    func stop() {
+        if let token {
+            NSEvent.removeMonitor(token)
+            self.token = nil
+        }
+    }
+}
+
 /// Circular macOS Control Center header action button with subtle hover pill feedback.
 private struct HeaderIconButton: View {
     @State private var isHovered = false
@@ -853,10 +1022,11 @@ private struct HeaderIconButton: View {
     let isActive: Bool
     var isSpinning: Bool = false
     let helpText: String
+    var shortcutKey: KeyEquivalent? = nil
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        let button = Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 12, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
@@ -879,6 +1049,12 @@ private struct HeaderIconButton: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .help(helpText)
+
+        if let shortcutKey {
+            button.keyboardShortcut(shortcutKey, modifiers: .command)
+        } else {
+            button
+        }
     }
 }
 

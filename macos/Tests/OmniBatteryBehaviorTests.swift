@@ -56,6 +56,8 @@ private final class MockNotificationPoster: NotificationPosting, @unchecked Send
 /// 5. `BatteryAlertNotifier` bilingual (`zh-Hans` / `en` / `system`) copy switching.
 /// 6. `BatteryDashboardStore.updatePollInterval(seconds:)` dynamic synchronization to `RustCoreBridge`.
 /// 7. Custom `Generic` HID rule FFI bind / atomic reload / zero-TCC rejection / remove roundtrip.
+/// 8. Unified `MenuBarLayoutPlanner` 4-mode resolution, offline pinned auto-hide, backward-compatible
+///    `DevicePresentationSnapshot` decoding, `PopoverDensityPlanner` adaptive density, and Mac diagnostics export.
 @MainActor
 private enum OmniBatteryBehaviorTests {
     private static func makeDevice(
@@ -546,6 +548,210 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testCustomHIDRuleFFIBindReloadAndRemoveRoundtrip")
     }
 
+    /// 8. Verifies `MenuBarLayoutPlanner` across all 4 `MenuBarDisplayStyle` modes, offline pinned
+    /// auto-hiding, cold-start `"—"` dimming, legacy JSON backward-compatible decoding,
+    /// `PopoverDensityPlanner` 1–3 device anti-duplication rules, and Mac diagnostics export.
+    private static func testMenuBarLayoutAndAdaptivePopoverDensity() throws {
+        let mouseAsleepCold = makeDevice(
+            id: "hid:mouse",
+            displayName: "VGN Mouse",
+            capacityPct: 0,
+            chargingState: .unknown,
+            presence: .asleep,
+            hasKnownReading: false
+        )
+        let kbdOnline = UnifiedDeviceSnapshot(
+            id: "hid:kbd",
+            displayName: "2.4G Keyboard",
+            category: .keyboard,
+            transport: .usb24g,
+            sourceDriver: "hub_core::inspector",
+            capacityPct: 68,
+            voltageMv: 3920,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: 1_797_840_010,
+            isStale: false,
+            hasKnownReading: true
+        )
+        let watchLow = UnifiedDeviceSnapshot(
+            id: "idevice:watch",
+            displayName: "Apple Watch",
+            category: .watch,
+            transport: .wifiCompanion,
+            sourceDriver: "idevice::companion_proxy",
+            capacityPct: 16,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: 1_797_840_012,
+            isStale: false,
+            hasKnownReading: true
+        )
+        let headsetOffline = UnifiedDeviceSnapshot(
+            id: "hid:headset",
+            displayName: "Cloud III Headset",
+            category: .headset,
+            transport: .usb24g,
+            sourceDriver: "hub_core::hyperx",
+            capacityPct: 54,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .offline,
+            lastUpdatedUnix: 1_797_830_000,
+            isStale: true,
+            hasKnownReading: true
+        )
+
+        let devices = [mouseAsleepCold, kbdOnline, watchLow, headsetOffline]
+
+        // 8a. Backward-compatible decoding from legacy v0.1.1 JSON without menuBarStyle keys.
+        let legacyJSON = Data(#"{"pinnedDeviceIDs":["hid:mouse"],"customAliases":{"hid:mouse":"主力鼠标"}}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DevicePresentationSnapshot.self, from: legacyJSON)
+        expect(
+            decodedLegacy.menuBarStyle == .smartCompact && decodedLegacy.hideOfflinePinnedInMenuBar == true,
+            "Legacy DevicePresentationSnapshot JSON must default to .smartCompact and hideOfflinePinnedInMenuBar=true"
+        )
+
+        // 8b. smartCompact with pinned cold-start asleep mouse renders "—" dimmed inline.
+        let smartPinned = MenuBarLayoutPlanner.resolve(devices: devices, preferences: decodedLegacy)
+        expect(
+            smartPinned.items.count == 1
+                && smartPinned.items[0].readoutText == "—"
+                && smartPinned.items[0].isDimmed
+                && !smartPinned.items[0].isLowAlert
+                && smartPinned.items[0].displayName == "主力鼠标",
+            "Pinned cold-start asleep device must render dimmed '—' with custom alias"
+        )
+
+        // 8c. smartCompact with NO pinned devices surfaces lowest online low-battery alert (16% Watch).
+        let smartUnpinnedAlert = MenuBarLayoutPlanner.resolve(
+            devices: devices,
+            preferences: DevicePresentationSnapshot(menuBarStyle: .smartCompact)
+        )
+        expect(
+            smartUnpinnedAlert.items.count == 1
+                && smartUnpinnedAlert.items[0].id == "idevice:watch"
+                && smartUnpinnedAlert.items[0].readoutText == "16%"
+                && smartUnpinnedAlert.items[0].isLowAlert,
+            "Unpinned smartCompact must surface lowest active low-battery device"
+        )
+
+        // 8d. smartCompact with NO pinned devices and NO low battery renders pure icon fallback (0 items).
+        let smartHealthy = MenuBarLayoutPlanner.resolve(
+            devices: [mouseAsleepCold, kbdOnline],
+            preferences: DevicePresentationSnapshot(menuBarStyle: .smartCompact)
+        )
+        expect(
+            smartHealthy.items.isEmpty && smartHealthy.fallbackSystemIcon == "battery.100percent",
+            "Healthy unpinned smartCompact must collapse to clean battery.100percent icon"
+        )
+
+        // 8e. hideOfflinePinnedInMenuBar hides offline pinned headset, while false keeps it dimmed.
+        let offlineHiddenLayout = MenuBarLayoutPlanner.resolve(
+            devices: devices,
+            preferences: DevicePresentationSnapshot(
+                pinnedDeviceIDs: ["hid:headset"],
+                menuBarStyle: .pinnedInline,
+                hideOfflinePinnedInMenuBar: true
+            )
+        )
+        expect(offlineHiddenLayout.items.isEmpty, "Offline pinned device must auto-hide when hideOfflinePinnedInMenuBar=true")
+
+        let offlineShownLayout = MenuBarLayoutPlanner.resolve(
+            devices: devices,
+            preferences: DevicePresentationSnapshot(
+                pinnedDeviceIDs: ["hid:headset"],
+                menuBarStyle: .pinnedInline,
+                hideOfflinePinnedInMenuBar: false
+            )
+        )
+        expect(
+            offlineShownLayout.items.count == 1 && offlineShownLayout.items[0].isDimmed,
+            "Offline pinned device must render dimmed when hideOfflinePinnedInMenuBar=false"
+        )
+
+        // 8f. iconOnly and lowestDevice modes.
+        let iconOnlyLayout = MenuBarLayoutPlanner.resolve(
+            devices: devices,
+            preferences: DevicePresentationSnapshot(
+                pinnedDeviceIDs: ["hid:kbd"],
+                menuBarStyle: .iconOnly
+            )
+        )
+        expect(
+            iconOnlyLayout.items.isEmpty && iconOnlyLayout.fallbackSystemIcon == "battery.25percent",
+            "iconOnly must emit 0 inline items while preserving low-battery fallback icon"
+        )
+
+        let lowestLayout = MenuBarLayoutPlanner.resolve(
+            devices: [mouseAsleepCold, kbdOnline],
+            preferences: DevicePresentationSnapshot(menuBarStyle: .lowestDevice)
+        )
+        expect(
+            lowestLayout.items.count == 1 && lowestLayout.items[0].id == "hid:kbd" && lowestLayout.items[0].readoutText == "68%",
+            "lowestDevice must ignore !hasKnownReading devices and pick lowest known online reading"
+        )
+
+        // 8g. PopoverDensityPlanner avoids 1-3 device ring+card duplication.
+        expect(!PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: 1), "1 device must hide 4-ring strip")
+        expect(!PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: 3), "3 devices must hide 4-ring strip")
+        expect(PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: 4), "4 devices must show 4-ring strip")
+        expect(
+            !PopoverDensityPlanner.shouldShowCategoryFilters(
+                visibleDeviceCount: 3,
+                availableFilterCount: 4,
+                selectedFilter: .all
+            ),
+            "3 devices on .all filter must hide category capsule bar"
+        )
+        expect(
+            PopoverDensityPlanner.shouldShowCategoryFilters(
+                visibleDeviceCount: 2,
+                availableFilterCount: 3,
+                selectedFilter: .lowBattery
+            ),
+            "Non-.all active filter must remain visible so user can reset back to .all"
+        )
+
+        // 8h. Mac diagnostics clipboard export includes health, cycle count, mAh, and adapter wattage.
+        let macSnap = UnifiedDeviceSnapshot(
+            id: "mac:internal",
+            displayName: "MacBook Pro",
+            category: .mac,
+            transport: .internal,
+            sourceDriver: "macos::AppleSmartBattery",
+            capacityPct: 88,
+            voltageMv: 12180,
+            parts: nil,
+            chargingState: .charging,
+            chargingConfirmedAtUnix: 1_797_840_000,
+            presence: .online,
+            lastUpdatedUnix: 1_797_840_000,
+            isStale: false
+        )
+        let diagText = AppleDesignTokens.diagnosticSummary(
+            for: macSnap,
+            macDiagnostics: .showcaseSample,
+            language: .en
+        )
+        expect(
+            diagText.contains("Battery Health: 96.4%")
+                && diagText.contains("Cycle Count: 68")
+                && diagText.contains("Capacity: 6018 / 6240 mAh")
+                && diagText.contains("Adapter Power: 70 W"),
+            "Mac diagnostic export must include AppleSmartBattery health, cycles, capacity, and adapter power"
+        )
+
+        print("[PASS] testMenuBarLayoutAndAdaptivePopoverDensity")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -554,7 +760,13 @@ private enum OmniBatteryBehaviorTests {
         testNotificationBilingualCopySwitching()
         testDynamicPollIntervalSyncToRust()
         testCustomHIDRuleFFIBindReloadAndRemoveRoundtrip()
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (7/7).")
+        do {
+            try testMenuBarLayoutAndAdaptivePopoverDensity()
+        } catch {
+            fputs("[FAIL] testMenuBarLayoutAndAdaptivePopoverDensity threw: \(error)\n", stderr)
+            exit(1)
+        }
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (8/8).")
     }
 }
 

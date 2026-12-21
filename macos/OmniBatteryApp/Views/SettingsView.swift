@@ -126,6 +126,27 @@ struct SettingsView: View {
             }
 
             Section(l10n.text(zh: "菜单栏与设备显示管理", en: "Menu Bar & Visibility")) {
+                Picker(
+                    l10n.text(zh: "菜单栏显示样式", en: "Menu Bar Display Style"),
+                    selection: $preferences.menuBarStyle
+                ) {
+                    ForEach(MenuBarDisplayStyle.allCases) { style in
+                        Text(style.title(for: lang)).tag(style)
+                    }
+                }
+
+                Toggle(
+                    l10n.text(
+                        zh: "外设离线时自动隐藏菜单栏固定读数",
+                        en: "Auto-Hide Offline Pinned Devices in Menu Bar"
+                    ),
+                    isOn: $preferences.hideOfflinePinnedInMenuBar
+                )
+                .disabled(
+                    preferences.menuBarStyle == .iconOnly
+                        || preferences.menuBarStyle == .lowestDevice
+                )
+
                 LabeledContent(l10n.text(zh: "已固定到菜单栏外设", en: "Pinned Menu Bar Devices")) {
                     HStack(spacing: 8) {
                         Text("\(preferences.pinnedDeviceIDs.count) / \(AppleDesignTokens.maxPinnedMenuBarDevices)")

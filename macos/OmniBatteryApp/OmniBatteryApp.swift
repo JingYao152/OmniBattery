@@ -3,7 +3,7 @@ import SwiftUI
 import WidgetKit
 
 /// Primary entry point of `OmniBattery.app`, presenting an Apple Control-Center-style
-/// `MenuBarExtra` window and a native macOS `Settings` scene.
+/// `MenuBarExtra` window with a unified single-slot status bar label and a native macOS `Settings` scene.
 @main
 struct OmniBatteryApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -13,7 +13,11 @@ struct OmniBatteryApp: App {
         MenuBarExtra {
             MenuBarPopoverView(store: store)
         } label: {
-            MenuBarStatusLabel(devices: store.snapshot.devices)
+            MenuBarStatusLabel(
+                devices: store.snapshot.devices,
+                preferences: DevicePresentationPreferences.shared,
+                l10n: OmniL10n.shared
+            )
         }
         .menuBarExtraStyle(.window)
 
@@ -23,45 +27,80 @@ struct OmniBatteryApp: App {
     }
 }
 
-/// Compact menu bar status item displaying an Apple hierarchical battery symbol and, when a
-/// tracked peripheral falls to `<= 20%`, its tabular low-battery percentage warning.
+/// Unified single-slot menu bar status label rendering all four `MenuBarDisplayStyle` modes
+/// (`smartCompact`, `iconOnly`, `lowestDevice`, `pinnedInline`) inside `MenuBarExtra` so left-clicking
+/// any pinned peripheral or low-battery readout opens `MenuBarPopoverView` directly without spawning
+/// a second notched-bar-consuming `NSStatusItem`.
 private struct MenuBarStatusLabel: View {
     let devices: [UnifiedDeviceSnapshot]
+    @Bindable var preferences: DevicePresentationPreferences
+    @Bindable var l10n: OmniL10n
+    @AppStorage("lowBatteryThresholdPct") private var lowBatteryThresholdPct = 20
 
-    private var lowestAlertDevice: UnifiedDeviceSnapshot? {
-        devices
-            .filter {
-                $0.hasKnownReading
-                    && $0.presence != .offline
-                    && $0.chargingState != .charging
-                    && $0.capacityPct <= 20
-            }
-            .min(by: { $0.capacityPct < $1.capacityPct })
+    private var layout: MenuBarResolvedLayout {
+        MenuBarLayoutPlanner.resolve(
+            devices: devices,
+            preferences: preferences.snapshotValue,
+            lowBatteryThresholdPct: lowBatteryThresholdPct
+        )
     }
 
     var body: some View {
-        let lang = OmniL10n.shared.resolved
-        return HStack(spacing: 4) {
-            Image(systemName: lowestAlertDevice != nil ? "battery.25percent" : "battery.100percent")
-                .symbolRenderingMode(.hierarchical)
-            if let alert = lowestAlertDevice {
-                Text("\(alert.capacityPct)%")
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    .monospacedDigit()
+        let lang = l10n.resolved
+        let resolved = layout
+        return HStack(spacing: 5) {
+            if resolved.items.isEmpty {
+                Image(systemName: resolved.fallbackSystemIcon)
+                    .symbolRenderingMode(.hierarchical)
+            } else {
+                ForEach(resolved.items) { item in
+                    HStack(spacing: 2.5) {
+                        Image(systemName: item.symbolName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                        Text(item.readoutText)
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(textColor(for: item))
+                        if item.isCharging {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                    }
+                }
             }
         }
-        .accessibilityLabel(accessibilityLabel(for: lang))
+        .accessibilityLabel(accessibilityLabel(for: resolved, language: lang))
     }
 
-    private func accessibilityLabel(for lang: ResolvedLanguage) -> String {
-        if let alert = lowestAlertDevice {
-            return OmniL10n.text(
-                zh: "OmniBattery 低电量：\(alert.displayName) \(alert.capacityPct)%",
-                en: "OmniBattery Low Battery: \(alert.displayName) \(alert.capacityPct)%",
-                language: lang
-            )
+    private func textColor(for item: MenuBarResolvedItem) -> Color {
+        if item.isDimmed {
+            return .secondary
         }
-        return OmniL10n.text(zh: "OmniBattery 设备电量", en: "OmniBattery", language: lang)
+        if item.isCriticalAlert {
+            return Color(nsColor: .systemRed)
+        }
+        if item.isLowAlert {
+            return Color(nsColor: .systemOrange)
+        }
+        return .primary
+    }
+
+    private func accessibilityLabel(
+        for resolved: MenuBarResolvedLayout,
+        language lang: ResolvedLanguage
+    ) -> String {
+        guard !resolved.items.isEmpty else {
+            return OmniL10n.text(zh: "OmniBattery 设备电量", en: "OmniBattery", language: lang)
+        }
+        let summary = resolved.items
+            .map { "\($0.displayName) \($0.readoutText)" }
+            .joined(separator: ", ")
+        return OmniL10n.text(
+            zh: "OmniBattery：\(summary)",
+            en: "OmniBattery: \(summary)",
+            language: lang
+        )
     }
 }
 
@@ -70,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let widgetBundleIdentifier = "com.jingyao.omnibattery.widget"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        PinnedMenuBarStatusController.shared.tearDownStatusItem()
         terminateStaleWidgetExtensionProcesses()
     }
 
