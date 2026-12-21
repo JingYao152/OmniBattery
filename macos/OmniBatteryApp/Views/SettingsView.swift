@@ -3,13 +3,32 @@ import SwiftUI
 
 /// Native macOS grouped preferences window following Apple Human Interface Guidelines (`TabView`
 /// with SF Symbols tabs and `.formStyle(.grouped)`).
+///
+/// Bound to `@MainActor` via SwiftUI `View` conformance.
 struct SettingsView: View {
+    /// Reactive dashboard store controlling showcase preview mode.
     @Bindable var store: BatteryDashboardStore
+    /// Observable user presentation preferences (pinned menu bar peripherals, aliases, hidden devices).
+    @Bindable var preferences: DevicePresentationPreferences
+
     @AppStorage("enableL1ContinuityBLE") private var enableL1ContinuityBLE = false
     @AppStorage("enableExternalHeadsetCLI") private var enableExternalHeadsetCLI = false
     @AppStorage("pollIntervalSec") private var pollIntervalSec = 60
     @AppStorage("lowBatteryThresholdPct") private var lowBatteryThresholdPct = 20
     @State private var launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+    /// Creates the grouped macOS settings view.
+    ///
+    /// - Parameters:
+    ///   - store: Reactive battery dashboard store.
+    ///   - preferences: Presentation preference store (defaults to `.shared`).
+    init(
+        store: BatteryDashboardStore,
+        preferences: DevicePresentationPreferences = .shared
+    ) {
+        self.store = store
+        self.preferences = preferences
+    }
 
     var body: some View {
         TabView {
@@ -28,7 +47,7 @@ struct SettingsView: View {
                     Label("隐私与合规", systemImage: "checkmark.shield")
                 }
         }
-        .frame(width: 480, height: 340)
+        .frame(width: 480, height: 370)
     }
 
     private var generalTab: some View {
@@ -51,6 +70,39 @@ struct SettingsView: View {
                 }
 
                 Toggle("启用 Apple HIG 视觉预览数据集（Showcase Demo）", isOn: $store.useShowcasePreview)
+            }
+
+            Section("菜单栏与设备显示管理") {
+                LabeledContent("已固定到菜单栏外设") {
+                    HStack(spacing: 8) {
+                        Text("\(preferences.pinnedDeviceIDs.count) / \(AppleDesignTokens.maxPinnedMenuBarDevices)")
+                            .font(.system(.body, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if !preferences.pinnedDeviceIDs.isEmpty {
+                            Button("取消全部固定") {
+                                preferences.unpinAll()
+                                PinnedMenuBarStatusController.shared.tearDownStatusItem()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                LabeledContent("已隐藏设备") {
+                    HStack(spacing: 8) {
+                        Text("\(preferences.hiddenDeviceIDs.count) 台")
+                            .font(.system(.body, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if !preferences.hiddenDeviceIDs.isEmpty {
+                            Button("全部恢复显示") {
+                                preferences.unhideAll()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -85,4 +137,13 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
     }
+}
+
+// MARK: - Xcode Canvas Previews
+
+#Preview("Settings Window") {
+    SettingsView(
+        store: BatteryDashboardStore(),
+        preferences: DevicePresentationPreferences(shouldPersist: false)
+    )
 }

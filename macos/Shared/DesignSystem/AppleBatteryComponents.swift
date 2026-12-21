@@ -1,28 +1,47 @@
 import AppKit
 import SwiftUI
 
-/// Translucent Control Center module surface that automatically degrades to an opaque semantic
-/// control surface when macOS `Reduce Transparency` accessibility is enabled.
+/// Visual elevation style for `AppleGlassSurface`.
+public enum AppleGlassSurfaceStyle: Sendable {
+    /// Primary macOS Control Center module card (`.ultraThinMaterial` + specular `0.5pt` inner rim).
+    case card
+    /// Nested recessed container (e.g. hidden-devices disclosure tray or code hex preview).
+    case recessed
+}
+
+/// Translucent Control Center module surface that adapts seamlessly across Light Mode, Dark Mode,
+/// `Increase Contrast`, and `Reduce Transparency` (falling back to opaque semantic surfaces).
 public struct AppleGlassSurface<Content: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     private let cornerRadius: CGFloat
     private let isHighlighted: Bool
+    private let style: AppleGlassSurfaceStyle
     private let content: Content
 
     /// Creates an Apple HIG translucent card container.
     ///
     /// - Parameters:
     ///   - cornerRadius: Continuous squircle radius (defaults to `14pt`).
-    ///   - isHighlighted: Whether hover highlight elevation is active.
+    ///   - isHighlighted: Whether hover or selection elevation is active.
+    ///   - style: Surface elevation tier (`.card` or `.recessed`).
     ///   - content: Child view hierarchy.
     public init(
         cornerRadius: CGFloat = AppleDesignTokens.cardCornerRadius,
         isHighlighted: Bool = false,
+        style: AppleGlassSurfaceStyle = .card,
         @ViewBuilder content: () -> Content
     ) {
         self.cornerRadius = cornerRadius
         self.isHighlighted = isHighlighted
+        self.style = style
         self.content = content()
+    }
+
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
     }
 
     public var body: some View {
@@ -30,35 +49,96 @@ public struct AppleGlassSurface<Content: View>: View {
         content
             .background {
                 if reduceTransparency {
-                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                    shape
+                        .fill(
+                            Color(
+                                nsColor: style == .recessed
+                                    ? .windowBackgroundColor
+                                    : .controlBackgroundColor
+                            )
+                        )
+                        .overlay {
+                            if isHighlighted {
+                                shape.fill(Color(nsColor: .selectedContentBackgroundColor).opacity(0.12))
+                            }
+                        }
                 } else {
                     shape
-                        .fill(.ultraThinMaterial)
+                        .fill(style == .card ? .ultraThinMaterial : .thinMaterial)
                         .overlay {
-                            shape.fill(Color.primary.opacity(isHighlighted ? 0.07 : 0.03))
+                            shape.fill(
+                                AppleDesignTokens.glassOverlayTint(
+                                    for: colorScheme,
+                                    isHighlighted: isHighlighted,
+                                    isRecessed: style == .recessed
+                                )
+                            )
                         }
                 }
             }
             .overlay {
-                shape.strokeBorder(
-                    Color.primary.opacity(isHighlighted ? 0.16 : 0.09),
-                    lineWidth: AppleDesignTokens.hairlineWidth
-                )
+                if reduceTransparency {
+                    shape.strokeBorder(
+                        Color(nsColor: .separatorColor).opacity(isHighlighted ? 0.95 : 0.72),
+                        lineWidth: isHighContrast ? 1.0 : AppleDesignTokens.hairlineWidth
+                    )
+                } else {
+                    shape.strokeBorder(
+                        AppleDesignTokens.glassBorderGradient(
+                            for: colorScheme,
+                            isHighlighted: isHighlighted,
+                            isHighContrast: isHighContrast
+                        ),
+                        lineWidth: isHighContrast ? 1.0 : AppleDesignTokens.hairlineWidth
+                    )
+                }
             }
+            .shadow(
+                color: colorScheme == .light && !reduceTransparency && style == .card
+                    ? Color.black.opacity(isHighlighted ? 0.08 : 0.04)
+                    : .clear,
+                radius: isHighlighted ? 4 : 2,
+                x: 0,
+                y: 1
+            )
     }
 }
 
 /// Iconic Apple Batteries-widget circular ring gauge with SF Symbols 6 center glyph and
-/// bottom-right micro status badge (`bolt.fill` charging, `moon.zzz.fill` 2.4G light sleep).
+/// bottom-right micro status badge (`bolt.fill` charging, `moon.zzz.fill` 2.4G light sleep,
+/// or `exclamationmark.circle.fill` stale/offline).
 public struct AppleBatteryRingGauge: View {
-    public let device: UnifiedDeviceSnapshot
-    public var diameter: CGFloat = 46
-    public var lineWidth: CGFloat = 4.5
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(device: UnifiedDeviceSnapshot, diameter: CGFloat = 46, lineWidth: CGFloat = 4.5) {
+    /// Normalized device snapshot rendered by this gauge.
+    public let device: UnifiedDeviceSnapshot
+    /// Outer diameter of the circular track in points.
+    public var diameter: CGFloat
+    /// Stroke width of the circular track and battery arc in points.
+    public var lineWidth: CGFloat
+    /// Optional resolved custom alias used for VoiceOver accessibility announcements.
+    public var displayNameOverride: String?
+
+    /// Creates a circular Apple HIG battery ring gauge.
+    ///
+    /// - Parameters:
+    ///   - device: Hardware battery snapshot.
+    ///   - diameter: Outer ring diameter in points (defaults to `46pt`).
+    ///   - lineWidth: Circular stroke thickness in points (defaults to `4.5pt`).
+    ///   - displayNameOverride: Optional user alias for VoiceOver accessibility text.
+    public init(
+        device: UnifiedDeviceSnapshot,
+        diameter: CGFloat = 46,
+        lineWidth: CGFloat = 4.5,
+        displayNameOverride: String? = nil
+    ) {
         self.device = device
         self.diameter = diameter
         self.lineWidth = lineWidth
+        self.displayNameOverride = displayNameOverride
     }
 
     private var progress: CGFloat {
@@ -74,11 +154,23 @@ public struct AppleBatteryRingGauge: View {
         )
     }
 
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
     public var body: some View {
         ZStack(alignment: .bottomTrailing) {
             ZStack {
                 Circle()
-                    .stroke(Color.primary.opacity(0.11), lineWidth: lineWidth)
+                    .stroke(
+                        Color.primary.opacity(
+                            AppleDesignTokens.ringTrackOpacity(
+                                for: colorScheme,
+                                isHighContrast: isHighContrast
+                            )
+                        ),
+                        lineWidth: lineWidth
+                    )
 
                 Circle()
                     .trim(from: 0, to: progress)
@@ -87,109 +179,270 @@ public struct AppleBatteryRingGauge: View {
                         style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: progress)
 
                 Image(systemName: AppleDesignTokens.symbolName(for: device.category))
                     .font(.system(size: diameter * 0.36, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(device.presence == .offline ? .secondary : .primary)
+                    .foregroundStyle(
+                        device.presence == .offline || device.isStale ? .secondary : .primary
+                    )
             }
             .frame(width: diameter, height: diameter)
 
             if let badge = statusBadgeSymbol {
-                ZStack {
-                    Circle()
-                        .fill(Color(nsColor: .windowBackgroundColor))
-                        .frame(width: diameter * 0.34, height: diameter * 0.34)
-                    Image(systemName: badge.name)
-                        .font(.system(size: diameter * 0.19, weight: .bold))
-                        .foregroundStyle(badge.color)
-                }
-                .offset(x: 2, y: 2)
+                statusBadgeView(badge)
+                    .offset(x: diameter * 0.04, y: diameter * 0.04)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(device.displayName)，电量 \(device.capacityPct)%")
+        .accessibilityLabel(displayNameOverride ?? device.displayName)
+        .accessibilityValue("\(device.capacityPct)%，\(AppleDesignTokens.statusDescription(for: device))")
+    }
+
+    @ViewBuilder
+    private func statusBadgeView(_ badge: (name: String, color: Color)) -> some View {
+        let badgeDiameter = max(13, diameter * 0.35)
+        ZStack {
+            if reduceTransparency {
+                Circle()
+                    .fill(Color(nsColor: .windowBackgroundColor))
+            } else {
+                Circle()
+                    .fill(.regularMaterial)
+                    .overlay {
+                        Circle()
+                            .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.78))
+                    }
+            }
+
+            Circle()
+                .strokeBorder(
+                    Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                    lineWidth: AppleDesignTokens.hairlineWidth
+                )
+
+            Image(systemName: badge.name)
+                .font(.system(size: badgeDiameter * 0.56, weight: .bold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(badge.color)
+        }
+        .frame(width: badgeDiameter, height: badgeDiameter)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 1.5, x: 0, y: 0.5)
     }
 
     private var statusBadgeSymbol: (name: String, color: Color)? {
+        if device.isStale || device.presence == .offline {
+            return ("exclamationmark.circle.fill", .secondary)
+        }
         if device.chargingState == .charging || device.chargingState == .full {
             return ("bolt.fill", Color(nsColor: .systemGreen))
         }
         if device.presence == .asleep {
             return ("moon.zzz.fill", .secondary)
         }
-        if device.isStale || device.presence == .offline {
-            return ("exclamationmark.circle.fill", .secondary)
-        }
         return nil
     }
 }
 
-/// Liquid-fill horizontal battery capsule bar paired with tabular monospaced percentage readout.
+/// Liquid-fill horizontal battery capsule bar with calibrated contrast and optional height customization.
 public struct AppleBatteryCapsuleBar: View {
-    public let percentage: UInt8
-    public let tint: Color
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(percentage: UInt8, tint: Color) {
+    /// Battery percentage (`0...100`).
+    public let percentage: UInt8
+    /// Apple semantic fill color.
+    public let tint: Color
+    /// Capsule height in points (defaults to `6pt`).
+    public var height: CGFloat
+
+    /// Creates a horizontal battery progress capsule bar.
+    ///
+    /// - Parameters:
+    ///   - percentage: Clamped state-of-charge (`0...100`).
+    ///   - tint: Dynamic semantic color from `AppleDesignTokens.batteryTint`.
+    ///   - height: Bar thickness in points (defaults to `6pt`).
+    public init(percentage: UInt8, tint: Color, height: CGFloat = 6) {
         self.percentage = percentage
         self.tint = tint
+        self.height = height
     }
 
     public var body: some View {
         GeometryReader { proxy in
             let clamped = CGFloat(min(max(Int(percentage), 0), 100)) / 100.0
+            let fillWidth = percentage == 0 ? 0 : max(height, proxy.size.width * clamped)
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(0.10))
-                Capsule(style: .continuous)
-                    .fill(tint)
-                    .frame(width: max(6, proxy.size.width * clamped))
+                    .fill(
+                        Color.primary.opacity(
+                            colorSchemeContrast == .increased
+                                ? 0.20
+                                : (colorScheme == .dark ? 0.13 : 0.09)
+                        )
+                    )
+
+                if fillWidth > 0 {
+                    Capsule(style: .continuous)
+                        .fill(tint)
+                        .overlay(alignment: .top) {
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.24))
+                                .frame(height: max(1, height * 0.34))
+                                .padding(.horizontal, 1)
+                        }
+                        .frame(width: min(proxy.size.width, fillWidth))
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: fillWidth)
+                }
             }
         }
-        .frame(height: 6)
+        .frame(height: height)
     }
 }
 
 /// Compact micro-pill tag for transport medium (`2.4G`, `Wi-Fi`, `BLE`), voltage (`4045 mV`),
 /// or AirPods Left / Right / Case breakdown.
 public struct AppleMicroPill: View {
-    public let text: String
-    public var systemImage: String? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    public init(_ text: String, systemImage: String? = nil) {
+    /// Monospaced-digit pill label text.
+    public let text: String
+    /// Optional leading SF Symbols glyph.
+    public var systemImage: String?
+    /// Foreground semantic tint (defaults to `.secondary`).
+    public var tint: Color
+    /// Whether to apply a soft semantic tinted background instead of neutral glass fill.
+    public var isTintedBackground: Bool
+
+    /// Creates an Apple HIG micro-pill tag.
+    ///
+    /// - Parameters:
+    ///   - text: Concise pill text rendered in SF Pro Rounded tabular digits.
+    ///   - systemImage: Optional leading SF Symbol name.
+    ///   - tint: Foreground color (defaults to `.secondary`).
+    ///   - isTintedBackground: When `true`, tints the pill fill with `tint.opacity(0.14)`.
+    public init(
+        _ text: String,
+        systemImage: String? = nil,
+        tint: Color = .secondary,
+        isTintedBackground: Bool = false
+    ) {
         self.text = text
         self.systemImage = systemImage
+        self.tint = tint
+        self.isTintedBackground = isTintedBackground
     }
 
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: AppleDesignTokens.pillCornerRadius, style: .continuous)
         HStack(spacing: 3) {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.system(size: 8.5, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
             }
             Text(text)
                 .font(.system(size: 10, weight: .medium, design: .rounded))
                 .monospacedDigit()
+                .lineLimit(1)
         }
-        .foregroundStyle(.secondary)
+        .foregroundStyle(tint)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .background(
-            RoundedRectangle(cornerRadius: AppleDesignTokens.pillCornerRadius, style: .continuous)
-                .fill(Color.primary.opacity(0.07))
-        )
+        .background {
+            shape.fill(
+                isTintedBackground
+                    ? tint.opacity(colorScheme == .dark ? 0.18 : 0.13)
+                    : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.065)
+            )
+        }
+        .overlay {
+            if colorSchemeContrast == .increased {
+                shape.strokeBorder(tint.opacity(0.35), lineWidth: AppleDesignTokens.hairlineWidth)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: true)
+    }
+}
+
+/// Action callbacks driving native `.contextMenu` operations on `AppleGlassDeviceCard`.
+///
+/// Bound to `@MainActor` because every handler mutates UI state or clipboard/preferences on the
+/// main actor.
+@MainActor
+public struct AppleDeviceCardActions {
+    /// Pins or unpins the device beside the macOS menu bar icon.
+    public let onTogglePin: @MainActor () -> Void
+    /// Presents the custom alias rename sheet for the device.
+    public let onRename: @MainActor () -> Void
+    /// Hides or restores visibility for the device.
+    public let onToggleHide: @MainActor () -> Void
+    /// Copies the structured single-device diagnostic block to the system clipboard.
+    public let onCopyDiagnostics: @MainActor () -> Void
+
+    /// Creates a complete set of native context-menu callbacks for a device card.
+    public init(
+        onTogglePin: @escaping @MainActor () -> Void,
+        onRename: @escaping @MainActor () -> Void,
+        onToggleHide: @escaping @MainActor () -> Void,
+        onCopyDiagnostics: @escaping @MainActor () -> Void
+    ) {
+        self.onTogglePin = onTogglePin
+        self.onRename = onRename
+        self.onToggleHide = onToggleHide
+        self.onCopyDiagnostics = onCopyDiagnostics
     }
 }
 
 /// Interactive Control-Center-style device battery row supporting 2.4G millivolt telemetry,
-/// light-sleep badges, and AirPods Left / Right / Case split pills.
+/// light-sleep badges, AirPods Left / Right / Case split pills, and a full native macOS
+/// `.contextMenu` (pin to menu bar, custom alias, hide/unhide, copy diagnostics).
 public struct AppleGlassDeviceCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
-    public let device: UnifiedDeviceSnapshot
 
-    public init(device: UnifiedDeviceSnapshot) {
+    /// Underlying hardware battery snapshot.
+    public let device: UnifiedDeviceSnapshot
+    /// Optional user-defined custom alias replacing `device.displayName`.
+    public var displayNameOverride: String?
+    /// Indicates whether this device is pinned beside the macOS menu bar icon.
+    public var isPinned: Bool
+    /// Indicates whether this card is rendered inside the hidden-devices disclosure list.
+    public var isHiddenDevice: Bool
+    /// Optional native `.contextMenu` actions; when `nil`, the card is non-interactive (e.g. static preview).
+    public var actions: AppleDeviceCardActions?
+
+    /// Creates an Apple HIG device battery card.
+    ///
+    /// - Parameters:
+    ///   - device: Hardware battery snapshot.
+    ///   - displayNameOverride: Optional custom user alias.
+    ///   - isPinned: Whether the device is pinned beside the macOS menu bar icon.
+    ///   - isHiddenDevice: Whether the device is currently hidden from primary views.
+    ///   - actions: Optional `@MainActor` context menu handlers.
+    public init(
+        device: UnifiedDeviceSnapshot,
+        displayNameOverride: String? = nil,
+        isPinned: Bool = false,
+        isHiddenDevice: Bool = false,
+        actions: AppleDeviceCardActions? = nil
+    ) {
         self.device = device
+        self.displayNameOverride = displayNameOverride
+        self.isPinned = isPinned
+        self.isHiddenDevice = isHiddenDevice
+        self.actions = actions
+    }
+
+    private var resolvedName: String {
+        if let override = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        return device.displayName
     }
 
     private var tint: Color {
@@ -201,65 +454,205 @@ public struct AppleGlassDeviceCard: View {
         )
     }
 
+    private var hasSecondaryMetadataRow: Bool {
+        device.parts != nil || device.voltageMv != nil || device.isStale || device.presence == .offline
+    }
+
     public var body: some View {
-        AppleGlassSurface(isHighlighted: isHovered) {
-            HStack(spacing: 12) {
-                AppleBatteryRingGauge(device: device, diameter: 38, lineWidth: 3.6)
+        cardContent
+            .opacity(isHiddenDevice ? 0.72 : 1.0)
+            .onHover { hovering in
+                if reduceMotion {
+                    isHovered = hovering
+                } else {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        isHovered = hovering
+                    }
+                }
+            }
+            .contextMenu {
+                if let actions {
+                    if !isHiddenDevice {
+                        Button {
+                            actions.onTogglePin()
+                        } label: {
+                            Label(
+                                isPinned ? "取消固定菜单栏" : "固定到菜单栏",
+                                systemImage: isPinned ? "pin.slash" : "pin"
+                            )
+                        }
+                    }
+
+                    Button {
+                        actions.onRename()
+                    } label: {
+                        Label("自定义设备别名…", systemImage: "pencil")
+                    }
+
+                    Button {
+                        actions.onToggleHide()
+                    } label: {
+                        Label(
+                            isHiddenDevice ? "取消隐藏设备" : "隐藏此设备",
+                            systemImage: isHiddenDevice ? "eye" : "eye.slash"
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        actions.onCopyDiagnostics()
+                    } label: {
+                        Label("复制单设备诊断信息", systemImage: "doc.on.doc")
+                    }
+                }
+            }
+            .accessibilityHint(actions == nil ? "" : "右键可固定到菜单栏、修改别名、隐藏或复制诊断信息")
+    }
+
+    private var cardContent: some View {
+        AppleGlassSurface(
+            isHighlighted: isHovered,
+            style: isHiddenDevice ? .recessed : .card
+        ) {
+            HStack(spacing: 11) {
+                AppleBatteryRingGauge(
+                    device: device,
+                    diameter: 38,
+                    lineWidth: 3.6,
+                    displayNameOverride: resolvedName
+                )
 
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(device.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-
-                        AppleMicroPill(AppleDesignTokens.transportBadgeTitle(for: device.transport))
-
-                        if device.presence == .asleep {
-                            AppleMicroPill("浅休眠", systemImage: "moon.zzz.fill")
-                        }
-
-                        Spacer(minLength: 4)
-
-                        Text("\(device.capacityPct)%")
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(device.capacityPct <= 20 && device.chargingState != .charging ? tint : .primary)
-                    }
+                    headerRow
 
                     AppleBatteryCapsuleBar(percentage: device.capacityPct, tint: tint)
 
-                    if device.parts != nil || device.voltageMv != nil {
-                        HStack(spacing: 6) {
-                            if let parts = device.parts {
-                                if let left = parts.left {
-                                    AppleMicroPill("L \(left)%")
-                                }
-                                if let right = parts.right {
-                                    AppleMicroPill("R \(right)%")
-                                }
-                                if let casePct = parts.case {
-                                    AppleMicroPill("盒 \(casePct)%")
-                                }
-                            }
-                            if let mv = device.voltageMv {
-                                AppleMicroPill("\(mv) mV", systemImage: "bolt.horizontal")
-                            }
-                            Spacer()
-                        }
+                    if hasSecondaryMetadataRow {
+                        metadataRow
                     }
                 }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
         }
-        .onHover { hovering in
-            if reduceMotion {
-                isHovered = hovering
-            } else {
-                withAnimation(.snappy(duration: 0.16)) {
-                    isHovered = hovering
-                }
+    }
+
+    private var headerRow: some View {
+        HStack(alignment: .center, spacing: 5) {
+            if isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .help("已固定到菜单栏状态项旁")
             }
+
+            Text(resolvedName)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+
+            AppleMicroPill(
+                AppleDesignTokens.transportBadgeTitle(for: device.transport),
+                systemImage: device.transport == .usb24g ? "antenna.radiowaves.left.and.right" : nil
+            )
+
+            if device.presence == .asleep && !device.isStale {
+                AppleMicroPill("浅休眠", systemImage: "moon.zzz.fill")
+            } else if device.presence != .offline && !device.isStale && device.chargingState == .charging {
+                AppleMicroPill(
+                    "充电",
+                    systemImage: "bolt.fill",
+                    tint: Color(nsColor: .systemGreen),
+                    isTintedBackground: true
+                )
+            }
+
+            Spacer(minLength: 4)
+
+            Text("\(device.capacityPct)%")
+                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(
+                    device.capacityPct <= 20 && device.chargingState != .charging && device.presence != .offline
+                        ? tint
+                        : .primary
+                )
+                .layoutPriority(2)
         }
     }
+
+    private var metadataRow: some View {
+        HStack(spacing: 5) {
+            if let parts = device.parts {
+                if let left = parts.left {
+                    let leftTint = AppleDesignTokens.partPillTint(for: left)
+                    AppleMicroPill(
+                        "L \(left)%",
+                        tint: leftTint,
+                        isTintedBackground: left <= 20
+                    )
+                }
+                if let right = parts.right {
+                    let rightTint = AppleDesignTokens.partPillTint(for: right)
+                    AppleMicroPill(
+                        "R \(right)%",
+                        tint: rightTint,
+                        isTintedBackground: right <= 20
+                    )
+                }
+                if let casePct = parts.case {
+                    let caseTint = AppleDesignTokens.partPillTint(for: casePct)
+                    AppleMicroPill(
+                        "盒 \(casePct)%",
+                        tint: caseTint,
+                        isTintedBackground: casePct <= 20
+                    )
+                }
+            }
+
+            if let mv = device.voltageMv {
+                AppleMicroPill("\(mv) mV", systemImage: "bolt.horizontal")
+            }
+
+            if device.presence == .offline {
+                AppleMicroPill("离线缓存", systemImage: "wifi.slash")
+            } else if device.isStale {
+                AppleMicroPill("数据过期", systemImage: "clock.badge.exclamationmark")
+            }
+
+            Spacer(minLength: 4)
+
+            Text(AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix))
+                .font(.system(size: 9.5, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+    }
+}
+
+// MARK: - Xcode Canvas Previews
+
+#Preview("Apple HIG Components — Light & Dark") {
+    let devices = AppleDesignTokens.showcaseDevices()
+    VStack(spacing: 10) {
+        HStack(spacing: 14) {
+            ForEach(Array(devices.prefix(4))) { dev in
+                AppleBatteryRingGauge(device: dev, diameter: 48, lineWidth: 4.5)
+            }
+        }
+        AppleGlassDeviceCard(
+            device: devices[0],
+            displayNameOverride: "主力游戏鼠标",
+            isPinned: true
+        )
+        AppleGlassDeviceCard(device: devices[1])
+        AppleGlassDeviceCard(device: devices[2])
+        AppleGlassDeviceCard(device: devices[3])
+    }
+    .padding(16)
+    .frame(width: AppleDesignTokens.popoverWidth)
+    .background(.ultraThinMaterial)
 }
