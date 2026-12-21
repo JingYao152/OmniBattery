@@ -8,9 +8,12 @@
 
 use std::collections::BTreeSet;
 
-use hub_core_fork::device::{is_vendor_usage_page, LogicalDevice};
+use hub_core_fork::device::{is_vendor_usage_page, LogicalDevice, Profile};
+use hub_core_fork::drivers::inspector::BatteryCandidate;
 use hub_core_fork::DriverRegistry;
 use serde::{Deserialize, Serialize};
+
+use crate::custom_profiles::CustomProfileRule;
 
 /// Default duration (`30` seconds) for the guided power-cycle unknown-device scan window.
 pub const DEFAULT_UNKNOWN_SCAN_DURATION_SEC: u64 = 30;
@@ -33,25 +36,38 @@ pub enum UnknownScanStatus {
     Completed,
     /// Scan was cancelled early by the caller.
     Stopped,
-    /// Caller supplied malformed JSON or an unsupported action verb.
+    /// Caller supplied malformed JSON, an unsupported action verb, or invalid rule parameters.
     Error,
 }
 
 /// Incoming JSON command payload accepted by `ob_engine_unknown_scan_step_json`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnknownScanCommand {
-    /// Command verb: `"start"`, `"poll"`, `"step"`, `"status"`, `"stop"`, `"cancel"`, or `"reset"`.
+    /// Command verb: `"start"`, `"poll"`, `"step"`, `"status"`, `"stop"`, `"cancel"`, `"reset"`,
+    /// `"bind_rule"`, `"remove_rule"`, `"list_rules"`, or `"set_poll_interval"`.
     pub action: String,
     /// Optional countdown duration in seconds (clamped to `5..=120`, defaults to `30`).
     #[serde(default)]
     pub duration_sec: Option<u64>,
-    /// Optional USB Vendor ID filter when focusing the scan on a single receiver.
+    /// Optional USB Vendor ID filter or target rule vendor ID.
     #[serde(default)]
     pub vendor_id: Option<u16>,
-    /// Optional USB Product ID filter when focusing the scan on a single receiver.
+    /// Optional USB Product ID filter or target rule product ID.
     #[serde(default)]
     pub product_id: Option<u16>,
+    /// Optional human-readable device label when binding a custom rule via `"bind_rule"`.
+    #[serde(default)]
+    pub device_label: Option<String>,
+    /// Optional calibrated [`Profile`] payload for `"bind_rule"`.
+    #[serde(default)]
+    pub profile: Option<Profile>,
+    /// Optional rule identifier (e.g. `"hid:1a2c:7fff"`) for `"remove_rule"`.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    /// Optional background polling interval in seconds for `"set_poll_interval"`.
+    #[serde(default)]
+    pub interval_sec: Option<u64>,
 }
 
 /// Unrecognized Vendor-Defined HID receiver candidate discovered during a scan window.
@@ -83,8 +99,78 @@ pub struct UnknownScanCandidate {
     pub estimated_capacity_pct: Option<u8>,
 }
 
-/// Serialized JSON response returned by `ob_engine_unknown_scan_step_json`.
+/// Live battery byte offset candidate extracted by [`hub_core_fork::drivers::inspector::UnknownDeviceInspector`]
+/// from Vendor-Defined (`>= 0xFF00`) frames captured during an active scan session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanByteCandidate {
+    /// USB Vendor ID of the scanned receiver.
+    pub vendor_id: u16,
+    /// USB Product ID of the scanned receiver.
+    pub product_id: u16,
+    /// Canonical uppercase hex string for `vendor_id` (e.g. `"0x1A2C"`).
+    pub vendor_hex: String,
+    /// Canonical uppercase hex string for `product_id` (e.g. `"0x7FFF"`).
+    pub product_hex: String,
+    /// Resolved product name of the scanned receiver.
+    pub product_name: String,
+    /// Vendor-Defined HID Usage Page (`>= 0xFF00`) where this frame was observed.
+    pub usage_page: u16,
+    /// HID Usage ID within `usage_page`.
+    pub usage: u16,
+    /// Report transport kind (`"input"` or `"feature"`).
+    pub report_kind: String,
+    /// HID Report ID (`bytes[0]`).
+    pub report_id: u8,
+    /// Observed report length in bytes.
+    pub read_length: usize,
+    /// Zero-based byte offset holding the candidate battery byte (`>= 1`).
+    pub byte_offset: usize,
+    /// Raw byte value observed at `byte_offset`.
+    pub raw_value: u8,
+    /// Linearly scaled battery percentage (`1..=100`).
+    pub percent: u8,
+    /// Space-separated lowercase hexadecimal rendering of the full sample frame.
+    pub sample_hex: String,
+    /// `true` when this offset changed relative to the pre-power-cycle baseline frame.
+    pub changed_from_baseline: bool,
+    /// Total number of frames observed matching this byte candidate.
+    #[serde(default)]
+    pub observation_count: u64,
+}
+
+impl ScanByteCandidate {
+    /// Converts a [`BatteryCandidate`] from `UnknownDeviceInspector` into a wire-format
+    /// [`ScanByteCandidate`] tagged with receiver USB identity metadata.
+    pub fn from_inspector(dev: &LogicalDevice, candidate: &BatteryCandidate) -> Self {
+        let product_name = if dev.product.trim().is_empty() {
+            format!("USB HID {:04X}:{:04X}", dev.vendor_id, dev.product_id)
+        } else {
+            dev.product.clone()
+        };
+        Self {
+            vendor_id: dev.vendor_id,
+            product_id: dev.product_id,
+            vendor_hex: format!("0x{:04X}", dev.vendor_id),
+            product_hex: format!("0x{:04X}", dev.product_id),
+            product_name,
+            usage_page: candidate.usage_page,
+            usage: candidate.usage,
+            report_kind: candidate.report_kind.as_profile_str().to_string(),
+            report_id: candidate.report_id,
+            read_length: candidate.read_length,
+            byte_offset: candidate.byte_offset,
+            raw_value: candidate.raw_value,
+            percent: candidate.percent,
+            sample_hex: candidate.sample_hex.clone(),
+            changed_from_baseline: candidate.changed_from_baseline,
+            observation_count: candidate.observation_count,
+        }
+    }
+}
+
+/// Serialized JSON response returned by `ob_engine_unknown_scan_step_json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnknownScanResponse {
     /// Current state-machine status.
@@ -95,23 +181,51 @@ pub struct UnknownScanResponse {
     pub duration_sec: u64,
     /// Elapsed seconds since the scan started.
     pub elapsed_sec: u64,
+    /// Number of real Vendor-Defined (`>= 0xFF00`) HID frames captured during this scan session.
+    #[serde(default)]
+    pub captured_frames: u64,
     /// Discovered unrecognized Vendor-Defined (`>= 0xFF00`) receiver candidates.
     pub candidates: Vec<UnknownScanCandidate>,
+    /// Extracted battery byte offset candidates produced by `UnknownDeviceInspector`.
+    #[serde(default)]
+    pub byte_candidates: Vec<ScanByteCandidate>,
+    /// Currently persisted custom Generic HID profile rules.
+    #[serde(default)]
+    pub custom_rules: Vec<CustomProfileRule>,
+    /// Clamped background polling interval (seconds) when updated via `"set_poll_interval"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_sec: Option<u64>,
     /// Optional human-readable error description when `status == UnknownScanStatus::Error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Active scan window parameters passed to the single-threaded `hid-poller` live capture loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveScanSessionInfo {
+    /// Monotonic session counter preventing stale late frames from polluting newer sessions.
+    pub session_id: u64,
+    /// Scan window duration in seconds.
+    pub duration_sec: u64,
+    /// Optional USB Vendor ID filter.
+    pub filter_vendor_id: Option<u16>,
+    /// Optional USB Product ID filter.
+    pub filter_product_id: Option<u16>,
 }
 
 /// Stateful 30-second unknown-device scan coordinator.
 #[derive(Debug, Clone)]
 pub struct UnknownScanStateMachine {
     status: UnknownScanStatus,
+    session_id: u64,
     started_at_unix: Option<u64>,
     duration_sec: u64,
     last_elapsed_sec: u64,
     filter_vendor_id: Option<u16>,
     filter_product_id: Option<u16>,
+    captured_frames: u64,
     candidates: Vec<UnknownScanCandidate>,
+    byte_candidates: Vec<ScanByteCandidate>,
 }
 
 impl Default for UnknownScanStateMachine {
@@ -125,12 +239,59 @@ impl UnknownScanStateMachine {
     pub fn new() -> Self {
         Self {
             status: UnknownScanStatus::Idle,
+            session_id: 0,
             started_at_unix: None,
             duration_sec: DEFAULT_UNKNOWN_SCAN_DURATION_SEC,
             last_elapsed_sec: 0,
             filter_vendor_id: None,
             filter_product_id: None,
+            captured_frames: 0,
             candidates: Vec::new(),
+            byte_candidates: Vec::new(),
+        }
+    }
+
+    /// Parses an optional raw JSON command string into an [`UnknownScanCommand`].
+    ///
+    /// Passing `None` or whitespace-only text yields a read-only `"status"` command.
+    ///
+    /// # Errors
+    /// Returns a human-readable JSON parse error when `raw_action_json` is malformed.
+    pub fn parse_command(raw_action_json: Option<&str>) -> Result<UnknownScanCommand, String> {
+        match raw_action_json.map(str::trim) {
+            None | Some("") => Ok(UnknownScanCommand {
+                action: "status".to_string(),
+                duration_sec: None,
+                vendor_id: None,
+                product_id: None,
+                device_label: None,
+                profile: None,
+                rule_id: None,
+                interval_sec: None,
+            }),
+            Some(raw) => serde_json::from_str::<UnknownScanCommand>(raw)
+                .map_err(|err| format!("invalid action json: {err}")),
+        }
+    }
+
+    /// Constructs a structured error [`UnknownScanResponse`] preserving current scan timing and
+    /// persisted custom rules.
+    pub fn error_response(
+        &self,
+        message: String,
+        custom_rules: Vec<CustomProfileRule>,
+    ) -> UnknownScanResponse {
+        UnknownScanResponse {
+            status: UnknownScanStatus::Error,
+            remaining_sec: 0,
+            duration_sec: self.duration_sec,
+            elapsed_sec: self.last_elapsed_sec,
+            captured_frames: self.captured_frames,
+            candidates: Vec::new(),
+            byte_candidates: Vec::new(),
+            custom_rules,
+            poll_interval_sec: None,
+            error: Some(message),
         }
     }
 
@@ -143,28 +304,10 @@ impl UnknownScanStateMachine {
         observed_vendor_devices: &[LogicalDevice],
         now_unix: u64,
     ) -> UnknownScanResponse {
-        let command = match raw_action_json.map(str::trim) {
-            None | Some("") => UnknownScanCommand {
-                action: "status".to_string(),
-                duration_sec: None,
-                vendor_id: None,
-                product_id: None,
-            },
-            Some(raw) => match serde_json::from_str::<UnknownScanCommand>(raw) {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    return UnknownScanResponse {
-                        status: UnknownScanStatus::Error,
-                        remaining_sec: 0,
-                        duration_sec: self.duration_sec,
-                        elapsed_sec: self.last_elapsed_sec,
-                        candidates: Vec::new(),
-                        error: Some(format!("invalid action json: {err}")),
-                    };
-                }
-            },
+        let command = match Self::parse_command(raw_action_json) {
+            Ok(cmd) => cmd,
+            Err(err) => return self.error_response(err, Vec::new()),
         };
-
         self.step_command(&command, observed_vendor_devices, now_unix)
     }
 
@@ -181,12 +324,15 @@ impl UnknownScanStateMachine {
                     .duration_sec
                     .unwrap_or(DEFAULT_UNKNOWN_SCAN_DURATION_SEC)
                     .clamp(MIN_UNKNOWN_SCAN_DURATION_SEC, MAX_UNKNOWN_SCAN_DURATION_SEC);
+                self.session_id = self.session_id.wrapping_add(1);
                 self.status = UnknownScanStatus::Scanning;
                 self.started_at_unix = Some(now_unix);
                 self.duration_sec = duration;
                 self.last_elapsed_sec = 0;
                 self.filter_vendor_id = command.vendor_id;
                 self.filter_product_id = command.product_id;
+                self.captured_frames = 0;
+                self.byte_candidates.clear();
                 self.refresh_candidates(observed_vendor_devices);
                 self.snapshot_response(now_unix)
             }
@@ -210,29 +356,85 @@ impl UnknownScanStateMachine {
                 self.snapshot_response(now_unix)
             }
             "reset" => {
+                self.session_id = self.session_id.wrapping_add(1);
                 self.status = UnknownScanStatus::Idle;
                 self.started_at_unix = None;
                 self.duration_sec = DEFAULT_UNKNOWN_SCAN_DURATION_SEC;
                 self.last_elapsed_sec = 0;
                 self.filter_vendor_id = None;
                 self.filter_product_id = None;
+                self.captured_frames = 0;
                 self.candidates.clear();
+                self.byte_candidates.clear();
                 self.snapshot_response(now_unix)
             }
-            other => UnknownScanResponse {
-                status: UnknownScanStatus::Error,
-                remaining_sec: 0,
-                duration_sec: self.duration_sec,
-                elapsed_sec: self.last_elapsed_sec,
-                candidates: Vec::new(),
-                error: Some(format!("unsupported unknown-scan action: '{other}'")),
-            },
+            other => self.error_response(
+                format!("unsupported unknown-scan action: '{other}'"),
+                Vec::new(),
+            ),
         }
+    }
+
+    /// Records real-time frame capture metrics and ranked [`ScanByteCandidate`] results from the
+    /// single-threaded `hid-poller` live scanner for `session_id`.
+    ///
+    /// Updates from stale sessions (`session_id != self.session_id`) or after a scan was reset/stopped
+    /// are ignored so late frames never contaminate subsequent sessions.
+    pub fn record_live_capture(
+        &mut self,
+        session_id: u64,
+        captured_frames: u64,
+        byte_candidates: Vec<ScanByteCandidate>,
+    ) {
+        if self.session_id != session_id
+            || !matches!(
+                self.status,
+                UnknownScanStatus::Scanning | UnknownScanStatus::Completed
+            )
+        {
+            return;
+        }
+        self.captured_frames = captured_frames;
+        self.byte_candidates = byte_candidates;
+        self.sync_estimated_capacities();
+    }
+
+    /// Returns active scan session parameters when `status == UnknownScanStatus::Scanning`.
+    pub fn active_session_info(&self) -> Option<ActiveScanSessionInfo> {
+        (self.status == UnknownScanStatus::Scanning).then_some(ActiveScanSessionInfo {
+            session_id: self.session_id,
+            duration_sec: self.duration_sec,
+            filter_vendor_id: self.filter_vendor_id,
+            filter_product_id: self.filter_product_id,
+        })
     }
 
     /// Returns `true` while a scan countdown is currently active.
     pub fn is_scanning(&self) -> bool {
         self.status == UnknownScanStatus::Scanning
+    }
+
+    /// Builds a snapshot response attaching persisted `custom_rules` and optional `poll_interval_sec`.
+    pub fn snapshot_with_extras(
+        &self,
+        now_unix: u64,
+        custom_rules: Vec<CustomProfileRule>,
+        poll_interval_sec: Option<u64>,
+    ) -> UnknownScanResponse {
+        let mut resp = self.snapshot_response(now_unix);
+        resp.custom_rules = custom_rules;
+        resp.poll_interval_sec = poll_interval_sec;
+        resp
+    }
+
+    fn sync_estimated_capacities(&mut self) {
+        for cand in &mut self.candidates {
+            cand.estimated_capacity_pct = self
+                .byte_candidates
+                .iter()
+                .find(|bc| bc.vendor_id == cand.vendor_id && bc.product_id == cand.product_id)
+                .map(|bc| bc.percent);
+        }
     }
 
     fn refresh_candidates(&mut self, observed_vendor_devices: &[LogicalDevice]) {
@@ -299,6 +501,7 @@ impl UnknownScanStateMachine {
         }
         discovered.sort_by(|a, b| a.id.cmp(&b.id));
         self.candidates = discovered;
+        self.sync_estimated_capacities();
     }
 
     fn snapshot_response(&self, now_unix: u64) -> UnknownScanResponse {
@@ -319,7 +522,11 @@ impl UnknownScanStateMachine {
             remaining_sec,
             duration_sec: self.duration_sec,
             elapsed_sec,
+            captured_frames: self.captured_frames,
             candidates: self.candidates.clone(),
+            byte_candidates: self.byte_candidates.clone(),
+            custom_rules: Vec::new(),
+            poll_interval_sec: None,
             error: None,
         }
     }
@@ -334,6 +541,7 @@ mod tests {
     use std::ffi::CString;
 
     use hub_core_fork::device::{group_vendor_only, RawCollectionInfo};
+    use hub_core_fork::drivers::inspector::{ReportKind, UnknownDeviceInspector};
 
     use super::*;
 
@@ -383,6 +591,8 @@ mod tests {
         let idle = sm.step_json(None, &devices, 1_000);
         assert_eq!(idle.status, UnknownScanStatus::Idle);
         assert!(idle.candidates.is_empty());
+        assert_eq!(idle.captured_frames, 0);
+        assert!(idle.byte_candidates.is_empty());
 
         let started = sm.step_json(Some(r#"{"action":"start"}"#), &devices, 1_000);
         assert_eq!(started.status, UnknownScanStatus::Scanning);
@@ -392,20 +602,44 @@ mod tests {
         assert_eq!(started.candidates[0].product_hex, "0x7FFF");
         assert_eq!(started.candidates[0].usage_pages, vec![0xFF01]);
 
+        let session_id = sm.active_session_info().unwrap().session_id;
+        let unknown_dev = devices
+            .iter()
+            .find(|d| d.vendor_id == 0x1A2C && d.product_id == 0x7FFF)
+            .unwrap();
+        let mut inspector = UnknownDeviceInspector::with_default_scale(unknown_dev.clone());
+        inspector.record_baseline_frame(0xFF01, 0x0001, ReportKind::Input, &[0x04, 0x01, 0x00, 0x00]);
+        inspector.observe_frame(0xFF01, 0x0001, ReportKind::Input, &[0x04, 0x01, 0x4B, 0x00]);
+        let byte_candidates: Vec<ScanByteCandidate> = inspector
+            .candidates()
+            .iter()
+            .map(|c| ScanByteCandidate::from_inspector(unknown_dev, c))
+            .collect();
+        sm.record_live_capture(session_id, 7, byte_candidates);
+
         let mid = sm.step_json(Some(r#"{"action":"poll"}"#), &devices, 1_012);
         assert_eq!(mid.status, UnknownScanStatus::Scanning);
         assert_eq!(mid.elapsed_sec, 12);
         assert_eq!(mid.remaining_sec, 18);
+        assert_eq!(mid.captured_frames, 7);
+        assert!(!mid.byte_candidates.is_empty());
+        assert_eq!(mid.byte_candidates[0].byte_offset, 2);
+        assert_eq!(mid.byte_candidates[0].percent, 75);
+        assert!(mid.byte_candidates[0].changed_from_baseline);
+        assert_eq!(mid.candidates[0].estimated_capacity_pct, Some(75));
 
         let done = sm.step_json(Some(r#"{"action":"step"}"#), &devices, 1_030);
         assert_eq!(done.status, UnknownScanStatus::Completed);
         assert_eq!(done.remaining_sec, 0);
         assert_eq!(done.elapsed_sec, 30);
         assert_eq!(done.candidates.len(), 1);
+        assert_eq!(done.captured_frames, 7);
 
         let reset = sm.step_json(Some(r#"{"action":"reset"}"#), &devices, 1_035);
         assert_eq!(reset.status, UnknownScanStatus::Idle);
         assert!(reset.candidates.is_empty());
+        assert_eq!(reset.captured_frames, 0);
+        assert!(reset.byte_candidates.is_empty());
     }
 
     #[test]
