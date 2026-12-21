@@ -12,6 +12,7 @@
 //!   degrade silently without blocking online devices.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -404,6 +405,7 @@ pub type IdeviceSnapshotCallback = Arc<dyn Fn(Vec<UnifiedDeviceSnapshot>) + Send
 #[cfg(feature = "idevice-backend")]
 pub struct IdeviceWorkerHandle {
     wake_notify: Arc<tokio::sync::Notify>,
+    poll_interval_secs: Arc<AtomicU64>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -413,6 +415,19 @@ impl IdeviceWorkerHandle {
     /// Signals the background `idevice` worker to run an immediate `usbmuxd` refresh sweep.
     pub fn trigger_refresh(&self) {
         self.wake_notify.notify_one();
+    }
+
+    /// Dynamically updates the periodic `usbmuxd` polling interval (clamped to `15..=3600` seconds)
+    /// and immediately wakes the worker once so the new cadence takes effect right away.
+    pub fn set_poll_interval(&self, interval: Duration) {
+        let clamped = interval.as_secs().clamp(15, 3600);
+        self.poll_interval_secs.store(clamped, Ordering::Relaxed);
+        self.wake_notify.notify_one();
+    }
+
+    /// Returns the currently active `usbmuxd` polling interval.
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_secs(self.poll_interval_secs.load(Ordering::Relaxed))
     }
 
     /// Gracefully cancels any in-flight async `usbmuxd` operations and joins the worker thread.
@@ -443,8 +458,12 @@ pub fn spawn_idevice_worker(
     on_snapshot: IdeviceSnapshotCallback,
 ) -> std::io::Result<IdeviceWorkerHandle> {
     let wake_notify = Arc::new(tokio::sync::Notify::new());
+    let poll_interval_secs = Arc::new(AtomicU64::new(
+        config.poll_interval.as_secs().clamp(15, 3600),
+    ));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let wake_for_thread = Arc::clone(&wake_notify);
+    let interval_for_thread = Arc::clone(&poll_interval_secs);
 
     let join_handle = std::thread::Builder::new()
         .name("idevice-worker".to_string())
@@ -475,11 +494,14 @@ pub fn spawn_idevice_worker(
                         None => break,
                     }
 
+                    let sleep_duration = Duration::from_secs(
+                        interval_for_thread.load(Ordering::Relaxed).clamp(15, 3600),
+                    );
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => break,
                         _ = wake_for_thread.notified() => {}
-                        _ = tokio::time::sleep(config.poll_interval) => {}
+                        _ = tokio::time::sleep(sleep_duration) => {}
                     }
                 }
             });
@@ -487,6 +509,7 @@ pub fn spawn_idevice_worker(
 
     Ok(IdeviceWorkerHandle {
         wake_notify,
+        poll_interval_secs,
         shutdown_tx,
         join_handle: Some(join_handle),
     })
@@ -494,12 +517,25 @@ pub fn spawn_idevice_worker(
 
 /// Lightweight no-op handle compiled when the `idevice-backend` Cargo feature is disabled.
 #[cfg(not(feature = "idevice-backend"))]
-pub struct IdeviceWorkerHandle;
+pub struct IdeviceWorkerHandle {
+    poll_interval_secs: AtomicU64,
+}
 
 #[cfg(not(feature = "idevice-backend"))]
 impl IdeviceWorkerHandle {
     /// No-op refresh trigger when compiled without `idevice-backend`.
     pub fn trigger_refresh(&self) {}
+
+    /// Records the updated polling interval when compiled without `idevice-backend`.
+    pub fn set_poll_interval(&self, interval: Duration) {
+        self.poll_interval_secs
+            .store(interval.as_secs().clamp(15, 3600), Ordering::Relaxed);
+    }
+
+    /// Returns the currently recorded polling interval when compiled without `idevice-backend`.
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_secs(self.poll_interval_secs.load(Ordering::Relaxed))
+    }
 
     /// No-op shutdown when compiled without `idevice-backend`.
     pub fn shutdown(&mut self) {}
@@ -511,10 +547,12 @@ impl IdeviceWorkerHandle {
 /// Never returns an error when `idevice-backend` is disabled.
 #[cfg(not(feature = "idevice-backend"))]
 pub fn spawn_idevice_worker(
-    _config: IdeviceWorkerConfig,
+    config: IdeviceWorkerConfig,
     _on_snapshot: IdeviceSnapshotCallback,
 ) -> std::io::Result<IdeviceWorkerHandle> {
-    Ok(IdeviceWorkerHandle)
+    Ok(IdeviceWorkerHandle {
+        poll_interval_secs: AtomicU64::new(config.poll_interval.as_secs().clamp(15, 3600)),
+    })
 }
 
 #[cfg(feature = "idevice-backend")]

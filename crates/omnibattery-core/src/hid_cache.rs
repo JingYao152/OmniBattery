@@ -192,7 +192,7 @@ impl HidCacheStore {
     }
 }
 
-fn write_bytes_atomically(target_path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_bytes_atomically(target_path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;

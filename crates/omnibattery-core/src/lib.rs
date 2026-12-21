@@ -11,6 +11,7 @@
 //! 3. **Panic-Free C ABI Boundary**: Every `extern "C"` entrypoint wraps its body in
 //!    `std::panic::catch_unwind` so Rust panics never unwind across FFI into Swift.
 
+pub mod custom_profiles;
 pub mod hid_cache;
 pub mod idevice_worker;
 pub mod snapshot;
@@ -21,14 +22,16 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use custom_profiles::{CustomProfileRule, CustomProfilesStore};
 use hid_cache::{HidCacheStore, PersistedHidEntry};
 use hub_core_fork::cable::matching_dongle_pid;
-use hub_core_fork::device::LogicalDevice;
+use hub_core_fork::device::{is_vendor_usage_page, Channel, LogicalDevice};
+use hub_core_fork::drivers::inspector::{ReportKind, UnknownDeviceInspector};
 use hub_core_fork::hid::Hid;
 use hub_core_fork::poller::{CachedDeviceReading, PollOutcome};
 use hub_core_fork::DriverRegistry;
@@ -41,7 +44,7 @@ use snapshot::{
     ChargingState, DeviceCategory, PresenceState, SnapshotAccumulator, TransportKind,
     UnifiedDeviceSnapshot,
 };
-use unknown_scan::UnknownScanStateMachine;
+use unknown_scan::{ScanByteCandidate, UnknownScanStateMachine, UnknownScanStatus};
 
 /// Minimum cooldown (`5` seconds) between consecutive manual refresh wakeups issued via
 /// [`ob_engine_trigger_refresh`].
@@ -49,6 +52,19 @@ pub const REFRESH_DEBOUNCE_SECS: u64 = 5;
 
 /// Default background polling cadence (`30` seconds) for the `hid-poller` OS thread.
 pub const HID_DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
+
+/// Minimum dynamically configurable HID polling cadence (`5` seconds).
+pub const HID_MIN_POLL_INTERVAL_SECS: u64 = 5;
+
+/// Maximum dynamically configurable HID polling cadence (`3600` seconds).
+pub const HID_MAX_POLL_INTERVAL_SECS: u64 = 3600;
+
+const SCAN_FEATURE_IDS_TO_TRY: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const SCAN_FEATURE_LENGTHS_TO_TRY: [usize; 3] = [8, 16, 32];
+const SCAN_PING_PAYLOAD: [u8; 17] = [0; 17];
+const SCAN_FEATURE_POLL_INTERVAL: Duration = Duration::from_millis(800);
+const SCAN_PING_INTERVAL: Duration = Duration::from_millis(1000);
+const SCAN_READ_BUDGET_MS: u64 = 80;
 
 /// Outcome of evaluating [`RefreshDebounceGate::evaluate`] for a manual refresh request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,24 +131,42 @@ impl RefreshDebounceGate {
     }
 }
 
+/// JSON initialization payload accepted by [`ob_engine_create`].
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EngineConfigPayload {
+pub struct EngineConfigPayload {
+    /// Localized Mac host name embedded in emitted [`snapshot::UnifiedSnapshot`] payloads.
     #[serde(default)]
-    host_name: Option<String>,
+    pub host_name: Option<String>,
+    /// Optional initial polling cadence (seconds) for the `hid-poller` OS thread.
     #[serde(default)]
-    hid_poll_interval_sec: Option<u64>,
+    pub hid_poll_interval_sec: Option<u64>,
+    /// Optional initial polling cadence (seconds) for the `idevice` background worker.
     #[serde(default)]
-    idevice_poll_interval_sec: Option<u64>,
+    pub idevice_poll_interval_sec: Option<u64>,
+    /// When `false`, skips spawning background hardware polling threads (useful in unit tests).
     #[serde(default)]
-    start_workers: Option<bool>,
+    pub start_workers: Option<bool>,
+    /// Optional local JSON path (`hid-cache.v1.json`) for persisting 2.4GHz HID readings.
     #[serde(default, rename = "cachePath")]
-    cache_path: Option<String>,
+    pub cache_path: Option<String>,
+    /// Optional local JSON path (`custom-profiles.v1.json`) for persisting custom `Generic` HID rules.
+    #[serde(default, rename = "customProfilesPath")]
+    pub custom_profiles_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HidCommand {
     PollNow,
+    SetPollInterval(Duration),
+    StartScan {
+        session_id: u64,
+        duration: Duration,
+        filter_vendor_id: Option<u16>,
+        filter_product_id: Option<u16>,
+    },
+    StopScan,
+    ReloadCustomProfiles,
     Shutdown,
 }
 
@@ -143,17 +177,46 @@ struct HidPollerHandle {
 }
 
 impl HidPollerHandle {
-    fn trigger_refresh(&self) {
+    fn send(&self, cmd: HidCommand) {
         if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(HidCommand::PollNow);
+            let _ = tx.send(cmd);
         }
+    }
+
+    fn trigger_refresh(&self) {
+        self.send(HidCommand::PollNow);
+    }
+
+    fn set_poll_interval(&self, interval: Duration) {
+        self.send(HidCommand::SetPollInterval(interval));
+    }
+
+    fn start_scan(
+        &self,
+        session_id: u64,
+        duration: Duration,
+        filter_vendor_id: Option<u16>,
+        filter_product_id: Option<u16>,
+    ) {
+        self.send(HidCommand::StartScan {
+            session_id,
+            duration,
+            filter_vendor_id,
+            filter_product_id,
+        });
+    }
+
+    fn stop_scan(&self) {
+        self.send(HidCommand::StopScan);
+    }
+
+    fn reload_custom_profiles(&self) {
+        self.send(HidCommand::ReloadCustomProfiles);
     }
 
     fn shutdown(&mut self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(HidCommand::Shutdown);
-        }
+        self.send(HidCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
@@ -171,6 +234,8 @@ struct EngineSharedState {
     debounce: Mutex<RefreshDebounceGate>,
     unknown_scan: Mutex<UnknownScanStateMachine>,
     observed_vendor_devices: Mutex<Vec<LogicalDevice>>,
+    custom_profiles: Mutex<CustomProfilesStore>,
+    poll_interval_sec: AtomicU64,
 }
 
 /// Opaque background polling coordinator owning the single-threaded `hid-poller` OS thread,
@@ -219,8 +284,307 @@ fn into_c_string_ptr(s: String) -> *mut c_char {
         .into_raw()
 }
 
+struct WatchedVendorChannel {
+    channel: Channel,
+    listening: bool,
+    supported_features: Vec<(u8, usize)>,
+    next_feature_poll: Instant,
+    next_ping: Instant,
+}
+
+struct WatchedUnknownDevice {
+    device: LogicalDevice,
+    inspector: UnknownDeviceInspector,
+    channels: Vec<WatchedVendorChannel>,
+}
+
+/// Incremental, non-blocking unknown 2.4GHz HID receiver frame capture session confined strictly
+/// to the single-threaded `hid-poller` OS thread.
+struct ActiveHidScan {
+    session_id: u64,
+    deadline: Instant,
+    devices: Vec<WatchedUnknownDevice>,
+    captured_frames: u64,
+}
+
+impl ActiveHidScan {
+    fn start(
+        hid: &mut Hid,
+        vendor_devices: &[LogicalDevice],
+        registry: &DriverRegistry,
+        session_id: u64,
+        duration: Duration,
+        filter_vendor_id: Option<u16>,
+        filter_product_id: Option<u16>,
+    ) -> Self {
+        let now = Instant::now();
+        let deadline = now + duration;
+        let mut watched_devices = Vec::new();
+        let mut captured_frames = 0u64;
+
+        for dev in vendor_devices {
+            if let Some(vid) = filter_vendor_id
+                && dev.vendor_id != vid
+            {
+                continue;
+            }
+            if let Some(pid) = filter_product_id
+                && dev.product_id != pid
+            {
+                continue;
+            }
+            if registry.detect(dev).is_some() {
+                continue;
+            }
+
+            let mut inspector = UnknownDeviceInspector::with_default_scale(dev.clone());
+            let mut channels = Vec::new();
+
+            for ch in inspector.vendor_channels().to_vec() {
+                if !is_vendor_usage_page(ch.usage_page) {
+                    continue;
+                }
+                if hid.acquire(ch.path.as_c_str()).is_err() {
+                    continue;
+                }
+
+                let mut supported_features = Vec::new();
+                for report_id in SCAN_FEATURE_IDS_TO_TRY {
+                    for len in SCAN_FEATURE_LENGTHS_TO_TRY {
+                        if let Ok(bytes) = hid.get_feature_report_keeping_handle(
+                            ch.path.as_c_str(),
+                            report_id,
+                            len,
+                        ) {
+                            supported_features.push((report_id, len));
+                            if !bytes.is_empty() {
+                                captured_frames += 1;
+                                inspector.record_baseline_frame(
+                                    ch.usage_page,
+                                    ch.usage,
+                                    ReportKind::Feature,
+                                    &bytes,
+                                );
+                                inspector.observe_frame(
+                                    ch.usage_page,
+                                    ch.usage,
+                                    ReportKind::Feature,
+                                    &bytes,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                channels.push(WatchedVendorChannel {
+                    channel: ch,
+                    listening: true,
+                    supported_features,
+                    next_feature_poll: Instant::now() + SCAN_FEATURE_POLL_INTERVAL,
+                    next_ping: Instant::now(),
+                });
+            }
+
+            if !channels.is_empty() {
+                watched_devices.push(WatchedUnknownDevice {
+                    device: dev.clone(),
+                    inspector,
+                    channels,
+                });
+            }
+        }
+
+        Self {
+            session_id,
+            deadline,
+            devices: watched_devices,
+            captured_frames,
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn tick(&mut self, hid: &mut Hid) {
+        let deadline = self.deadline;
+        if Instant::now() >= deadline {
+            return;
+        }
+
+        let total_listening: usize = self
+            .devices
+            .iter()
+            .map(|d| d.channels.iter().filter(|c| c.listening).count())
+            .sum();
+
+        for watched in &mut self.devices {
+            for ch in &mut watched.channels {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let path = ch.channel.path.as_c_str();
+                let now = Instant::now();
+
+                if now >= ch.next_ping {
+                    let _ = hid.write_keeping_handle(path, &SCAN_PING_PAYLOAD);
+                    ch.next_ping = Instant::now() + SCAN_PING_INTERVAL;
+                }
+
+                if now >= ch.next_feature_poll && !ch.supported_features.is_empty() {
+                    for &(report_id, len) in &ch.supported_features {
+                        if let Ok(bytes) =
+                            hid.get_feature_report_keeping_handle(path, report_id, len)
+                            && !bytes.is_empty()
+                        {
+                            self.captured_frames += 1;
+                            watched.inspector.observe_frame(
+                                ch.channel.usage_page,
+                                ch.channel.usage,
+                                ReportKind::Feature,
+                                &bytes,
+                            );
+                        }
+                    }
+                    ch.next_feature_poll = Instant::now() + SCAN_FEATURE_POLL_INTERVAL;
+                }
+            }
+        }
+
+        if total_listening == 0 {
+            return;
+        }
+
+        let slice_ms = (SCAN_READ_BUDGET_MS / total_listening as u64).clamp(5, 40) as i32;
+        for watched in &mut self.devices {
+            for ch in watched.channels.iter_mut().filter(|c| c.listening) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match hid.read(ch.channel.path.as_c_str(), slice_ms) {
+                    Ok(frame) => {
+                        if !frame.is_empty() {
+                            self.captured_frames += 1;
+                            watched.inspector.observe_frame(
+                                ch.channel.usage_page,
+                                ch.channel.usage,
+                                ReportKind::Input,
+                                &frame,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        ch.listening = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn export_byte_candidates(&self) -> Vec<ScanByteCandidate> {
+        let mut out = Vec::new();
+        for watched in &self.devices {
+            for cand in watched.inspector.candidates() {
+                out.push(ScanByteCandidate::from_inspector(&watched.device, &cand));
+            }
+        }
+        out.sort_by(|a, b| {
+            b.changed_from_baseline
+                .cmp(&a.changed_from_baseline)
+                .then_with(|| (b.percent >= 5).cmp(&(a.percent >= 5)))
+                .then_with(|| (b.report_kind == "input").cmp(&(a.report_kind == "input")))
+                .then_with(|| a.byte_offset.cmp(&b.byte_offset))
+                .then_with(|| a.vendor_id.cmp(&b.vendor_id))
+                .then_with(|| a.product_id.cmp(&b.product_id))
+        });
+        out
+    }
+}
+
+fn run_regular_hid_poll_cycle(
+    hid: &mut Hid,
+    registry: &DriverRegistry,
+    cache_store: &mut HidCacheStore,
+    cached_readings: &mut BTreeMap<String, CachedDeviceReading>,
+    reading_timestamps: &mut BTreeMap<String, u64>,
+    shared: &Arc<EngineSharedState>,
+    shutdown_flag: &AtomicBool,
+) -> Option<Vec<LogicalDevice>> {
+    let vendor_devices = hid.list_vendor_devices().ok()?;
+    let custom_rules = shared
+        .custom_profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_map();
+
+    for dev in &vendor_devices {
+        if shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        let key = hid_device_key(dev);
+        let custom_rule = custom_rules.get(&(dev.vendor_id, dev.product_id));
+        let is_builtin = registry.detect(dev).is_some();
+
+        if !is_builtin && custom_rule.is_none() {
+            cached_readings.remove(&key);
+            continue;
+        }
+
+        let ever_read = cached_readings
+            .get(&key)
+            .is_some_and(|c| c.last_reading.is_some());
+        let custom_profile = (!is_builtin).then(|| custom_rule.map(|r| &r.profile)).flatten();
+
+        if let Some((driver_id, outcome)) = registry.poll_device(hid, dev, custom_profile, ever_read)
+        {
+            cached_readings.entry(key.clone()).or_default().apply(outcome);
+            if let PollOutcome::Online(reading) = outcome {
+                let now_ms = unix_now_ms();
+                reading_timestamps.insert(key.clone(), now_ms / 1000);
+                let product_name = if driver_id == "generic" {
+                    custom_rule
+                        .map(|r| r.device_label.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| resolve_hid_display_name(dev, Some(driver_id)))
+                } else {
+                    resolve_hid_display_name(dev, Some(driver_id))
+                };
+                cache_store.record_reading(
+                    key,
+                    PersistedHidEntry {
+                        reading,
+                        vendor_id: dev.vendor_id,
+                        product_id: dev.product_id,
+                        product_name,
+                        driver_id: driver_id.to_string(),
+                        updated_at_ms: now_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    let now_unix = unix_now();
+    let snapshots = build_hid_snapshots_with_custom_rules(
+        &vendor_devices,
+        &cached_readings,
+        Some(reading_timestamps),
+        Some(&custom_rules),
+        now_unix,
+    );
+
+    if let Ok(mut guard) = shared.observed_vendor_devices.lock() {
+        *guard = vendor_devices.clone();
+    }
+    if let Ok(mut acc) = shared.accumulator.lock() {
+        acc.update_hid_devices(snapshots, now_unix);
+    }
+
+    Some(vendor_devices)
+}
+
 fn spawn_hid_poller(
-    poll_interval: Duration,
+    initial_poll_interval: Duration,
     cache_path: Option<PathBuf>,
     shared: Arc<EngineSharedState>,
 ) -> std::io::Result<HidPollerHandle> {
@@ -239,6 +603,9 @@ fn spawn_hid_poller(
             let mut reading_timestamps: BTreeMap<String, u64> = BTreeMap::new();
             cache_store.preload_into_cache(&mut cached_readings, &mut reading_timestamps);
             let registry = DriverRegistry::new();
+            let mut poll_interval = initial_poll_interval;
+            let mut active_scan: Option<ActiveHidScan> = None;
+            let mut next_regular_poll = Instant::now();
 
             loop {
                 if flag_for_thread.load(Ordering::SeqCst) {
@@ -249,71 +616,122 @@ fn spawn_hid_poller(
                     hid_backend = Hid::new().ok();
                 }
 
-                if let Some(hid) = hid_backend.as_mut()
-                    && let Ok(vendor_devices) = hid.list_vendor_devices()
-                {
-                    for dev in &vendor_devices {
-                        if flag_for_thread.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let key = hid_device_key(dev);
-                        let ever_read = cached_readings
-                            .get(&key)
-                            .is_some_and(|c| c.last_reading.is_some());
-                        if let Some((driver_id, outcome)) =
-                            registry.poll_device(hid, dev, None, ever_read)
-                        {
-                            cached_readings.entry(key.clone()).or_default().apply(outcome);
-                            if let PollOutcome::Online(reading) = outcome {
-                                let now_ms = unix_now_ms();
-                                reading_timestamps.insert(key.clone(), now_ms / 1000);
-                                let product_name = resolve_hid_display_name(dev, Some(driver_id));
-                                cache_store.record_reading(
-                                    key,
-                                    PersistedHidEntry {
-                                        reading,
-                                        vendor_id: dev.vendor_id,
-                                        product_id: dev.product_id,
-                                        product_name,
-                                        driver_id: driver_id.to_string(),
-                                        updated_at_ms: now_ms,
-                                    },
-                                );
-                            }
-                        }
+                if active_scan.is_none() && Instant::now() >= next_regular_poll {
+                    if let Some(hid) = hid_backend.as_mut() {
+                        let _ = run_regular_hid_poll_cycle(
+                            hid,
+                            &registry,
+                            &mut cache_store,
+                            &mut cached_readings,
+                            &mut reading_timestamps,
+                            &shared,
+                            &flag_for_thread,
+                        );
                     }
+                    next_regular_poll = Instant::now() + poll_interval;
+                }
 
-                    let now_unix = unix_now();
-                    let snapshots = build_hid_snapshots_with_timestamps(
-                        &vendor_devices,
-                        &cached_readings,
-                        Some(&reading_timestamps),
-                        now_unix,
-                    );
-
-                    if let Ok(mut guard) = shared.observed_vendor_devices.lock() {
-                        *guard = vendor_devices;
+                if let Some(scan) = active_scan.as_mut() {
+                    if let Some(hid) = hid_backend.as_mut() {
+                        scan.tick(hid);
                     }
-                    if let Ok(mut acc) = shared.accumulator.lock() {
-                        acc.update_hid_devices(snapshots, now_unix);
+                    let captured_frames = scan.captured_frames;
+                    let byte_candidates = scan.export_byte_candidates();
+                    let session_id = scan.session_id;
+                    let expired = scan.is_expired();
+
+                    if let Ok(mut sm) = shared.unknown_scan.lock() {
+                        sm.record_live_capture(session_id, captured_frames, byte_candidates);
+                    }
+                    if expired {
+                        active_scan = None;
+                        next_regular_poll = Instant::now();
                     }
                 }
 
-                match rx.recv_timeout(poll_interval) {
-                    Ok(HidCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(HidCommand::PollNow) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Drain any coalesced PollNow commands without losing a trailing Shutdown.
-                        while let Ok(cmd) = rx.try_recv() {
-                            if cmd == HidCommand::Shutdown {
-                                drop(hid_backend);
-                                return;
+                let wait_timeout = if active_scan.is_some() {
+                    Duration::from_millis(20)
+                } else {
+                    next_regular_poll.saturating_duration_since(Instant::now())
+                };
+
+                let first_cmd = match rx.recv_timeout(wait_timeout) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+
+                let mut pending = Vec::new();
+                if let Some(cmd) = first_cmd {
+                    pending.push(cmd);
+                }
+                while let Ok(cmd) = rx.try_recv() {
+                    pending.push(cmd);
+                }
+
+                let mut should_exit = false;
+                for cmd in pending {
+                    match cmd {
+                        HidCommand::Shutdown => {
+                            should_exit = true;
+                            break;
+                        }
+                        HidCommand::PollNow | HidCommand::ReloadCustomProfiles => {
+                            next_regular_poll = Instant::now();
+                        }
+                        HidCommand::SetPollInterval(new_interval) => {
+                            poll_interval = new_interval;
+                            next_regular_poll = Instant::now();
+                        }
+                        HidCommand::StopScan => {
+                            active_scan = None;
+                        }
+                        HidCommand::StartScan {
+                            session_id,
+                            duration,
+                            filter_vendor_id,
+                            filter_product_id,
+                        } => {
+                            if hid_backend.is_none() {
+                                hid_backend = Hid::new().ok();
+                            }
+                            if let Some(hid) = hid_backend.as_mut() {
+                                let vendor_devices =
+                                    hid.list_vendor_devices().unwrap_or_default();
+                                if let Ok(mut guard) = shared.observed_vendor_devices.lock() {
+                                    *guard = vendor_devices.clone();
+                                }
+                                let scan = ActiveHidScan::start(
+                                    hid,
+                                    &vendor_devices,
+                                    &registry,
+                                    session_id,
+                                    duration,
+                                    filter_vendor_id,
+                                    filter_product_id,
+                                );
+                                let captured_frames = scan.captured_frames;
+                                let byte_candidates = scan.export_byte_candidates();
+                                if let Ok(mut sm) = shared.unknown_scan.lock() {
+                                    sm.record_live_capture(
+                                        session_id,
+                                        captured_frames,
+                                        byte_candidates,
+                                    );
+                                }
+                                active_scan = Some(scan);
                             }
                         }
                     }
+                }
+
+                if should_exit {
+                    break;
                 }
             }
 
             // Explicit thread-local teardown before thread exit.
+            drop(active_scan);
             cached_readings.clear();
             drop(hid_backend);
         })?;
@@ -344,6 +762,24 @@ pub fn build_hid_snapshots_with_timestamps(
     reading_timestamps: Option<&BTreeMap<String, u64>>,
     now_unix: u64,
 ) -> Vec<UnifiedDeviceSnapshot> {
+    build_hid_snapshots_with_custom_rules(
+        vendor_devices,
+        cached_readings,
+        reading_timestamps,
+        None,
+        now_unix,
+    )
+}
+
+/// Variant of [`build_hid_snapshots_with_timestamps`] that also consults bound
+/// [`CustomProfileRule`] labels for `hub_core::generic` devices.
+pub fn build_hid_snapshots_with_custom_rules(
+    vendor_devices: &[LogicalDevice],
+    cached_readings: &BTreeMap<String, CachedDeviceReading>,
+    reading_timestamps: Option<&BTreeMap<String, u64>>,
+    custom_rules: Option<&BTreeMap<(u16, u16), CustomProfileRule>>,
+    now_unix: u64,
+) -> Vec<UnifiedDeviceSnapshot> {
     let mut wired_dongle_keys: Vec<(u16, u16)> = Vec::new();
     for dev in vendor_devices {
         if let Some(dongle_pid) = matching_dongle_pid(dev.vendor_id, dev.product_id) {
@@ -372,7 +808,16 @@ pub fn build_hid_snapshots_with_timestamps(
         let matched_driver = source_driver
             .strip_prefix("hub_core::")
             .filter(|d| *d != "generic");
-        let display_name = resolve_hid_display_name(dev, matched_driver);
+        let display_name = if matched_driver.is_none() {
+            custom_rules
+                .and_then(|map| map.get(&(dev.vendor_id, dev.product_id)))
+                .map(|r| r.device_label.trim())
+                .filter(|label| !label.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| resolve_hid_display_name(dev, None))
+        } else {
+            resolve_hid_display_name(dev, matched_driver)
+        };
 
         match cached.last_reading {
             Some(reading) => {
@@ -552,15 +997,15 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
             .host_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "macOS-Host".to_string());
-        let hid_poll_interval = Duration::from_secs(
-            cfg.hid_poll_interval_sec
-                .unwrap_or(HID_DEFAULT_POLL_INTERVAL_SECS)
-                .clamp(5, 300),
-        );
+        let hid_poll_sec = cfg
+            .hid_poll_interval_sec
+            .unwrap_or(HID_DEFAULT_POLL_INTERVAL_SECS)
+            .clamp(HID_MIN_POLL_INTERVAL_SECS, HID_MAX_POLL_INTERVAL_SECS);
+        let hid_poll_interval = Duration::from_secs(hid_poll_sec);
         let idevice_poll_interval = Duration::from_secs(
             cfg.idevice_poll_interval_sec
                 .unwrap_or(IDEVICE_DEFAULT_POLL_INTERVAL_SECS)
-                .clamp(15, 600),
+                .clamp(15, 3600),
         );
         let start_workers = cfg.start_workers.unwrap_or(true);
         let cache_path = cfg
@@ -568,12 +1013,21 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let custom_profiles_path = cfg
+            .custom_profiles_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let custom_profiles = CustomProfilesStore::load(custom_profiles_path);
 
         let shared = Arc::new(EngineSharedState {
             accumulator: Mutex::new(SnapshotAccumulator::new(host_name, unix_now())),
             debounce: Mutex::new(RefreshDebounceGate::default()),
             unknown_scan: Mutex::new(UnknownScanStateMachine::new()),
             observed_vendor_devices: Mutex::new(Vec::new()),
+            custom_profiles: Mutex::new(custom_profiles),
+            poll_interval_sec: AtomicU64::new(hid_poll_sec),
         });
 
         let hid_worker = if start_workers {
@@ -678,10 +1132,15 @@ pub unsafe extern "C" fn ob_engine_trigger_refresh(
     }));
 }
 
-/// Advances or inspects the 30-second unknown 2.4GHz HID scanner state machine.
+/// Advances or inspects the 30-second unknown 2.4GHz HID scanner state machine, manages custom
+/// `Generic` HID rules (`custom-profiles.v1.json`), and updates dynamic polling intervals.
 ///
-/// Accepts optional JSON commands such as `{"action":"start"}`, `{"action":"poll"}`,
-/// `{"action":"stop"}`, `{"action":"reset"}`, or `NULL` for a status query.
+/// Accepts optional JSON commands:
+/// - `{"action":"start"|"poll"|"step"|"status"|"stop"|"cancel"|"reset"}` (or `NULL` for status)
+/// - `{"action":"bind_rule","vendorId":...,"productId":...,"deviceLabel":...,"profile":{...}}`
+/// - `{"action":"remove_rule","ruleId":"hid:..."}` or `{"action":"remove_rule","vendorId":...,"productId":...}`
+/// - `{"action":"list_rules"}`
+/// - `{"action":"set_poll_interval","intervalSec":30}`
 ///
 /// # Safety
 /// `engine` must either be `NULL` or a live pointer returned by [`ob_engine_create`];
@@ -705,25 +1164,227 @@ pub unsafe extern "C" fn ob_engine_unknown_scan_step_json(
             Some(unsafe { CStr::from_ptr(action_json) }.to_string_lossy())
         };
 
-        let observed = eng
-            .shared
-            .observed_vendor_devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let now = unix_now();
+        let command = match UnknownScanStateMachine::parse_command(raw_action.as_deref()) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                let rules = eng
+                    .shared
+                    .custom_profiles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list_rules();
+                let resp = eng
+                    .shared
+                    .unknown_scan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .error_response(err, rules);
+                let json = serde_json::to_string(&resp)
+                    .unwrap_or_else(|_| r#"{"status":"error","candidates":[]}"#.to_string());
+                return into_c_string_ptr(json);
+            }
+        };
 
-        let response = eng
-            .shared
-            .unknown_scan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step_json(raw_action.as_deref(), &observed, unix_now());
+        let verb = command.action.trim().to_ascii_lowercase();
+        let response = match verb.as_str() {
+            "bind_rule" => {
+                let (vendor_id, product_id, profile) =
+                    match (command.vendor_id, command.product_id, command.profile) {
+                        (Some(vid), Some(pid), Some(prof)) => (vid, pid, prof),
+                        _ => {
+                            let rules = eng
+                                .shared
+                                .custom_profiles
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .list_rules();
+                            let resp = eng
+                                .shared
+                                .unknown_scan
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .error_response(
+                                    "bind_rule requires vendorId, productId, and profile"
+                                        .to_string(),
+                                    rules,
+                                );
+                            let json = serde_json::to_string(&resp).unwrap_or_else(|_| {
+                                r#"{"status":"error","candidates":[]}"#.to_string()
+                            });
+                            return into_c_string_ptr(json);
+                        }
+                    };
 
-        if response.status == unknown_scan::UnknownScanStatus::Scanning
-            && let Some(hid) = eng.hid_worker.as_ref()
-        {
-            hid.trigger_refresh();
-        }
+                let label = command.device_label.unwrap_or_default();
+                let upsert_res = {
+                    let mut store = eng
+                        .shared
+                        .custom_profiles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let res = store.upsert_rule(vendor_id, product_id, label, profile, now);
+                    let rules = store.list_rules();
+                    (res, rules)
+                };
+
+                match upsert_res {
+                    (Ok(_), rules) => {
+                        if let Some(hid) = eng.hid_worker.as_ref() {
+                            hid.reload_custom_profiles();
+                        }
+                        eng.shared
+                            .unknown_scan
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .snapshot_with_extras(now, rules, None)
+                    }
+                    (Err(err), rules) => eng
+                        .shared
+                        .unknown_scan
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .error_response(err, rules),
+                }
+            }
+            "remove_rule" => {
+                let remove_res = {
+                    let mut store = eng
+                        .shared
+                        .custom_profiles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let res = store.remove_rule(
+                        command.rule_id.as_deref(),
+                        command.vendor_id,
+                        command.product_id,
+                    );
+                    let rules = store.list_rules();
+                    (res, rules)
+                };
+
+                match remove_res {
+                    (Ok(_), rules) => {
+                        if let Some(hid) = eng.hid_worker.as_ref() {
+                            hid.reload_custom_profiles();
+                        }
+                        eng.shared
+                            .unknown_scan
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .snapshot_with_extras(now, rules, None)
+                    }
+                    (Err(err), rules) => eng
+                        .shared
+                        .unknown_scan
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .error_response(err, rules),
+                }
+            }
+            "list_rules" => {
+                let rules = eng
+                    .shared
+                    .custom_profiles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list_rules();
+                let current_interval = eng.shared.poll_interval_sec.load(Ordering::Relaxed);
+                eng.shared
+                    .unknown_scan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_with_extras(now, rules, Some(current_interval))
+            }
+            "set_poll_interval" => {
+                let rules = eng
+                    .shared
+                    .custom_profiles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list_rules();
+                match command.interval_sec {
+                    Some(raw_secs) => {
+                        let clamped =
+                            raw_secs.clamp(HID_MIN_POLL_INTERVAL_SECS, HID_MAX_POLL_INTERVAL_SECS);
+                        eng.shared
+                            .poll_interval_sec
+                            .store(clamped, Ordering::Relaxed);
+                        if let Some(hid) = eng.hid_worker.as_ref() {
+                            hid.set_poll_interval(Duration::from_secs(clamped));
+                        }
+                        if let Some(idevice) = eng.idevice_worker.as_ref() {
+                            idevice.set_poll_interval(Duration::from_secs(clamped));
+                        }
+                        eng.shared
+                            .unknown_scan
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .snapshot_with_extras(now, rules, Some(clamped))
+                    }
+                    None => eng
+                        .shared
+                        .unknown_scan
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .error_response(
+                            "set_poll_interval requires intervalSec".to_string(),
+                            rules,
+                        ),
+                }
+            }
+            _ => {
+                let observed = eng
+                    .shared
+                    .observed_vendor_devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let rules = eng
+                    .shared
+                    .custom_profiles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list_rules();
+
+                let (mut resp, active_session) = {
+                    let mut sm = eng
+                        .shared
+                        .unknown_scan
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let resp = sm.step_command(&command, &observed, now);
+                    let active = sm.active_session_info();
+                    (resp, active)
+                };
+                resp.custom_rules = rules;
+
+                if let Some(hid) = eng.hid_worker.as_ref() {
+                    match verb.as_str() {
+                        "start" => {
+                            if let Some(info) = active_session {
+                                hid.start_scan(
+                                    info.session_id,
+                                    Duration::from_secs(info.duration_sec),
+                                    info.filter_vendor_id,
+                                    info.filter_product_id,
+                                );
+                            }
+                        }
+                        "stop" | "cancel" | "reset" => {
+                            hid.stop_scan();
+                        }
+                        _ => {
+                            if resp.status == UnknownScanStatus::Completed {
+                                hid.stop_scan();
+                            }
+                        }
+                    }
+                }
+
+                resp
+            }
+        };
 
         let json = serde_json::to_string(&response)
             .unwrap_or_else(|_| r#"{"status":"error","candidates":[]}"#.to_string());
@@ -768,7 +1429,7 @@ pub unsafe extern "C" fn ob_engine_destroy(engine: *mut OmniBatteryEngine) {
 
 #[cfg(test)]
 mod tests {
-    use hub_core_fork::device::{group_vendor_only, RawCollectionInfo};
+    use hub_core_fork::device::{group_vendor_only, Profile, RawCollectionInfo};
     use hub_core_fork::poller::PollOutcome;
     use hub_core_fork::Reading;
     use snapshot::UnifiedSnapshot;
@@ -904,6 +1565,140 @@ mod tests {
             assert!(ob_engine_unknown_scan_step_json(ptr::null(), ptr::null()).is_null());
             ob_engine_destroy(eng);
         }
+    }
+
+    #[test]
+    fn ffi_bind_list_remove_custom_rule_and_set_poll_interval_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnibattery-ffi-custom-rules-test-{}",
+            std::process::id()
+        ));
+        let profiles_path = dir.join("custom-profiles.v1.json");
+        let cfg_str = format!(
+            r#"{{"hostName":"Mac-mini-M4","startWorkers":false,"customProfilesPath":"{}"}}"#,
+            profiles_path.display()
+        );
+        let cfg = CString::new(cfg_str).unwrap();
+
+        unsafe {
+            // Session 1: bind a valid vendor-page rule, reject a <0xFF00 rule, and update poll interval.
+            let eng = ob_engine_create(cfg.as_ptr());
+            assert!(!eng.is_null());
+
+            let bad_rule_cmd = CString::new(
+                r#"{"action":"bind_rule","vendorId":6700,"productId":32767,"deviceLabel":"Bad","profile":{"usagePage":1,"usage":6,"reportKind":"input","reportId":4,"readLength":4,"trigger":null,"byteOffset":2,"scaleMin":0,"scaleMax":100}}"#,
+            )
+            .unwrap();
+            let bad_ptr = ob_engine_unknown_scan_step_json(eng, bad_rule_cmd.as_ptr());
+            let bad_resp: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(bad_ptr).to_string_lossy()).unwrap();
+            assert_eq!(bad_resp.status, UnknownScanStatus::Error);
+            assert!(bad_resp.error.unwrap().contains("0xFF00"));
+            ob_string_free(bad_ptr);
+
+            let bind_cmd = CString::new(
+                r#"{"action":"bind_rule","vendorId":6700,"productId":32767,"deviceLabel":"Custom 2.4G Keyboard","profile":{"usagePage":65281,"usage":1,"reportKind":"input","reportId":4,"readLength":4,"trigger":[0,0,0,0],"byteOffset":2,"scaleMin":0,"scaleMax":100}}"#,
+            )
+            .unwrap();
+            let bind_ptr = ob_engine_unknown_scan_step_json(eng, bind_cmd.as_ptr());
+            let bind_resp: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(bind_ptr).to_string_lossy()).unwrap();
+            assert_ne!(bind_resp.status, UnknownScanStatus::Error);
+            assert_eq!(bind_resp.custom_rules.len(), 1);
+            assert_eq!(bind_resp.custom_rules[0].id, "hid:1a2c:7fff");
+            assert_eq!(bind_resp.custom_rules[0].device_label, "Custom 2.4G Keyboard");
+            ob_string_free(bind_ptr);
+
+            let poll_cmd = CString::new(r#"{"action":"set_poll_interval","intervalSec":45}"#).unwrap();
+            let poll_ptr = ob_engine_unknown_scan_step_json(eng, poll_cmd.as_ptr());
+            let poll_resp: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(poll_ptr).to_string_lossy()).unwrap();
+            assert_eq!(poll_resp.poll_interval_sec, Some(45));
+            ob_string_free(poll_ptr);
+
+            ob_engine_destroy(eng);
+
+            // Session 2: reload from custom-profiles.v1.json, list, then remove.
+            let eng2 = ob_engine_create(cfg.as_ptr());
+            assert!(!eng2.is_null());
+
+            let list_cmd = CString::new(r#"{"action":"list_rules"}"#).unwrap();
+            let list_ptr = ob_engine_unknown_scan_step_json(eng2, list_cmd.as_ptr());
+            let listed: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(list_ptr).to_string_lossy()).unwrap();
+            assert_eq!(listed.custom_rules.len(), 1);
+            assert_eq!(listed.custom_rules[0].profile.byte_offset, 2);
+            ob_string_free(list_ptr);
+
+            let rm_cmd = CString::new(r#"{"action":"remove_rule","ruleId":"hid:1a2c:7fff"}"#).unwrap();
+            let rm_ptr = ob_engine_unknown_scan_step_json(eng2, rm_cmd.as_ptr());
+            let removed: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(rm_ptr).to_string_lossy()).unwrap();
+            assert!(removed.custom_rules.is_empty());
+            ob_string_free(rm_ptr);
+
+            ob_engine_destroy(eng2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_generic_rule_populates_generic_snapshot_label_and_driver() {
+        let devices = group_vendor_only(vec![RawCollectionInfo {
+            path: CString::new("custom-ff01").unwrap(),
+            vendor_id: 0x1A2C,
+            product_id: 0x7FFF,
+            serial: String::new(),
+            product: String::new(),
+            manufacturer: String::new(),
+            usage_page: 0xFF01,
+            usage: 0x0001,
+            interface: 2,
+        }]);
+
+        let mut cached = BTreeMap::new();
+        let mut entry = CachedDeviceReading::default();
+        entry.apply(PollOutcome::Online(Reading::level(75)));
+        cached.insert("hid:1a2c:7fff".to_string(), entry);
+
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            (0x1A2C, 0x7FFF),
+            CustomProfileRule {
+                id: "hid:1a2c:7fff".to_string(),
+                vendor_id: 0x1A2C,
+                product_id: 0x7FFF,
+                vendor_hex: "0x1A2C".to_string(),
+                product_hex: "0x7FFF".to_string(),
+                device_label: "My 2.4G Keyboard".to_string(),
+                profile: Profile {
+                    usage_page: 0xFF01,
+                    usage: Some(0x0001),
+                    report_kind: "input".to_string(),
+                    report_id: 0x04,
+                    read_length: 4,
+                    trigger: None,
+                    byte_offset: 2,
+                    scale_min: 0.0,
+                    scale_max: 100.0,
+                },
+                saved_at_unix: 1_797_850_000,
+            },
+        );
+
+        let snapshots = build_hid_snapshots_with_custom_rules(
+            &devices,
+            &cached,
+            None,
+            Some(&rules),
+            1_797_850_100,
+        );
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].display_name, "My 2.4G Keyboard");
+        assert_eq!(snapshots[0].source_driver, "hub_core::generic");
+        assert_eq!(snapshots[0].capacity_pct, 75);
+        assert!(snapshots[0].has_known_reading);
     }
 
     #[test]

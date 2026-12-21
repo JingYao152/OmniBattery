@@ -5,10 +5,11 @@ import Observation
 /// `@MainActor` reactive state coordinator merging battery snapshots from the Rust C-FFI core
 /// (`RustCoreBridge`), internal `MacPowerCollector`, zero-TCC `SystemBTCollector`, opt-in
 /// `ContinuityBLECollector`, and opt-in `HeadsetCLIBridge`, then persisting throttled snapshots
-/// to `AppGroupStore` for `WidgetKit`.
+/// to `AppGroupStore` for `WidgetKit` and evaluating native macOS battery alert notifications.
 ///
-/// Manages configurable background periodic polling, pauses all timers/BLE scanning during macOS
-/// sleep (`NSWorkspace.willSleepNotification`), and triggers an immediate full refresh on wake
+/// Manages configurable background periodic polling (synchronized to both Swift coroutines and
+/// Rust background workers), pauses all timers/BLE scanning during macOS sleep
+/// (`NSWorkspace.willSleepNotification`), and triggers an immediate full refresh on wake
 /// (`NSWorkspace.didWakeNotification`).
 @MainActor
 @Observable
@@ -28,8 +29,14 @@ public final class BatteryDashboardStore {
     public private(set) var macBatteryDiagnostics: MacBatteryDiagnostics?
     /// Indicates whether the host Mac is currently asleep (polling paused).
     public private(set) var isSystemSleeping: Bool = false
-    /// Active background polling interval in seconds synchronized from `UserDefaults`.
+    /// Active background polling interval in seconds synchronized across Swift and Rust workers.
     public private(set) var pollIntervalSeconds: Int = BatteryDashboardStore.defaultPollIntervalSec
+    /// Latest polling interval acknowledged by the Rust background engine via `set_poll_interval`.
+    public private(set) var rustAppliedPollIntervalSeconds: Int?
+    /// Latest status payload returned by the Rust 30-second unknown 2.4GHz HID scanner.
+    public private(set) var unknownScanResponse: UnknownScanStepResponse?
+    /// Currently persisted custom `Generic` HID rules loaded from `custom-profiles.v1.json`.
+    public private(set) var customHIDRules: [CustomHIDRule] = []
 
     /// Enables the Apple HIG visual showcase dataset when previewing UI without live peripherals.
     public var useShowcasePreview: Bool = false {
@@ -38,29 +45,55 @@ public final class BatteryDashboardStore {
         }
     }
 
-    private let rustBridge = RustCoreBridge()
+    private let rustBridge: RustCoreBridge
+    private let alertNotifier: BatteryAlertNotifier
     private let macPowerCollector = MacPowerCollector()
     private let systemBTCollector = SystemBTCollector()
     private let continuityBLECollector = ContinuityBLECollector()
     private let headsetCLIBridge = HeadsetCLIBridge()
     private let defaults: UserDefaults
+    private let backgroundTasksEnabled: Bool
 
     private var appliedEnableL1BLE: Bool = false
     private var appliedEnableHeadsetCLI: Bool = false
     private var pendingRefreshUserInitiated: Bool?
     private var lastRefreshDate: Date = .distantPast
+    private var lastSyncedRustPollIntervalSec: Int?
     private let lifecycleBag = LifecycleObserverBag()
 
     /// Initializes the store, subscribes to `NSWorkspace` sleep/wake and `UserDefaults` preference
-    /// updates, starts passive IOKit power-change listening, and launches the background polling loop.
+    /// updates, starts passive IOKit power-change listening, synchronizes initial polling cadence
+    /// to Rust, and launches the background polling loop.
     ///
-    /// - Parameter defaults: `UserDefaults` backing user preferences (`pollIntervalSec`,
-    ///   `enableL1ContinuityBLE`, `enableExternalHeadsetCLI`). Defaults to `.standard`.
-    public init(defaults: UserDefaults = .standard) {
+    /// - Parameters:
+    ///   - defaults: `UserDefaults` backing user preferences (`pollIntervalSec`,
+    ///     `enableL1ContinuityBLE`, `enableExternalHeadsetCLI`). Defaults to `.standard`.
+    ///   - rustBridge: Native Rust C-FFI bridge (injectable for deterministic offline unit tests).
+    ///   - alertNotifier: Native macOS hysteresis alert engine (defaults to a fresh instance bound
+    ///     to `defaults`).
+    ///   - startBackgroundTasks: Set to `false` in unit tests to skip spawning live hardware
+    ///     refresh loops and workspace observers.
+    public init(
+        defaults: UserDefaults = .standard,
+        rustBridge: RustCoreBridge = RustCoreBridge(),
+        alertNotifier: BatteryAlertNotifier? = nil,
+        startBackgroundTasks: Bool = true
+    ) {
         self.defaults = defaults
+        self.backgroundTasksEnabled = startBackgroundTasks
+        self.rustBridge = rustBridge
+        self.alertNotifier = alertNotifier ?? BatteryAlertNotifier(defaults: defaults)
         self.pollIntervalSeconds = Self.readClampedPollInterval(from: defaults)
         self.appliedEnableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
         self.appliedEnableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
+
+        self.customHIDRules = rustBridge.listCustomHIDRules()
+        if let applied = rustBridge.setPollInterval(seconds: self.pollIntervalSeconds) {
+            self.rustAppliedPollIntervalSeconds = applied
+            self.lastSyncedRustPollIntervalSec = applied
+        }
+
+        guard startBackgroundTasks else { return }
 
         registerWorkspaceSleepWakeObservers()
         registerPreferenceObserver()
@@ -79,8 +112,8 @@ public final class BatteryDashboardStore {
     }
 
     /// Executes an immediate collection pass across all enabled local channels, deduplicates
-    /// cross-channel records for the same physical device, and atomically updates the shared
-    /// App Group JSON snapshot if widget throttle rules permit.
+    /// cross-channel records for the same physical device, evaluates battery alert notifications,
+    /// and atomically updates the shared App Group JSON snapshot if widget throttle rules permit.
     ///
     /// If another refresh pass is already in flight, coalesces at most one pending follow-up pass
     /// (preserving `userInitiated: true` if either request was user-initiated) so system wake,
@@ -231,17 +264,160 @@ public final class BatteryDashboardStore {
         )
     }
 
-    /// Updates the periodic polling interval (clamped to `15...3600` seconds) and reschedules
-    /// the background polling coroutine when the Mac is awake.
+    /// Updates the periodic polling interval (clamped to `15...3600` seconds), pushes the new
+    /// cadence down to `RustCoreBridge` (`hid-poller` and `idevice-worker`), and reschedules the
+    /// Swift background polling coroutine when the Mac is awake.
     ///
     /// - Parameter seconds: Desired polling cadence in seconds.
     public func updatePollInterval(seconds: Int) {
         let clamped = Self.clampPollInterval(seconds)
-        guard clamped != pollIntervalSeconds else { return }
+        let swiftChanged = clamped != pollIntervalSeconds
         pollIntervalSeconds = clamped
-        if !isSystemSleeping {
+
+        if lastSyncedRustPollIntervalSec != clamped {
+            if let applied = rustBridge.setPollInterval(seconds: clamped) {
+                rustAppliedPollIntervalSeconds = applied
+                lastSyncedRustPollIntervalSec = applied
+            }
+        }
+
+        if swiftChanged && !isSystemSleeping {
             restartPollingLoop()
         }
+    }
+
+    // MARK: - Unknown 2.4GHz HID Scanner & Custom Generic Rule Controls
+
+    /// Starts a live 30-second Vendor-Defined (`>= 0xFF00`) unknown 2.4GHz receiver scan via Rust.
+    ///
+    /// - Parameters:
+    ///   - durationSec: Countdown duration in seconds (clamped `5...120`, default `30`).
+    ///   - vendorID: Optional USB Vendor ID filter.
+    ///   - productID: Optional USB Product ID filter.
+    /// - Returns: Latest `UnknownScanStepResponse` from the Rust engine.
+    @discardableResult
+    public func startUnknownScan(
+        durationSec: Int = 30,
+        vendorID: UInt16? = nil,
+        productID: UInt16? = nil
+    ) -> UnknownScanStepResponse? {
+        let resp = rustBridge.startUnknownScan(
+            durationSec: durationSec,
+            vendorID: vendorID,
+            productID: productID
+        )
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Polls live captured frame counts and `UnknownDeviceInspector` byte candidates from Rust.
+    ///
+    /// - Returns: Latest `UnknownScanStepResponse` from the Rust engine.
+    @discardableResult
+    public func pollUnknownScan() -> UnknownScanStepResponse? {
+        let resp = rustBridge.pollUnknownScan()
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Stops an active unknown-device scan early while retaining captured candidates.
+    ///
+    /// - Returns: Updated `UnknownScanStepResponse`.
+    @discardableResult
+    public func stopUnknownScan() -> UnknownScanStepResponse? {
+        let resp = rustBridge.stopUnknownScan()
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Resets the unknown-device scanner back to `.idle` and clears captured candidates.
+    ///
+    /// - Returns: Updated `UnknownScanStepResponse`.
+    @discardableResult
+    public func resetUnknownScan() -> UnknownScanStepResponse? {
+        let resp = rustBridge.resetUnknownScan()
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Binds a custom `Generic` HID profile rule for `(vendorID, productID)`, atomically persists
+    /// `custom-profiles.v1.json`, and updates `customHIDRules`.
+    ///
+    /// - Parameters:
+    ///   - vendorID: USB Vendor ID of the receiver.
+    ///   - productID: USB Product ID of the receiver.
+    ///   - deviceLabel: Human-readable display label.
+    ///   - profile: Calibrated `CustomHIDProfile` targeting `usagePage >= 0xFF00`.
+    /// - Returns: Updated `UnknownScanStepResponse`.
+    @discardableResult
+    public func bindCustomHIDRule(
+        vendorID: UInt16,
+        productID: UInt16,
+        deviceLabel: String,
+        profile: CustomHIDProfile
+    ) -> UnknownScanStepResponse? {
+        let resp = rustBridge.bindCustomHIDRule(
+            vendorID: vendorID,
+            productID: productID,
+            deviceLabel: deviceLabel,
+            profile: profile
+        )
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Binds a discovered `UnknownScanByteCandidate` directly as a persistent `Generic` HID rule.
+    ///
+    /// - Parameters:
+    ///   - candidate: Byte candidate returned by `pollUnknownScan()`.
+    ///   - deviceLabel: Optional custom display name (defaults to `candidate.productName`).
+    /// - Returns: Updated `UnknownScanStepResponse`.
+    @discardableResult
+    public func bindCustomHIDCandidate(
+        _ candidate: UnknownScanByteCandidate,
+        deviceLabel: String? = nil
+    ) -> UnknownScanStepResponse? {
+        let resp = rustBridge.bindCustomHIDCandidate(candidate, deviceLabel: deviceLabel)
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Removes a persisted custom `Generic` HID rule by canonical `ruleID` or `(vendorID, productID)`.
+    ///
+    /// - Parameters:
+    ///   - ruleID: Optional canonical rule identifier (e.g. `"hid:1a2c:7fff"`).
+    ///   - vendorID: Optional USB Vendor ID.
+    ///   - productID: Optional USB Product ID.
+    /// - Returns: Updated `UnknownScanStepResponse`.
+    @discardableResult
+    public func removeCustomHIDRule(
+        ruleID: String? = nil,
+        vendorID: UInt16? = nil,
+        productID: UInt16? = nil
+    ) -> UnknownScanStepResponse? {
+        let resp = rustBridge.removeCustomHIDRule(
+            ruleID: ruleID,
+            vendorID: vendorID,
+            productID: productID
+        )
+        applyScanResponse(resp)
+        return resp
+    }
+
+    /// Reloads the list of persisted custom `Generic` HID rules from the Rust engine.
+    ///
+    /// - Returns: Updated array of `CustomHIDRule` entries.
+    @discardableResult
+    public func reloadCustomHIDRules() -> [CustomHIDRule] {
+        let rules = rustBridge.listCustomHIDRules()
+        customHIDRules = rules
+        return rules
+    }
+
+    private func applyScanResponse(_ response: UnknownScanStepResponse?) {
+        guard let response else { return }
+        unknownScanResponse = response
+        customHIDRules = response.customRules
     }
 
     // MARK: - Multi-Channel Deduplication & Merging
@@ -536,7 +712,7 @@ public final class BatteryDashboardStore {
     }
 
     private func restartPollingLoop() {
-        guard !isSystemSleeping else {
+        guard backgroundTasksEnabled, !isSystemSleeping else {
             lifecycleBag.cancelPollingTask()
             return
         }
@@ -561,6 +737,7 @@ public final class BatteryDashboardStore {
     private func commit(next: UnifiedSnapshot) {
         let previous = self.snapshot
         self.snapshot = next
+        alertNotifier.evaluate(snapshot: next, isShowcasePreview: useShowcasePreview)
         try? AppGroupStore.writeSnapshotAtomically(next, previous: previous)
     }
 
