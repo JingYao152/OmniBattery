@@ -115,6 +115,7 @@ swiftc \
   -framework WidgetKit \
   "${ROOT_DIR}/macos/Shared/UnifiedBatteryModels.swift" \
   "${ROOT_DIR}/macos/Shared/AppGroupStore.swift" \
+  "${ROOT_DIR}/macos/Shared/DesignSystem/OmniL10n.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/AppleDesignTokens.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/DevicePresentationPreferences.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Bridge/RustCoreBridge.swift" \

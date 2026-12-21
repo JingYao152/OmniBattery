@@ -130,7 +130,8 @@ struct MenuBarPopoverView: View {
             UnknownDeviceScanSheet(
                 preferences: preferences,
                 l10n: l10n,
-                isShowcasePreview: store.useShowcasePreview
+                isShowcasePreview: store.useShowcasePreview,
+                driver: makeUnknownScanDriver()
             )
         }
         .sheet(item: $renamingDevice) { device in
@@ -691,6 +692,156 @@ struct MenuBarPopoverView: View {
             devices: store.snapshot.devices,
             preferences: preferences
         )
+    }
+
+    private func makeUnknownScanDriver() -> UnknownScanDriver {
+        UnknownScanDriver(
+            startScan: {
+                Self.mapScanResponse(store.startUnknownScan(durationSec: 30))
+            },
+            pollScan: {
+                Self.mapScanResponse(store.pollUnknownScan())
+            },
+            stopScan: {
+                _ = store.stopUnknownScan()
+            },
+            bindRule: { candidate in
+                guard let (vid, pid) = Self.parseVidPidHex(candidate.vidPidHex),
+                      let usagePage = Self.parseHexUInt16(candidate.usagePageHex),
+                      let reportId = Self.parseHexUInt8(candidate.reportIdHex)
+                else {
+                    return false
+                }
+                let usageVal = candidate.usageHex.flatMap(Self.parseHexUInt16)
+                let kindRaw = (candidate.reportKind ?? "input").lowercased()
+                let isInput = kindRaw != "feature"
+                let readLen = candidate.readLength ?? max(candidate.frameBytes.count, candidate.byteOffset + 1)
+                let profile = CustomHIDProfile(
+                    usagePage: usagePage,
+                    usage: (usageVal == 0) ? nil : usageVal,
+                    reportKind: isInput ? "input" : "feature",
+                    reportId: reportId,
+                    readLength: readLen,
+                    trigger: isInput ? Array(repeating: 0, count: 17) : nil,
+                    byteOffset: candidate.byteOffset
+                )
+                let resp = store.bindCustomHIDRule(
+                    vendorID: vid,
+                    productID: pid,
+                    deviceLabel: candidate.deviceLabel,
+                    profile: profile
+                )
+                let ok = (resp != nil && resp?.status != .error)
+                if ok {
+                    await store.refreshNow(userInitiated: false)
+                }
+                return ok
+            },
+            removeRule: { boundRule in
+                guard let (vid, pid) = Self.parseVidPidHex(boundRule.vidPidHex) else {
+                    return false
+                }
+                let resp = store.removeCustomHIDRule(vendorID: vid, productID: pid)
+                let ok = (resp != nil && resp?.status != .error)
+                if ok {
+                    await store.refreshNow(userInitiated: false)
+                }
+                return ok
+            }
+        )
+    }
+
+    private static func mapScanResponse(_ response: UnknownScanStepResponse?) -> UnknownScanPollResult {
+        guard let response else {
+            return UnknownScanPollResult(
+                isActive: false,
+                capturedFrameCount: 0,
+                candidates: [],
+                statusMessage: nil
+            )
+        }
+        let mapped: [CandidateBatteryByte] = response.byteCandidates.map { item in
+            let bytes = parseSampleHexBytes(item.sampleHex)
+            let confidence = item.changedFromBaseline
+                ? min(0.98, 0.88 + Double(min(item.observationCount, 5)) * 0.02)
+                : min(0.84, 0.68 + Double(min(item.observationCount, 5)) * 0.03)
+            return CandidateBatteryByte(
+                id: item.id,
+                deviceLabel: item.productName,
+                vidPidHex: "\(item.vendorHex):\(item.productHex)",
+                usagePageHex: String(format: "0x%04X", item.usagePage),
+                usageHex: item.usage == 0 ? nil : String(format: "0x%04X", item.usage),
+                reportIdHex: String(format: "0x%02X", item.reportId),
+                reportKind: item.reportKind,
+                readLength: item.readLength,
+                byteOffset: item.byteOffset,
+                interpretedPct: item.percent,
+                voltageMv: nil,
+                confidence: confidence,
+                frameBytes: bytes.isEmpty ? [item.reportId, item.rawValue] : bytes,
+                isLiveTelemetry: true,
+                category: inferCategory(from: item.productName)
+            )
+        }
+        return UnknownScanPollResult(
+            isActive: response.status == .scanning,
+            capturedFrameCount: Int(response.capturedFrames),
+            candidates: mapped,
+            statusMessage: response.error
+        )
+    }
+
+    private static func parseSampleHexBytes(_ hex: String) -> [UInt8] {
+        hex.split(whereSeparator: \.isWhitespace).compactMap { token in
+            let cleaned = token.hasPrefix("0x") || token.hasPrefix("0X")
+                ? String(token.dropFirst(2))
+                : String(token)
+            return UInt8(cleaned, radix: 16)
+        }
+    }
+
+    private static func parseVidPidHex(_ raw: String) -> (UInt16, UInt16)? {
+        let parts = raw.split(separator: ":")
+        guard parts.count == 2,
+              let vid = parseHexUInt16(String(parts[0])),
+              let pid = parseHexUInt16(String(parts[1]))
+        else {
+            return nil
+        }
+        return (vid, pid)
+    }
+
+    private static func parseHexUInt16(_ raw: String) -> UInt16? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
+            ? String(trimmed.dropFirst(2))
+            : trimmed
+        return UInt16(stripped, radix: 16)
+    }
+
+    private static func parseHexUInt8(_ raw: String) -> UInt8? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
+            ? String(trimmed.dropFirst(2))
+            : trimmed
+        return UInt8(stripped, radix: 16)
+    }
+
+    private static func inferCategory(from productName: String) -> DeviceCategory {
+        let lower = productName.lowercased()
+        if lower.contains("keyboard") || lower.contains("kbd") || lower.contains("键盘") {
+            return .keyboard
+        }
+        if lower.contains("headset") || lower.contains("headphone") || lower.contains("耳机") {
+            return .headset
+        }
+        if lower.contains("controller") || lower.contains("gamepad") || lower.contains("手柄") {
+            return .controller
+        }
+        if lower.contains("trackpad") || lower.contains("触控板") {
+            return .trackpad
+        }
+        return .mouse
     }
 }
 
