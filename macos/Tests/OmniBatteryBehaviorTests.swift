@@ -58,6 +58,11 @@ private final class MockNotificationPoster: NotificationPosting, @unchecked Send
 /// 7. Custom `Generic` HID rule FFI bind / atomic reload / zero-TCC rejection / remove roundtrip.
 /// 8. Unified `MenuBarLayoutPlanner` 4-mode resolution, offline pinned auto-hide, backward-compatible
 ///    `DevicePresentationSnapshot` decoding, `PopoverDensityPlanner` adaptive density, and Mac diagnostics export.
+/// 9. `BatteryHistoryStore` 96-point/72h ring buffer, steady discharge estimation, and bilingual
+///    `BatterySparklineFormatter` / `BatterySparklineGeometry` projections.
+/// 10. `DischargeSlopeEstimator` charging-event and `>= 2%` upward rebound segment resets.
+/// 11. `BatteryHistoryStore` light-sleep spans, cold-start placeholder filtering, and `< 3%` / `< 30m` / `< 3pts` suppression.
+/// 12. `BatteryHistoryStore` atomic `battery-history.v1.json` persistence (zero `.tmp` residue) and corrupt-JSON recovery.
 @MainActor
 private enum OmniBatteryBehaviorTests {
     private static func makeDevice(
@@ -752,6 +757,378 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testMenuBarLayoutAndAdaptivePopoverDensity")
     }
 
+    /// 9. Verifies `BatteryHistoryStore` eligibility filtering (`hasKnownReading && presence != .offline`),
+    /// `>= 1%` / `>= 900s` sampling rules, `96`-point & `72h` ring-buffer eviction, steady linear
+    /// discharge slope estimation, and bilingual `BatterySparklineFormatter` / geometry projections.
+    private static func testHistoryRingBufferAndSteadyDischargeEstimation() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-history-steady-\(UUID().uuidString)", isDirectory: true)
+        let historyURL = tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = BatteryHistoryStore(fileURL: historyURL, autoPersist: false)
+        let t0: UInt64 = 1_797_840_000
+        let devID = "hid:3554:f503:steady"
+
+        // Reject unknown readings and offline snapshots.
+        expect(
+            !store.record(device: makeDevice(id: devID, capacityPct: 0, chargingState: .unknown, presence: .asleep, lastUpdatedUnix: t0, hasKnownReading: false)),
+            "Cold-start !hasKnownReading device must not be recorded in BatteryHistoryStore"
+        )
+        expect(
+            !store.record(device: makeDevice(id: devID, capacityPct: 80, chargingState: .discharging, presence: .offline, lastUpdatedUnix: t0, hasKnownReading: true)),
+            "Offline device must not be recorded in BatteryHistoryStore"
+        )
+        expect(store.samples(for: devID).isEmpty, "Rejected devices must leave history empty")
+
+        // Record initial point and verify <1% & <900s deduplication.
+        expect(
+            store.record(device: makeDevice(id: devID, capacityPct: 80, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0, hasKnownReading: true)),
+            "First valid reading must be recorded"
+        )
+        expect(
+            !store.record(device: makeDevice(id: devID, capacityPct: 80, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 300, hasKnownReading: true)),
+            "Identical % within <900s must be deduplicated"
+        )
+        // Out-of-order timestamp must be rejected.
+        expect(
+            !store.record(device: makeDevice(id: devID, capacityPct: 79, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 - 60, hasKnownReading: true)),
+            "Out-of-order timestamp preceding latest sample must be rejected"
+        )
+
+        // Steady discharge: 80% @ 0s -> 78% @ 1800s -> 76% @ 3600s -> 74% @ 5400s (4.0%/h, 18.5h left).
+        expect(store.record(device: makeDevice(id: devID, capacityPct: 78, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 1_800, hasKnownReading: true)), "Sample 2 must record")
+        expect(store.record(device: makeDevice(id: devID, capacityPct: 76, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 3_600, hasKnownReading: true)), "Sample 3 must record")
+        expect(store.record(device: makeDevice(id: devID, capacityPct: 74, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 5_400, hasKnownReading: true)), "Sample 4 must record")
+
+        let estimate = store.estimateDischarge(for: devID)
+        expect(estimate != nil, "Steady 1.5h / 6% discharge must produce a DischargeEstimate")
+        if let est = estimate {
+            expect(abs(est.drainPercentPerHour - 4.0) < 0.001, "Expected 4.0%/h drain, got \(est.drainPercentPerHour)")
+            expect(abs(est.estimatedRemainingSeconds - 66_600.0) < 1.0, "Expected 66600s (18.5h) remaining, got \(est.estimatedRemainingSeconds)")
+            expect(est.sampleCount == 4 && est.spanSeconds == 5_400 && est.cumulativeDropPercent == 6 && !est.includesAsleepSamples,
+                   "Unexpected steady discharge metadata: \(est)")
+
+            // Bilingual formatting checks.
+            let zhRate = BatterySparklineFormatter.dischargeRateText(for: est, language: .zhHans)
+            let enRate = BatterySparklineFormatter.dischargeRateText(for: est, language: .en)
+            let zhRem = BatterySparklineFormatter.remainingTimeText(for: est, language: .zhHans)
+            let enRem = BatterySparklineFormatter.remainingTimeText(for: est, language: .en)
+            expect(zhRate == "-4.0%/小时" && enRate == "-4.0%/h", "Unexpected rate labels: zh=\(zhRate), en=\(enRate)")
+            expect(zhRem == "约 18 小时 30 分" && enRem == "~18h 30m left", "Unexpected remaining labels: zh=\(zhRem), en=\(enRem)")
+
+            let zhSummary = BatterySparklineFormatter.compactSummaryText(for: est, language: .zhHans)
+            let enSummary = BatterySparklineFormatter.compactSummaryText(for: est, language: .en)
+            expect(zhSummary == "约 18 小时 30 分 · -4.0%/小时" && enSummary == "~18h 30m left · -4.0%/h",
+                   "Unexpected compact summaries: zh=\(String(describing: zhSummary)), en=\(String(describing: enSummary))")
+        }
+        expect(BatterySparklineFormatter.compactSummaryText(for: nil, language: .en) == nil,
+               "Nil estimate must format to nil compact summary")
+
+        // Multi-day formatting & sparkline normalized geometry.
+        let slowEstimate = DischargeEstimate(
+            drainPercentPerHour: 0.5,
+            estimatedRemainingSeconds: (48.0 + 6.0) * 3600.0,
+            sampleCount: 10,
+            spanSeconds: 21_600,
+            cumulativeDropPercent: 3,
+            segmentStartUnix: t0,
+            segmentEndUnix: t0 + 21_600,
+            includesAsleepSamples: true
+        )
+        expect(
+            BatterySparklineFormatter.remainingTimeText(for: slowEstimate, language: .zhHans) == "约 2 天 6 小时"
+                && BatterySparklineFormatter.remainingTimeText(for: slowEstimate, language: .en) == "~2d 6h left",
+            "Multi-day runtime formatting mismatch"
+        )
+        let points = BatterySparklineGeometry.normalizedPoints(from: store.samples(for: devID))
+        expect(
+            points.count == 4
+                && abs(points[0].x - 0.0) < 0.0001
+                && abs(points[0].y - 0.20) < 0.0001
+                && abs(points[3].x - 1.0) < 0.0001
+                && abs(points[3].y - 0.26) < 0.0001,
+            "Normalized sparkline points must project onto fixed 0..100% scale: \(points)"
+        )
+
+        // Verify 96-point ring-buffer cap and 72h sliding-window eviction.
+        let capDevID = "hid:cap:96"
+        for idx in 0..<110 {
+            let ts = t0 + UInt64(idx * 900)
+            let pct = UInt8(max(10, 100 - (idx % 2 == 0 ? 0 : 1)))
+            store.record(device: makeDevice(id: capDevID, capacityPct: pct, chargingState: .discharging, presence: .online, lastUpdatedUnix: ts, hasKnownReading: true))
+        }
+        let capped = store.samples(for: capDevID)
+        expect(capped.count == BatteryHistoryStore.maxSamplesPerDevice, "Ring buffer must cap at 96 samples, got \(capped.count)")
+        expect(capped.first?.timestampUnix == t0 + UInt64(14 * 900), "Ring buffer must evict oldest samples FIFO")
+
+        // Advance > 72h beyond the oldest retained sample to verify partial sliding-window eviction.
+        let oldestRetainedTs = t0 + UInt64(14 * 900)
+        let latestRetainedTs = t0 + UInt64(109 * 900)
+        let partialPruneTs = oldestRetainedTs + BatteryHistoryStore.retentionWindowSeconds + 1_800
+        store.record(device: makeDevice(id: capDevID, capacityPct: 55, chargingState: .discharging, presence: .online, lastUpdatedUnix: partialPruneTs, hasKnownReading: true))
+        let partialPruned = store.samples(for: capDevID)
+        expect(partialPruned.allSatisfy { $0.timestampUnix + BatteryHistoryStore.retentionWindowSeconds >= partialPruneTs },
+               "72h sliding window must evict expired samples")
+        expect(partialPruned.count == 95 && partialPruned.first?.timestampUnix == oldestRetainedTs + 1_800,
+               "Expected 2 oldest samples evicted and 1 new sample appended (95 total), got \(partialPruned.count)")
+
+        // Advance > 72h beyond the latest prior sample so only the fresh sample remains.
+        let farFutureTs = latestRetainedTs + BatteryHistoryStore.retentionWindowSeconds + 3_600
+        store.record(device: makeDevice(id: capDevID, capacityPct: 50, chargingState: .discharging, presence: .online, lastUpdatedUnix: farFutureTs, hasKnownReading: true))
+        let pruned = store.samples(for: capDevID)
+        expect(pruned.allSatisfy { $0.timestampUnix + BatteryHistoryStore.retentionWindowSeconds >= farFutureTs },
+               "72h sliding window must evict all expired samples")
+        expect(pruned.count == 2 && pruned.last?.timestampUnix == farFutureTs,
+               "Expected partialPruneTs and farFutureTs to remain (2 total), got \(pruned.count)")
+
+        print("[PASS] testHistoryRingBufferAndSteadyDischargeEstimation")
+    }
+
+    /// 10. Verifies that `.charging` transitions and `>= 2%` upward percentage rebounds automatically
+    /// split discharge segments and reject stale pre-charge slope carryover.
+    private static func testHistoryChargingResetAndReboundSegmentation() {
+        let t0: UInt64 = 1_797_850_000
+        let devID = "hid:3554:f503:charge-reset"
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-history-charge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = BatteryHistoryStore(fileURL: tempDir.appendingPathComponent("battery-history.v1.json"), autoPersist: false)
+
+        // Pre-charge steady discharge: 90% -> 87% -> 84% over 1h -> valid 6%/h estimate.
+        store.record(device: makeDevice(id: devID, capacityPct: 90, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0, hasKnownReading: true))
+        store.record(device: makeDevice(id: devID, capacityPct: 87, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 1_800, hasKnownReading: true))
+        store.record(device: makeDevice(id: devID, capacityPct: 84, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 3_600, hasKnownReading: true))
+        expect(store.estimateDischarge(for: devID) != nil, "Pre-charge discharge segment must produce estimate")
+
+        // User plugs in cable (even with same % and <900s elapsed) -> immediate reset to nil.
+        expect(
+            store.record(device: makeDevice(id: devID, capacityPct: 84, chargingState: .charging, presence: .online, lastUpdatedUnix: t0 + 3_900, hasKnownReading: true)),
+            "Transitioning into .charging must record boundary sample"
+        )
+        expect(store.estimateDischarge(for: devID) == nil, "Charging state must return nil discharge estimate")
+
+        // Unplug at 95%: only 2 points / <1800s -> must still return nil (no leak from pre-charge segment).
+        store.record(device: makeDevice(id: devID, capacityPct: 95, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 5_400, hasKnownReading: true))
+        store.record(device: makeDevice(id: devID, capacityPct: 93, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 6_300, hasKnownReading: true))
+        expect(store.estimateDischarge(for: devID) == nil, "Post-charge segment with <3 points / <1800s must return nil")
+
+        // Accumulate >=3 points, >=1800s, >=3% drop after charge: 95% -> 93% -> 91% over 3600s (4%/h).
+        store.record(device: makeDevice(id: devID, capacityPct: 91, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 9_000, hasKnownReading: true))
+        let postChargeEst = store.estimateDischarge(for: devID)
+        expect(postChargeEst != nil, "Valid post-charge segment must emit new estimate")
+        if let est = postChargeEst {
+            expect(est.segmentStartUnix == t0 + 5_400 && est.cumulativeDropPercent == 4 && abs(est.drainPercentPerHour - 4.0) < 0.01,
+                   "Post-charge estimate must reflect only post-charge segment (4%/h), got \(est)")
+        }
+
+        // Undetected charging (chargingState == .unknown) with >=2% upward rebound splits segment.
+        let reboundSamples: [BatteryHistorySample] = [
+            BatteryHistorySample(timestampUnix: t0, capacityPct: 80, chargingState: .unknown, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 1_800, capacityPct: 76, chargingState: .unknown, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 3_600, capacityPct: 72, chargingState: .unknown, presence: .online),
+            // +2% rebound starts a brand-new segment at t0 + 4500.
+            BatteryHistorySample(timestampUnix: t0 + 4_500, capacityPct: 74, chargingState: .unknown, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 5_400, capacityPct: 73, chargingState: .unknown, presence: .online),
+        ]
+        expect(DischargeSlopeEstimator.estimate(from: reboundSamples) == nil,
+               ">=2% upward rebound must split segment and suppress prediction until new segment matures")
+
+        let postReboundMature = reboundSamples + [
+            BatteryHistorySample(timestampUnix: t0 + 8_100, capacityPct: 70, chargingState: .unknown, presence: .online),
+        ]
+        let reboundEst = DischargeSlopeEstimator.estimate(from: postReboundMature)
+        expect(reboundEst != nil && reboundEst?.segmentStartUnix == t0 + 4_500 && reboundEst?.cumulativeDropPercent == 4,
+               "Matured post-rebound segment must start at rebound sample (74% -> 70%), got \(String(describing: reboundEst))")
+
+        // Multi-hour AC `.full` plateau (100% .full -> unplug 100% .discharging within <900s) must reset
+        // cleanly and never emit premature (<30m) or plateau-diluted runtime predictions.
+        let macID = "mac:internal:full-plateau"
+        store.record(device: makeDevice(id: macID, capacityPct: 100, chargingState: .full, presence: .online, lastUpdatedUnix: t0, hasKnownReading: true))
+        store.record(device: makeDevice(id: macID, capacityPct: 100, chargingState: .full, presence: .online, lastUpdatedUnix: t0 + 3_600, hasKnownReading: true))
+        store.record(device: makeDevice(id: macID, capacityPct: 100, chargingState: .full, presence: .online, lastUpdatedUnix: t0 + 7_200, hasKnownReading: true))
+        expect(store.estimateDischarge(for: macID) == nil, "AC .full plateau must not produce a discharge estimate")
+
+        // Unplug 2 minutes later at 100% (.full -> .discharging boundary must be recorded even when <900s & 0% delta).
+        expect(
+            store.record(device: makeDevice(id: macID, capacityPct: 100, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 7_320, hasKnownReading: true)),
+            "Unplugging from .full to .discharging must record boundary sample"
+        )
+        // Quick 3% drop within 15 minutes of unplugging must STILL return nil (<1800s post-unplug span).
+        store.record(device: makeDevice(id: macID, capacityPct: 98, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 7_740, hasKnownReading: true))
+        store.record(device: makeDevice(id: macID, capacityPct: 97, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 8_220, hasKnownReading: true))
+        expect(store.estimateDischarge(for: macID) == nil,
+               "Unplugging after multi-hour .full plateau must NOT emit premature <30m estimate")
+
+        // Once 30+ minutes elapse post-unplug (7320 -> 9120 = 1800s, 100% -> 94% = 6% drop -> 12%/h),
+        // estimate must reflect pure post-unplug drain (12%/h), never diluted by the prior 2h .full plateau.
+        store.record(device: makeDevice(id: macID, capacityPct: 94, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 9_120, hasKnownReading: true))
+        let postFullEst = store.estimateDischarge(for: macID)
+        expect(postFullEst != nil, "Matured post-.full discharge segment must produce an estimate")
+        if let est = postFullEst {
+            expect(est.segmentStartUnix == t0 + 7_320 && est.spanSeconds == 1_800 && est.drainPercentPerHour >= 11.9,
+                   "Post-.full estimate must exclude AC plateau and report ~12%/h, got \(est)")
+        }
+
+        // Charge-limit `.full` at 80% immediately suppresses prior discharge estimate.
+        store.record(device: makeDevice(id: macID, capacityPct: 80, chargingState: .full, presence: .online, lastUpdatedUnix: t0 + 10_000, hasKnownReading: true))
+        expect(store.estimateDischarge(for: macID) == nil, "Transitioning to .full at charge limit must clear discharge estimate")
+
+        // Formatter defensive safety against non-finite synthetic values.
+        let nonFiniteEstimate = DischargeEstimate(
+            drainPercentPerHour: .infinity,
+            estimatedRemainingSeconds: .nan,
+            sampleCount: 3,
+            spanSeconds: 1_800,
+            cumulativeDropPercent: 3,
+            segmentStartUnix: t0,
+            segmentEndUnix: t0 + 1_800,
+            includesAsleepSamples: false
+        )
+        expect(
+            BatterySparklineFormatter.dischargeRateText(for: nonFiniteEstimate, language: .en) == "-0.00%/h"
+                && BatterySparklineFormatter.remainingTimeText(for: nonFiniteEstimate, language: .en) == "<1m left",
+            "Formatter must safely guard non-finite DischargeEstimate inputs without trapping"
+        )
+
+        print("[PASS] testHistoryChargingResetAndReboundSegmentation")
+    }
+
+    /// 11. Verifies light-sleep span continuity (`.asleep` with `hasKnownReading == true`), cold-start
+    /// asleep placeholder immunity (`hasKnownReading == false`), and strict suppression for `< 3%`
+    /// micro-fluctuations, `< 1800s` spans, and `< 3` samples.
+    private static func testHistoryLightSleepSpanAndMicroFluctuationSuppression() {
+        let t0: UInt64 = 1_797_860_000
+        let devID = "hid:3554:f503:sleep"
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-history-sleep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = BatteryHistoryStore(fileURL: tempDir.appendingPathComponent("battery-history.v1.json"), autoPersist: false)
+
+        // <3% micro-fluctuation over 2 hours (85% -> 84% -> 85% -> 83%, net drop 2%) must return nil.
+        let microFluctuation: [BatteryHistorySample] = [
+            BatteryHistorySample(timestampUnix: t0, capacityPct: 85, chargingState: .discharging, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 1_800, capacityPct: 84, chargingState: .discharging, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 3_600, capacityPct: 85, chargingState: .discharging, presence: .asleep),
+            BatteryHistorySample(timestampUnix: t0 + 7_200, capacityPct: 83, chargingState: .discharging, presence: .online),
+        ]
+        expect(DischargeSlopeEstimator.estimate(from: microFluctuation) == nil,
+               "Net <3% drop (2%) must return nil to suppress ADC micro-fluctuations")
+
+        // <1800s short span (5% drop over 20m) must return nil.
+        let shortSpan: [BatteryHistorySample] = [
+            BatteryHistorySample(timestampUnix: t0, capacityPct: 85, chargingState: .discharging, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 600, capacityPct: 82, chargingState: .discharging, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 1_200, capacityPct: 80, chargingState: .discharging, presence: .online),
+        ]
+        expect(DischargeSlopeEstimator.estimate(from: shortSpan) == nil,
+               "Discharge span <1800s (1200s) must return nil even when drop >=3%")
+
+        // <3 samples (2 points over 1h with 5% drop) must return nil.
+        let twoPointsOnly: [BatteryHistorySample] = [
+            BatteryHistorySample(timestampUnix: t0, capacityPct: 85, chargingState: .discharging, presence: .online),
+            BatteryHistorySample(timestampUnix: t0 + 3_600, capacityPct: 80, chargingState: .discharging, presence: .online),
+        ]
+        expect(DischargeSlopeEstimator.estimate(from: twoPointsOnly) == nil,
+               "Segment with <3 samples must return nil")
+
+        // Light-sleep span: online -> asleep (known cached reading) -> ignored cold-start placeholder -> wake online.
+        store.record(device: makeDevice(id: devID, capacityPct: 90, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0, hasKnownReading: true))
+        store.record(device: makeDevice(id: devID, capacityPct: 89, chargingState: .discharging, presence: .asleep, lastUpdatedUnix: t0 + 3_600, hasKnownReading: true))
+        // Flat asleep heartbeat at >=900s interval records sample, still <3% drop -> nil.
+        store.record(device: makeDevice(id: devID, capacityPct: 89, chargingState: .discharging, presence: .asleep, lastUpdatedUnix: t0 + 7_200, hasKnownReading: true))
+        // Cold-start asleep 0% placeholder must be ignored without corrupting the curve.
+        expect(
+            !store.record(device: makeDevice(id: devID, capacityPct: 0, chargingState: .unknown, presence: .asleep, lastUpdatedUnix: t0 + 8_100, hasKnownReading: false)),
+            "Cold-start asleep placeholder must not pollute active history"
+        )
+        expect(store.estimateDischarge(for: devID) == nil, "Only 1% drop during light sleep must still return nil")
+
+        // Mouse wakes at 3h with 86% (4% net drop across 3h including sleep).
+        store.record(device: makeDevice(id: devID, capacityPct: 86, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 10_800, hasKnownReading: true))
+        let sleepSpanEst = store.estimateDischarge(for: devID)
+        expect(sleepSpanEst != nil, "Continuous discharge spanning light sleep with >=3% drop & >=1800s must estimate")
+        if let est = sleepSpanEst {
+            expect(est.includesAsleepSamples && est.cumulativeDropPercent == 4 && est.spanSeconds == 10_800,
+                   "Expected light-sleep span estimate with includesAsleepSamples=true, got \(est)")
+            expect(est.drainPercentPerHour >= (4.0 / 3.0) - 0.001,
+                   "Conservative drain rate must be at least endpoint rate (1.33%/h), got \(est.drainPercentPerHour)")
+        }
+
+        print("[PASS] testHistoryLightSleepSpanAndMicroFluctuationSuppression")
+    }
+
+    /// 12. Verifies atomic `battery-history.v1.json` persistence with zero `.tmp` residue, reload
+    /// roundtrip across fresh `BatteryHistoryStore` instances, and graceful fallback on corrupt JSON
+    /// or unsupported schema versions.
+    private static func testHistoryAtomicPersistenceAndCorruptRecovery() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-history-persist-\(UUID().uuidString)", isDirectory: true)
+        let historyURL = tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let t0: UInt64 = 1_797_870_000
+        let devID = "bt:airpods-pro-2"
+
+        // Session 1: write samples atomically and verify zero stray .tmp files.
+        do {
+            let store = BatteryHistoryStore(fileURL: historyURL, autoPersist: true)
+            expect(!store.didRecoverFromCorruptFile, "Missing initial file must not be flagged as corruption")
+
+            let snap1 = makeSnapshot([makeDevice(id: devID, displayName: "AirPods Pro", capacityPct: 88, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0, hasKnownReading: true)], ts: t0)
+            let snap2 = makeSnapshot([makeDevice(id: devID, displayName: "AirPods Pro", capacityPct: 85, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 1_800, hasKnownReading: true)], ts: t0 + 1_800)
+            let snap3 = makeSnapshot([makeDevice(id: devID, displayName: "AirPods Pro", capacityPct: 82, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 3_600, hasKnownReading: true)], ts: t0 + 3_600)
+
+            expect(store.record(snapshot: snap1) == 1 && store.record(snapshot: snap2) == 1 && store.record(snapshot: snap3) == 1,
+                   "Batch snapshot recording must persist each eligible update")
+
+            expect(FileManager.default.fileExists(atPath: historyURL.path), "battery-history.v1.json must exist on disk")
+            let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+            expect(files == [BatteryHistoryStore.historyFileName] && !files.contains(where: { $0.hasSuffix(".tmp") }),
+                   "Atomic persistence must leave zero .tmp residue, found: \(files)")
+        }
+
+        // Session 2: fresh store reloads identical points and estimate.
+        do {
+            let reloaded = BatteryHistoryStore(fileURL: historyURL, autoPersist: true)
+            expect(!reloaded.didRecoverFromCorruptFile, "Valid persisted JSON must load cleanly")
+            let loadedSamples = reloaded.samples(for: devID)
+            expect(loadedSamples.count == 3 && loadedSamples.first?.capacityPct == 88 && loadedSamples.last?.capacityPct == 82,
+                   "Reloaded history samples mismatch: \(loadedSamples)")
+            let est = reloaded.estimateDischarge(for: devID)
+            expect(est != nil && abs((est?.drainPercentPerHour ?? 0) - 6.0) < 0.01,
+                   "Reloaded store must reproduce 6.0%/h discharge estimate, got \(String(describing: est))")
+        }
+
+        // Session 3: corrupt JSON on disk gracefully falls back to empty archive and self-heals on next write.
+        try Data("{corrupt-json-truncated".utf8).write(to: historyURL, options: .atomic)
+        let recovered = BatteryHistoryStore(fileURL: historyURL, autoPersist: true)
+        expect(recovered.didRecoverFromCorruptFile && recovered.samples(for: devID).isEmpty,
+               "Corrupt JSON must degrade gracefully to empty archive with didRecoverFromCorruptFile=true")
+
+        expect(
+            recovered.record(device: makeDevice(id: devID, capacityPct: 75, chargingState: .discharging, presence: .online, lastUpdatedUnix: t0 + 5_400, hasKnownReading: true)),
+            "Recovered store must accept new samples and self-heal file on disk"
+        )
+        let healed = BatteryHistoryStore(fileURL: historyURL, autoPersist: false)
+        expect(!healed.didRecoverFromCorruptFile && healed.samples(for: devID).count == 1 && healed.samples(for: devID)[0].capacityPct == 75,
+               "Self-healed battery-history.v1.json must reload cleanly")
+
+        // Session 4: unsupported future schemaVersion degrades gracefully without crashing.
+        try Data(#"{"schemaVersion":99,"updatedAtUnix":0,"seriesByDeviceID":{}}"#.utf8).write(to: historyURL, options: .atomic)
+        let futureSchemaStore = BatteryHistoryStore(fileURL: historyURL, autoPersist: false)
+        expect(futureSchemaStore.didRecoverFromCorruptFile && futureSchemaStore.archiveSnapshot.seriesByDeviceID.isEmpty,
+               "Unsupported schemaVersion must gracefully fall back to empty v1 archive")
+
+        let finalFiles = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        expect(!finalFiles.contains(where: { $0.hasSuffix(".tmp") }),
+               "No stray .tmp files may remain after recovery writes: \(finalFiles)")
+
+        print("[PASS] testHistoryAtomicPersistenceAndCorruptRecovery")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -762,11 +1139,15 @@ private enum OmniBatteryBehaviorTests {
         testCustomHIDRuleFFIBindReloadAndRemoveRoundtrip()
         do {
             try testMenuBarLayoutAndAdaptivePopoverDensity()
+            testHistoryRingBufferAndSteadyDischargeEstimation()
+            testHistoryChargingResetAndReboundSegmentation()
+            testHistoryLightSleepSpanAndMicroFluctuationSuppression()
+            try testHistoryAtomicPersistenceAndCorruptRecovery()
         } catch {
-            fputs("[FAIL] testMenuBarLayoutAndAdaptivePopoverDensity threw: \(error)\n", stderr)
+            fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (8/8).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (12/12).")
     }
 }
 
