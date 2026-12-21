@@ -40,7 +40,8 @@ private struct MenuBarStatusLabel: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        let lang = OmniL10n.shared.resolved
+        return HStack(spacing: 4) {
             Image(systemName: lowestAlertDevice != nil ? "battery.25percent" : "battery.100percent")
                 .symbolRenderingMode(.hierarchical)
             if let alert = lowestAlertDevice {
@@ -49,6 +50,18 @@ private struct MenuBarStatusLabel: View {
                     .monospacedDigit()
             }
         }
+        .accessibilityLabel(accessibilityLabel(for: lang))
+    }
+
+    private func accessibilityLabel(for lang: ResolvedLanguage) -> String {
+        if let alert = lowestAlertDevice {
+            return OmniL10n.text(
+                zh: "OmniBattery 低电量：\(alert.displayName) \(alert.capacityPct)%",
+                en: "OmniBattery Low Battery: \(alert.displayName) \(alert.capacityPct)%",
+                language: lang
+            )
+        }
+        return OmniL10n.text(zh: "OmniBattery 设备电量", en: "OmniBattery", language: lang)
     }
 }
 
