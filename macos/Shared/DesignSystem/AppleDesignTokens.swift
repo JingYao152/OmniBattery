@@ -5,8 +5,9 @@ import SwiftUI
 /// `OmniBattery.app` (`MenuBarExtra` Control Center popover) and `OmniBatteryWidgetExtension`.
 ///
 /// Uses 100% first-party macOS dynamic semantic colors, vibrancy materials, continuous squircle
-/// geometry, and SF Pro Rounded tabular digits.
-public enum AppleDesignTokens {
+/// geometry, and SF Pro Rounded tabular digits. All members are immutable or pure functions and
+/// therefore safe to invoke from any concurrency domain (`Sendable`).
+public enum AppleDesignTokens: Sendable {
     // MARK: - Layout & Geometry (Apple 4pt Spatial Grid)
 
     /// Standard Control Center menu bar popover width (`340pt`).
@@ -15,10 +16,91 @@ public enum AppleDesignTokens {
     public static let modulePadding: CGFloat = 14
     /// Continuous corner radius for Control Center module cards (`14pt`).
     public static let cardCornerRadius: CGFloat = 14
+    /// Continuous corner radius for nested recessed surfaces (`11pt`).
+    public static let recessedCornerRadius: CGFloat = 11
     /// Continuous corner radius for transport and earbud micro-pills (`7pt`).
     public static let pillCornerRadius: CGFloat = 7
     /// Specular inner hairline stroke width (`0.5pt`).
     public static let hairlineWidth: CGFloat = 0.5
+    /// Maximum number of peripherals that can be pinned beside the macOS menu bar icon.
+    public static let maxPinnedMenuBarDevices: Int = 2
+
+    // MARK: - Control Center Material & Specular Border Tokens
+
+    /// Computes the subtle color-scheme-calibrated glass tint layered atop `.ultraThinMaterial`.
+    ///
+    /// - Parameters:
+    ///   - colorScheme: Current macOS Light or Dark appearance.
+    ///   - isHighlighted: Whether hover or selection elevation is active.
+    ///   - isRecessed: Whether the surface is a nested tray inside a primary module.
+    /// - Returns: Translucent wash `Color` preserving Apple Control Center vibrancy.
+    public static func glassOverlayTint(
+        for colorScheme: ColorScheme,
+        isHighlighted: Bool,
+        isRecessed: Bool = false
+    ) -> Color {
+        switch colorScheme {
+        case .dark:
+            if isRecessed {
+                return Color.black.opacity(isHighlighted ? 0.16 : 0.22)
+            }
+            return Color.white.opacity(isHighlighted ? 0.09 : 0.04)
+        case .light:
+            if isRecessed {
+                return Color.black.opacity(isHighlighted ? 0.045 : 0.03)
+            }
+            return Color.white.opacity(isHighlighted ? 0.56 : 0.36)
+        @unknown default:
+            return Color.primary.opacity(isHighlighted ? 0.07 : 0.03)
+        }
+    }
+
+    /// Computes the top-lit `0.5pt` specular inner rim gradient mimicking macOS Control Center cards.
+    ///
+    /// - Parameters:
+    ///   - colorScheme: Current macOS Light or Dark appearance.
+    ///   - isHighlighted: Whether hover or active selection highlight is present.
+    ///   - isHighContrast: Whether macOS `Increase Contrast` accessibility is enabled.
+    /// - Returns: Vertical `LinearGradient` suitable for `.strokeBorder(...)`.
+    public static func glassBorderGradient(
+        for colorScheme: ColorScheme,
+        isHighlighted: Bool,
+        isHighContrast: Bool
+    ) -> LinearGradient {
+        if isHighContrast {
+            let stroke = Color.primary.opacity(isHighlighted ? 0.45 : 0.32)
+            return LinearGradient(colors: [stroke, stroke], startPoint: .top, endPoint: .bottom)
+        }
+        switch colorScheme {
+        case .dark:
+            let top = Color.white.opacity(isHighlighted ? 0.28 : 0.19)
+            let bottom = Color.white.opacity(isHighlighted ? 0.11 : 0.06)
+            return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
+        case .light:
+            let top = Color.white.opacity(isHighlighted ? 0.85 : 0.72)
+            let bottom = Color.black.opacity(isHighlighted ? 0.14 : 0.08)
+            return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
+        @unknown default:
+            let fallback = Color.primary.opacity(isHighlighted ? 0.16 : 0.09)
+            return LinearGradient(colors: [fallback, fallback], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    /// Computes circular ring background track opacity calibrated for Light, Dark, and High Contrast.
+    ///
+    /// - Parameters:
+    ///   - colorScheme: Current macOS Light or Dark appearance.
+    ///   - isHighContrast: Whether macOS `Increase Contrast` accessibility is enabled.
+    /// - Returns: Track opacity scalar in `0...1`.
+    public static func ringTrackOpacity(
+        for colorScheme: ColorScheme,
+        isHighContrast: Bool
+    ) -> Double {
+        if isHighContrast {
+            return 0.24
+        }
+        return colorScheme == .dark ? 0.15 : 0.10
+    }
 
     // MARK: - Semantic Battery Color Mapping
 
@@ -52,9 +134,27 @@ public enum AppleDesignTokens {
         }
     }
 
-    // MARK: - SF Symbols 6 Glyph & Transport Label Mapping
+    /// Resolves a semantic tint for an individual AirPods earbud or charging case percentage.
+    ///
+    /// - Parameter percentage: Individual component battery percentage (`0...100`).
+    /// - Returns: Semantic warning tint when `<= 20%`, otherwise `.secondary` to avoid visual noise.
+    public static func partPillTint(for percentage: UInt8) -> Color {
+        switch percentage {
+        case 0...10:
+            return Color(nsColor: .systemRed)
+        case 11...20:
+            return Color(nsColor: .systemOrange)
+        default:
+            return .secondary
+        }
+    }
+
+    // MARK: - SF Symbols 6 Glyph & Localized Label Mapping
 
     /// Maps a `DeviceCategory` to its canonical SF Symbols 6 hierarchical symbol name.
+    ///
+    /// - Parameter category: Normalized hardware category.
+    /// - Returns: SF Symbol identifier available on macOS 14.0+.
     public static func symbolName(for category: DeviceCategory) -> String {
         switch category {
         case .mac:
@@ -84,7 +184,43 @@ public enum AppleDesignTokens {
         }
     }
 
+    /// Maps a `DeviceCategory` to a concise localized Chinese display label.
+    ///
+    /// - Parameter category: Normalized hardware category.
+    /// - Returns: Localized display title.
+    public static func categoryDisplayName(for category: DeviceCategory) -> String {
+        switch category {
+        case .mac:
+            return "Mac"
+        case .ups:
+            return "UPS"
+        case .phone:
+            return "iPhone"
+        case .tablet:
+            return "iPad"
+        case .watch:
+            return "Apple Watch"
+        case .earbuds:
+            return "分体耳机"
+        case .headset:
+            return "头戴耳机"
+        case .mouse:
+            return "鼠标"
+        case .keyboard:
+            return "键盘"
+        case .trackpad:
+            return "触控板"
+        case .controller:
+            return "手柄"
+        case .other:
+            return "其他外设"
+        }
+    }
+
     /// Maps a `TransportKind` to a compact user-facing Apple badge label.
+    ///
+    /// - Parameter transport: Underlying telemetry bus kind.
+    /// - Returns: Short localized transport tag (`2.4G`, `Wi-Fi`, `BLE`, etc.).
     public static func transportBadgeTitle(for transport: TransportKind) -> String {
         switch transport {
         case .internal:
@@ -104,10 +240,121 @@ public enum AppleDesignTokens {
         }
     }
 
+    /// Maps a `TransportKind` to an SF Symbols glyph for micro-pills and diagnostics.
+    ///
+    /// - Parameter transport: Underlying telemetry bus kind.
+    /// - Returns: Compact SF Symbol name.
+    public static func transportSymbolName(for transport: TransportKind) -> String {
+        switch transport {
+        case .internal:
+            return "laptopcomputer"
+        case .usb24g:
+            return "antenna.radiowaves.left.and.right"
+        case .usbWired:
+            return "cable.connector"
+        case .wifiLockdown, .wifiCompanion:
+            return "wifi"
+        case .bluetoothClassic, .bluetoothLe:
+            return "wave.3.right"
+        case .remoteLan:
+            return "network"
+        }
+    }
+
+    /// Produces a concise localized state phrase for VoiceOver and diagnostic rows.
+    ///
+    /// - Parameter device: Device battery snapshot.
+    /// - Returns: Localized state description (e.g. `"充电中"`, `"浅休眠"`, `"离线"`).
+    public static func statusDescription(for device: UnifiedDeviceSnapshot) -> String {
+        if device.presence == .offline {
+            return "离线"
+        }
+        if device.isStale {
+            return "缓存过期"
+        }
+        if device.chargingState == .charging {
+            return "充电中"
+        }
+        if device.chargingState == .full {
+            return "已充满"
+        }
+        if device.presence == .asleep {
+            return "浅休眠"
+        }
+        return "在线"
+    }
+
+    /// Formats a compact relative freshness label for a Unix timestamp.
+    ///
+    /// - Parameters:
+    ///   - unixTimestamp: Last successful hardware read timestamp in seconds.
+    ///   - now: Reference current date.
+    /// - Returns: Concise Chinese relative age string (e.g. `"刚刚"`, `"18秒前"`, `"5分钟前"`).
+    public static func relativeUpdatedText(for unixTimestamp: UInt64, now: Date = Date()) -> String {
+        let nowUnix = UInt64(max(0, now.timeIntervalSince1970))
+        guard nowUnix >= unixTimestamp else { return "刚刚" }
+        let delta = nowUnix - unixTimestamp
+        if delta < 10 {
+            return "刚刚"
+        }
+        if delta < 60 {
+            return "\(delta)秒前"
+        }
+        let minutes = delta / 60
+        if minutes < 60 {
+            return "\(minutes)分钟前"
+        }
+        let hours = minutes / 60
+        return "\(hours)小时前"
+    }
+
+    /// Builds a self-contained plain-text diagnostic summary for clipboard export.
+    ///
+    /// - Parameters:
+    ///   - device: Target device snapshot.
+    ///   - resolvedName: Optional user-configured alias if different from `device.displayName`.
+    /// - Returns: Multi-line diagnostic block suitable for pasting into bug reports or support threads.
+    public static func diagnosticSummary(
+        for device: UnifiedDeviceSnapshot,
+        resolvedName: String? = nil
+    ) -> String {
+        let formatter = ISO8601DateFormatter()
+        let updatedISO = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(device.lastUpdatedUnix)))
+        var lines: [String] = [
+            "=== OmniBattery Device Diagnostics ===",
+            "Name: \(resolvedName ?? device.displayName)",
+        ]
+        if let resolvedName, resolvedName != device.displayName {
+            lines.append("Hardware Name: \(device.displayName)")
+        }
+        lines.append("ID: \(device.id)")
+        lines.append("Category: \(device.category.rawValue) (\(categoryDisplayName(for: device.category)))")
+        lines.append("Transport: \(device.transport.rawValue) (\(transportBadgeTitle(for: device.transport)))")
+        lines.append("Source Driver: \(device.sourceDriver)")
+        lines.append("Battery: \(device.capacityPct)% (\(statusDescription(for: device)))")
+        if let mv = device.voltageMv {
+            lines.append("Pack Voltage: \(mv) mV")
+        }
+        if let parts = device.parts {
+            let l = parts.left.map { "\($0)%" } ?? "—"
+            let r = parts.right.map { "\($0)%" } ?? "—"
+            let c = parts.case.map { "\($0)%" } ?? "—"
+            lines.append("Earbud Parts: L \(l) · R \(r) · Case \(c)")
+        }
+        lines.append("Charging State: \(device.chargingState.rawValue)")
+        lines.append("Presence: \(device.presence.rawValue) | Stale: \(device.isStale ? "true" : "false")")
+        lines.append("Last Updated: \(updatedISO) (\(device.lastUpdatedUnix))")
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: - Showcase Sample Dataset (Design Preview & Xcode Canvas)
 
-    /// Realistic showcase dataset modeling the developer's Mac mini M4 desk setup
-    /// (`Compx VGN 2.4G Mouse`, `iPhone`, `Apple Watch`, `AirPods Pro`, `2.4G Keyboard`).
+    /// Realistic 7-device showcase dataset modeling a full macOS desktop + Apple ecosystem setup
+    /// (`Compx VGN 2.4G Mouse`, `AirPods Pro`, `iPhone`, `Apple Watch`, `2.4G Keyboard`,
+    /// `Magic Trackpad`, and `DualSense Controller`).
+    ///
+    /// - Parameter nowUnix: Reference Unix timestamp in seconds.
+    /// - Returns: Deterministic array of `UnifiedDeviceSnapshot` values for previews and showcase mode.
     public static func showcaseDevices(nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)) -> [UnifiedDeviceSnapshot] {
         [
             UnifiedDeviceSnapshot(
@@ -183,6 +430,36 @@ public enum AppleDesignTokens {
                 chargingConfirmedAtUnix: nil,
                 presence: .online,
                 lastUpdatedUnix: nowUnix - 30,
+                isStale: false
+            ),
+            UnifiedDeviceSnapshot(
+                id: "bt:magic-trackpad",
+                displayName: "妙控板",
+                category: .trackpad,
+                transport: .bluetoothClassic,
+                sourceDriver: "macos::SPBluetoothDataType",
+                capacityPct: 52,
+                voltageMv: nil,
+                parts: nil,
+                chargingState: .discharging,
+                chargingConfirmedAtUnix: nil,
+                presence: .online,
+                lastUpdatedUnix: nowUnix - 42,
+                isStale: false
+            ),
+            UnifiedDeviceSnapshot(
+                id: "bt:dualsense-edge",
+                displayName: "DualSense 手柄",
+                category: .controller,
+                transport: .bluetoothClassic,
+                sourceDriver: "macos::SPBluetoothDataType",
+                capacityPct: 9,
+                voltageMv: nil,
+                parts: nil,
+                chargingState: .discharging,
+                chargingConfirmedAtUnix: nil,
+                presence: .online,
+                lastUpdatedUnix: nowUnix - 55,
                 isStale: false
             ),
         ]

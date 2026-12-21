@@ -2,33 +2,150 @@ import AppKit
 import SwiftUI
 
 /// Primary Apple Control-Center-style popover presenting a 4-ring quick summary Bento card,
-/// detailed interactive `AppleGlassDeviceCard` rows, and one-tap 2.4GHz unknown-device scanning.
+/// category filter capsules, interactive `AppleGlassDeviceCard` rows with native `.contextMenu`
+/// controls, a collapsible hidden-device management section, and one-tap 2.4GHz unknown-device scanning.
+///
+/// Runs on `@MainActor` as a SwiftUI `View` and coordinates with `DevicePresentationPreferences`
+/// and `PinnedMenuBarStatusController`.
 struct MenuBarPopoverView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Reactive hardware battery dashboard store injected from `OmniBatteryApp`.
     @Bindable var store: BatteryDashboardStore
+    /// Observable user presentation preferences (pinned menu bar items, custom aliases, hidden devices).
+    @Bindable var preferences: DevicePresentationPreferences
+
+    @State private var selectedFilter: DeviceFilterCategory = .all
+    @State private var isHiddenSectionExpanded = false
     @State private var showUnknownScanSheet = false
+    @State private var renamingDevice: UnifiedDeviceSnapshot?
+    @State private var toastMessage: String?
+    @State private var toastDismissTask: Task<Void, Never>?
+
+    /// Creates the Control Center menu bar popover view.
+    ///
+    /// - Parameters:
+    ///   - store: Reactive battery dashboard store.
+    ///   - preferences: Presentation preference store (defaults to `.shared`).
+    init(
+        store: BatteryDashboardStore,
+        preferences: DevicePresentationPreferences = .shared
+    ) {
+        self.store = store
+        self.preferences = preferences
+    }
+
+    private var allDevices: [UnifiedDeviceSnapshot] {
+        store.snapshot.devices
+    }
+
+    private var visibleDevices: [UnifiedDeviceSnapshot] {
+        let visible = allDevices.filter { !preferences.isHidden($0.id) }
+        return visible.sorted { lhs, rhs in
+            let lhsPinIdx = preferences.pinnedDeviceIDs.firstIndex(of: lhs.id)
+            let rhsPinIdx = preferences.pinnedDeviceIDs.firstIndex(of: rhs.id)
+            switch (lhsPinIdx, rhsPinIdx) {
+            case let (l?, r?):
+                return l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return false
+            }
+        }
+    }
+
+    private var hiddenDevices: [UnifiedDeviceSnapshot] {
+        allDevices.filter { preferences.isHidden($0.id) }
+    }
+
+    private var filteredVisibleDevices: [UnifiedDeviceSnapshot] {
+        visibleDevices.filter { selectedFilter.matches($0) }
+    }
+
+    private var availableFilters: [DeviceFilterCategory] {
+        var result: [DeviceFilterCategory] = [.all]
+        for category in DeviceFilterCategory.allCases where category != .all {
+            if visibleDevices.contains(where: { category.matches($0) }) || selectedFilter == category {
+                result.append(category)
+            }
+        }
+        return result
+    }
 
     private var lowBatteryCount: Int {
-        store.snapshot.devices.filter {
+        visibleDevices.filter {
             $0.presence != .offline && $0.chargingState != .charging && $0.capacityPct <= 20
         }.count
     }
 
+    private var activePinnedCount: Int {
+        visibleDevices.filter { preferences.isPinned($0.id) }.count
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerBar
+        ZStack(alignment: .bottom) {
+            VStack(alignment: .leading, spacing: 11) {
+                headerBar
 
-            if !store.snapshot.devices.isEmpty {
-                featuredRingsStrip
+                if !visibleDevices.isEmpty {
+                    featuredRingsStrip
+                    categoryFilterStrip
+                }
+
+                deviceCardsSection
+
+                if !hiddenDevices.isEmpty {
+                    hiddenDevicesSection
+                }
+
+                footerBar
             }
+            .padding(AppleDesignTokens.modulePadding)
+            .frame(width: AppleDesignTokens.popoverWidth)
 
-            deviceCardsSection
-
-            footerBar
+            if let toastMessage {
+                toastBanner(toastMessage)
+                    .padding(.bottom, 36)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .padding(AppleDesignTokens.modulePadding)
-        .frame(width: AppleDesignTokens.popoverWidth)
         .sheet(isPresented: $showUnknownScanSheet) {
-            UnknownDeviceScanSheet()
+            UnknownDeviceScanSheet(preferences: preferences)
+        }
+        .sheet(item: $renamingDevice) { device in
+            DeviceAliasEditorSheet(
+                device: device,
+                currentAlias: preferences.customAlias(for: device.id),
+                onSave: { newAlias in
+                    preferences.setAlias(newAlias, for: device.id)
+                    let effective = preferences.resolvedName(for: device)
+                    showToast("已将设备名称更新为「\(effective)」")
+                }
+            )
+        }
+        .onAppear {
+            syncPinnedStatusBar()
+        }
+        .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        }
+        .onChange(of: store.snapshot.devices) { _, _ in
+            syncPinnedStatusBar()
+        }
+        .onChange(of: preferences.pinnedDeviceIDs) { _, _ in
+            syncPinnedStatusBar()
+        }
+        .onChange(of: preferences.customAliases) { _, _ in
+            syncPinnedStatusBar()
+        }
+        .onChange(of: preferences.hiddenDeviceIDs) { _, _ in
+            syncPinnedStatusBar()
         }
     }
 
@@ -41,68 +158,61 @@ struct MenuBarPopoverView: View {
                     Text("设备电量")
                         .font(.system(size: 14, weight: .semibold))
                     if lowBatteryCount > 0 {
-                        Text("\(lowBatteryCount) 低电量")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Color(nsColor: .systemOrange))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color(nsColor: .systemOrange).opacity(0.16))
-                            )
+                        AppleMicroPill(
+                            "\(lowBatteryCount) 低电量",
+                            tint: Color(nsColor: .systemOrange),
+                            isTintedBackground: true
+                        )
+                    }
+                    if activePinnedCount > 0 {
+                        AppleMicroPill(
+                            "固定 \(activePinnedCount)",
+                            systemImage: "pin.fill",
+                            tint: Color.accentColor,
+                            isTintedBackground: true
+                        )
                     }
                 }
                 Text(subtitleText)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button {
+            HeaderIconButton(
+                systemImage: store.useShowcasePreview ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
+                isActive: store.useShowcasePreview,
+                helpText: store.useShowcasePreview ? "退出 Apple HIG 预览数据并切回真机采集" : "预览 Apple HIG 全生态卡片视觉效果"
+            ) {
                 store.useShowcasePreview.toggle()
-            } label: {
-                Image(systemName: store.useShowcasePreview ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .symbolRenderingMode(.hierarchical)
-                    .frame(width: 26, height: 26)
             }
-            .buttonStyle(.plain)
-            .help(store.useShowcasePreview ? "退出 Apple HIG 预览数据并切回真机采集" : "预览 Apple HIG 全生态卡片视觉效果")
 
-            Button {
+            HeaderIconButton(
+                systemImage: "sensor.tag.radiowaves.forward.fill",
+                isActive: showUnknownScanSheet,
+                helpText: "30 秒未知 2.4G 接收器特征扫描向导"
+            ) {
                 showUnknownScanSheet = true
-            } label: {
-                Image(systemName: "sensor.tag.radiowaves.forward.fill")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .symbolRenderingMode(.hierarchical)
-                    .frame(width: 26, height: 26)
             }
-            .buttonStyle(.plain)
-            .help("30 秒未知 2.4G 接收器特征扫描向导")
 
-            Button {
+            HeaderIconButton(
+                systemImage: "arrow.clockwise",
+                isActive: false,
+                isSpinning: store.isRefreshing && !reduceMotion,
+                helpText: "立即刷新全部通道"
+            ) {
                 Task { await store.refreshNow(userInitiated: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .rotationEffect(.degrees(store.isRefreshing ? 360 : 0))
-                    .animation(
-                        store.isRefreshing ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default,
-                        value: store.isRefreshing
-                    )
-                    .frame(width: 26, height: 26)
             }
-            .buttonStyle(.plain)
-            .help("立即刷新全部通道")
         }
     }
 
     private var subtitleText: String {
         if store.useShowcasePreview {
-            return "Apple HIG 设计预览模式 · \(store.snapshot.devices.count) 台设备"
+            return "Apple HIG 设计预览 · \(visibleDevices.count) 台展示设备"
         }
-        return "\(store.snapshot.hostName) · \(store.snapshot.devices.count) 台在线外设"
+        return "\(store.snapshot.hostName) · \(visibleDevices.count) 台外设"
     }
 
     // MARK: - Iconic Apple 4-Ring Bento Strip
@@ -110,31 +220,79 @@ struct MenuBarPopoverView: View {
     private var featuredRingsStrip: some View {
         AppleGlassSurface {
             HStack(spacing: 0) {
-                ForEach(Array(store.snapshot.devices.prefix(4))) { dev in
-                    VStack(spacing: 6) {
-                        AppleBatteryRingGauge(device: dev, diameter: 46, lineWidth: 4.4)
-                        Text("\(dev.capacityPct)%")
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                        Text(dev.displayName)
+                ForEach(Array(visibleDevices.prefix(4))) { dev in
+                    let resolvedName = preferences.resolvedName(for: dev)
+                    let pinned = preferences.isPinned(dev.id)
+                    VStack(spacing: 5) {
+                        AppleBatteryRingGauge(
+                            device: dev,
+                            diameter: 45,
+                            lineWidth: 4.4,
+                            displayNameOverride: resolvedName
+                        )
+                        HStack(spacing: 2) {
+                            if pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 7.5, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text("\(dev.capacityPct)%")
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                        }
+                        Text(resolvedName)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .frame(maxWidth: 68)
                     }
                     .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        deviceContextMenuItems(for: dev, isHidden: false)
+                    }
                 }
             }
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .padding(.horizontal, 6)
         }
     }
 
-    // MARK: - Device Detail Rows / Empty State
+    // MARK: - Category Filter Capsule Strip
+
+    private var categoryFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(availableFilters) { category in
+                    let count = visibleDevices.filter { category.matches($0) }.count
+                    let isSelected = selectedFilter == category
+                    FilterCapsuleButton(
+                        title: category.title,
+                        systemImage: category.symbolName,
+                        count: count,
+                        isSelected: isSelected
+                    ) {
+                        if reduceMotion {
+                            selectedFilter = category
+                        } else {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                selectedFilter = category
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 1)
+            .padding(.vertical, 1)
+        }
+    }
+
+    // MARK: - Device Detail Rows / Empty States
 
     @ViewBuilder
     private var deviceCardsSection: some View {
-        if store.snapshot.devices.isEmpty {
+        if allDevices.isEmpty {
             AppleGlassSurface {
                 VStack(spacing: 8) {
                     Image(systemName: "battery.100percent.bolt")
@@ -152,15 +310,131 @@ struct MenuBarPopoverView: View {
                 .padding(.vertical, 20)
                 .padding(.horizontal, 14)
             }
+        } else if visibleDevices.isEmpty {
+            AppleGlassSurface {
+                VStack(spacing: 8) {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 22, weight: .light))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                    Text("全部 \(hiddenDevices.count) 台设备已隐藏")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Button("恢复显示全部设备") {
+                        preferences.unhideAll()
+                        selectedFilter = .all
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 14)
+            }
+        } else if filteredVisibleDevices.isEmpty {
+            AppleGlassSurface(style: .recessed) {
+                HStack(spacing: 10) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("「\(selectedFilter.title)」分类暂无匹配设备")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("切换其他筛选胶囊或查看全部设备。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("全部") {
+                        selectedFilter = .all
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(11)
+            }
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 8) {
-                    ForEach(store.snapshot.devices) { dev in
-                        AppleGlassDeviceCard(device: dev)
+                VStack(spacing: 7) {
+                    ForEach(filteredVisibleDevices) { dev in
+                        AppleGlassDeviceCard(
+                            device: dev,
+                            displayNameOverride: preferences.resolvedName(for: dev),
+                            isPinned: preferences.isPinned(dev.id),
+                            isHiddenDevice: false,
+                            actions: cardActions(for: dev, isHidden: false)
+                        )
                     }
                 }
             }
-            .frame(maxHeight: 310)
+            .frame(maxHeight: hiddenDevices.isEmpty ? 310 : 250)
+        }
+    }
+
+    // MARK: - Hidden Devices Collapsible Disclosure Section
+
+    private var hiddenDevicesSection: some View {
+        AppleGlassSurface(
+            cornerRadius: AppleDesignTokens.recessedCornerRadius,
+            style: .recessed
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Button {
+                        if reduceMotion {
+                            isHiddenSectionExpanded.toggle()
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                isHiddenSectionExpanded.toggle()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .rotationEffect(.degrees(isHiddenSectionExpanded ? 90 : 0))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("已隐藏设备")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            AppleMicroPill("\(hiddenDevices.count)")
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("全部恢复") {
+                        preferences.unhideAll()
+                        isHiddenSectionExpanded = false
+                        showToast("已恢复显示全部隐藏设备")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                }
+
+                if isHiddenSectionExpanded {
+                    VStack(spacing: 6) {
+                        ForEach(hiddenDevices) { dev in
+                            HStack(spacing: 6) {
+                                AppleGlassDeviceCard(
+                                    device: dev,
+                                    displayNameOverride: preferences.resolvedName(for: dev),
+                                    isPinned: false,
+                                    isHiddenDevice: true,
+                                    actions: cardActions(for: dev, isHidden: true)
+                                )
+                            }
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
     }
 
@@ -177,6 +451,13 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
+            Text("右键卡片可固定或重命名")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+
+            Spacer()
+
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {
@@ -188,4 +469,335 @@ struct MenuBarPopoverView: View {
         }
         .padding(.top, 2)
     }
+
+    // MARK: - Context Menu & Action Helpers
+
+    private func cardActions(for device: UnifiedDeviceSnapshot, isHidden: Bool) -> AppleDeviceCardActions {
+        AppleDeviceCardActions(
+            onTogglePin: {
+                let wasPinned = preferences.isPinned(device.id)
+                preferences.togglePin(for: device.id)
+                let name = preferences.resolvedName(for: device)
+                showToast(wasPinned ? "已取消固定「\(name)」" : "已固定「\(name)」到菜单栏")
+            },
+            onRename: {
+                renamingDevice = device
+            },
+            onToggleHide: {
+                let name = preferences.resolvedName(for: device)
+                preferences.setHidden(!isHidden, for: device.id)
+                showToast(isHidden ? "已恢复显示「\(name)」" : "已隐藏「\(name)」")
+            },
+            onCopyDiagnostics: {
+                copyDiagnostics(for: device)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func deviceContextMenuItems(for device: UnifiedDeviceSnapshot, isHidden: Bool) -> some View {
+        let actions = cardActions(for: device, isHidden: isHidden)
+        let pinned = preferences.isPinned(device.id)
+
+        if !isHidden {
+            Button {
+                actions.onTogglePin()
+            } label: {
+                Label(
+                    pinned ? "取消固定菜单栏" : "固定到菜单栏",
+                    systemImage: pinned ? "pin.slash" : "pin"
+                )
+            }
+        }
+
+        Button {
+            actions.onRename()
+        } label: {
+            Label("自定义设备别名…", systemImage: "pencil")
+        }
+
+        Button {
+            actions.onToggleHide()
+        } label: {
+            Label(
+                isHidden ? "取消隐藏设备" : "隐藏此设备",
+                systemImage: isHidden ? "eye" : "eye.slash"
+            )
+        }
+
+        Divider()
+
+        Button {
+            actions.onCopyDiagnostics()
+        } label: {
+            Label("复制单设备诊断信息", systemImage: "doc.on.doc")
+        }
+    }
+
+    private func copyDiagnostics(for device: UnifiedDeviceSnapshot) {
+        let resolvedName = preferences.resolvedName(for: device)
+        let summary = AppleDesignTokens.diagnosticSummary(for: device, resolvedName: resolvedName)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(summary, forType: .string)
+        showToast("已复制「\(resolvedName)」诊断信息")
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        if reduceMotion {
+            toastMessage = message
+        } else {
+            withAnimation(.snappy(duration: 0.2)) {
+                toastMessage = message
+            }
+        }
+        toastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(2.1))
+            guard !Task.isCancelled else { return }
+            if reduceMotion {
+                toastMessage = nil
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+
+    private func toastBanner(_ message: String) -> some View {
+        let shape = Capsule(style: .continuous)
+        return HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .systemGreen))
+            Text(message)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background {
+            if reduceTransparency {
+                shape.fill(Color(nsColor: .controlBackgroundColor))
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+        .overlay {
+            shape.strokeBorder(
+                Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.12),
+                lineWidth: AppleDesignTokens.hairlineWidth
+            )
+        }
+        .shadow(color: Color.black.opacity(0.14), radius: 6, x: 0, y: 2)
+    }
+
+    private func syncPinnedStatusBar() {
+        PinnedMenuBarStatusController.shared.sync(
+            devices: store.snapshot.devices,
+            preferences: preferences
+        )
+    }
+}
+
+/// Circular macOS Control Center header action button with subtle hover pill feedback.
+private struct HeaderIconButton: View {
+    @State private var isHovered = false
+
+    let systemImage: String
+    let isActive: Bool
+    var isSpinning: Bool = false
+    let helpText: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isActive ? Color.accentColor : .primary)
+                .rotationEffect(.degrees(isSpinning ? 360 : 0))
+                .animation(
+                    isSpinning ? .linear(duration: 0.85).repeatForever(autoreverses: false) : .default,
+                    value: isSpinning
+                )
+                .frame(width: 26, height: 26)
+                .background {
+                    Circle()
+                        .fill(
+                            isActive
+                                ? Color.accentColor.opacity(0.15)
+                                : (isHovered ? Color.primary.opacity(0.08) : .clear)
+                        )
+                }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+    }
+}
+
+/// Interactive category filter capsule displayed beneath the 4-ring summary strip.
+private struct FilterCapsuleButton: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    let title: String
+    let systemImage: String
+    let count: Int
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let shape = Capsule(style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .opacity(isSelected ? 0.9 : 0.65)
+            }
+            .foregroundStyle(isSelected ? Color.white : .primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background {
+                if isSelected {
+                    shape.fill(Color.accentColor)
+                } else if reduceTransparency {
+                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                } else {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            shape.fill(
+                                Color.primary.opacity(
+                                    isHovered
+                                        ? (colorScheme == .dark ? 0.12 : 0.08)
+                                        : (colorScheme == .dark ? 0.05 : 0.03)
+                                )
+                            )
+                        }
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    isSelected
+                        ? Color.white.opacity(0.22)
+                        : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                    lineWidth: AppleDesignTokens.hairlineWidth
+                )
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Native macOS sheet for configuring or resetting a custom display alias on a tracked device.
+struct DeviceAliasEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    /// Target device snapshot being renamed.
+    let device: UnifiedDeviceSnapshot
+    /// Callback invoked with the new trimmed alias (or `nil` to restore hardware name).
+    let onSave: @MainActor (String?) -> Void
+
+    @State private var draftAlias: String
+
+    /// Creates the custom alias editor sheet.
+    ///
+    /// - Parameters:
+    ///   - device: Hardware device being customized.
+    ///   - currentAlias: Existing custom alias string, or empty if unset.
+    ///   - onSave: `@MainActor` save handler.
+    init(
+        device: UnifiedDeviceSnapshot,
+        currentAlias: String,
+        onSave: @escaping @MainActor (String?) -> Void
+    ) {
+        self.device = device
+        self.onSave = onSave
+        self._draftAlias = State(initialValue: currentAlias)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 11) {
+                AppleBatteryRingGauge(device: device, diameter: 40, lineWidth: 3.8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自定义设备别名")
+                        .font(.system(size: 14.5, weight: .semibold))
+                    Text("原始名称：\(device.displayName)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("输入自定义别名（留空则恢复默认名称）", text: $draftAlias)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        commitAndDismiss()
+                    }
+                Text("别名将同步显示于菜单栏弹窗、菜单栏固定读数与桌面 WidgetKit 小组件。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("恢复原名") {
+                    onSave(nil)
+                    dismiss()
+                }
+                .disabled(draftAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Spacer()
+
+                Button("取消") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("保存") {
+                    commitAndDismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 340)
+    }
+
+    private func commitAndDismiss() {
+        let trimmed = draftAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSave(trimmed.isEmpty ? nil : trimmed)
+        dismiss()
+    }
+}
+
+// MARK: - Xcode Canvas Previews
+
+#Preview("MenuBar Popover — Showcase") {
+    let store = BatteryDashboardStore()
+    let prefs = DevicePresentationPreferences(
+        initial: DevicePresentationSnapshot(
+            pinnedDeviceIDs: ["hid:3554:f503:vgn-dragonfly"],
+            customAliases: ["hid:3554:f503:vgn-dragonfly": "主力 VGN 鼠标"],
+            hiddenDeviceIDs: ["bt:magic-trackpad"]
+        ),
+        shouldPersist: false
+    )
+    MenuBarPopoverView(store: store, preferences: prefs)
+        .onAppear {
+            store.useShowcasePreview = true
+        }
 }
