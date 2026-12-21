@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Candidate battery byte telemetry entry discovered during the 30-second Vendor-Defined
@@ -31,7 +32,7 @@ public struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
     public let frameBytes: [UInt8]
     /// `true` when derived from real Rust HID telemetry; `false` for Showcase Preview demo samples.
     public let isLiveTelemetry: Bool
-    /// Hardware category used to preview `AppleBatteryRingGauge`.
+    /// Hardware category used to select the matching SF Symbol and preview snapshot.
     public let category: DeviceCategory
 
     /// Creates a candidate HID battery byte record.
@@ -184,15 +185,387 @@ public struct UnknownScanDriver {
     )
 }
 
-/// Apple Setup-Assistant-style sheet guiding the user through a 30-second power-cycle scan on
-/// Vendor-Defined HID Usage Pages (`0xFF00..0xFFFF`) for unrecognized 2.4GHz wireless receivers.
+// MARK: - Native System Settings Inline Receiver Scanner Section
+
+/// Native macOS System Settings (`Form(.grouped)`) inline section styled after macOS Bluetooth
+/// "Nearby Devices" for scanning unrecognized 2.4GHz Vendor-Defined (`0xFF00..0xFFFF`) HID
+/// receivers, selecting human-readable battery percentage candidates, and managing bound rules.
 ///
-/// Never fabricates frame counts or inserts hardcoded sample candidates during real hardware scans;
-/// demo samples are strictly restricted to `isShowcasePreview == true`.
+/// Bound to `@MainActor` via SwiftUI `View` conformance. Reuses `BatteryDashboardStore` live Rust
+/// scanner controls (`startUnknownScan`, `pollUnknownScan`, `stopUnknownScan`,
+/// `bindCustomHIDCandidate`, `removeCustomHIDRule`) while keeping `DevicePresentationPreferences`
+/// synchronized. Strictly prohibits fabricated frames or demo samples in real hardware mode.
+struct ReceiverScannerSettingsSection: View {
+    private static let totalScanDuration: TimeInterval = 30.0
+
+    /// Reactive battery dashboard store driving live Rust 2.4GHz HID scanning and rule persistence.
+    @Bindable var store: BatteryDashboardStore
+    /// Observable presentation preference store synchronizing local `boundHIDRules`.
+    @Bindable var preferences: DevicePresentationPreferences
+    /// Observable bilingual localization controller driving restart-free UI updates.
+    @Bindable var l10n: OmniL10n
+
+    @State private var isScanning = false
+    @State private var hasCompletedRealScan = false
+    @State private var scanStartDate: Date?
+    @State private var capturedFrameCount = 0
+    @State private var candidates: [CandidateBatteryByte] = []
+    @State private var rawCandidatesByID: [String: UnknownScanByteCandidate] = [:]
+    @State private var statusBannerText: String?
+    @State private var isStatusBannerError = false
+    @State private var bindingCandidateID: String?
+    @State private var removingRuleID: String?
+    @State private var scanLoopTask: Task<Void, Never>?
+
+    /// Creates the native System Settings inline receiver scanner section.
+    ///
+    /// - Parameters:
+    ///   - store: Reactive battery dashboard store.
+    ///   - preferences: Presentation preference store (defaults to `.shared`).
+    ///   - l10n: Observable localization controller (defaults to `.shared`).
+    init(
+        store: BatteryDashboardStore,
+        preferences: DevicePresentationPreferences = .shared,
+        l10n: OmniL10n = .shared
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.l10n = l10n
+    }
+
+    private var displayedBoundRules: [DisplayedBoundReceiverRule] {
+        ReceiverScannerHelper.mergedBoundRules(
+            rustRules: store.customHIDRules,
+            preferenceRules: preferences.boundHIDRules
+        )
+    }
+
+    var body: some View {
+        Section {
+            ReceiverScannerControlRow(
+                l10n: l10n,
+                isScanning: isScanning,
+                isShowcasePreview: store.useShowcasePreview,
+                scanStartDate: scanStartDate,
+                totalScanDuration: Self.totalScanDuration,
+                capturedFrameCount: capturedFrameCount,
+                onStartScan: startScan,
+                onStopScan: { stopScan(markCompleted: true) },
+                onLoadShowcaseSamples: loadShowcaseDemoSamples
+            )
+
+            if !candidates.isEmpty {
+                ReceiverScannerSubheaderRow(
+                    title: l10n.text(zh: "发现的候选电量", en: "Discovered Battery Candidates"),
+                    count: candidates.count
+                )
+
+                ForEach(candidates) { candidate in
+                    ReceiverCandidateRow(
+                        candidate: candidate,
+                        l10n: l10n,
+                        isBinding: bindingCandidateID == candidate.id,
+                        onBind: { bindCandidate(candidate) }
+                    )
+                }
+            } else if hasCompletedRealScan && !isScanning {
+                ReceiverScannerEmptyRow(
+                    capturedFrameCount: capturedFrameCount,
+                    l10n: l10n
+                )
+            }
+
+            if !displayedBoundRules.isEmpty {
+                ReceiverScannerSubheaderRow(
+                    title: l10n.text(zh: "已绑定接收器", en: "Bound Receivers"),
+                    count: displayedBoundRules.count
+                )
+
+                ForEach(displayedBoundRules) { rule in
+                    ReceiverBoundRuleRow(
+                        rule: rule,
+                        l10n: l10n,
+                        isRemoving: removingRuleID == rule.id,
+                        onRemove: { removeBoundRule(rule) }
+                    )
+                }
+            }
+
+            if let statusBannerText {
+                ReceiverScannerStatusRow(
+                    message: statusBannerText,
+                    isError: isStatusBannerError
+                )
+            }
+        } header: {
+            Text(l10n.text(zh: "未知 2.4GHz 接收器扫描", en: "Unknown 2.4GHz Receiver Scanner"))
+        } footer: {
+            Text(
+                l10n.text(
+                    zh: "仅监听 0xFF00–0xFFFF 厂商自定义页，绝不申请输入监控权限。",
+                    en: "Listens exclusively on 0xFF00–0xFFFF Vendor-Defined HID pages; never requests Input Monitoring."
+                )
+            )
+        }
+        .onAppear {
+            _ = store.reloadCustomHIDRules()
+        }
+        .onDisappear {
+            stopScan(markCompleted: false)
+        }
+        .onChange(of: store.useShowcasePreview) { _, isPreview in
+            if !isPreview {
+                candidates.removeAll { !$0.isLiveTelemetry }
+            }
+        }
+    }
+
+    // MARK: - Live Store Scan Lifecycle
+
+    private func startScan() {
+        stopScan(markCompleted: false)
+        statusBannerText = nil
+        isStatusBannerError = false
+        hasCompletedRealScan = false
+        candidates = []
+        rawCandidatesByID = [:]
+        capturedFrameCount = 0
+        scanStartDate = Date()
+        isScanning = true
+
+        scanLoopTask = Task { @MainActor in
+            let initial = store.startUnknownScan(durationSec: Int(Self.totalScanDuration))
+            guard !Task.isCancelled else { return }
+            applyStepResponse(initial)
+
+            guard let initial, initial.status == .scanning else {
+                isScanning = false
+                hasCompletedRealScan = true
+                return
+            }
+
+            let start = Date()
+            while !Task.isCancelled {
+                let elapsed = Date().timeIntervalSince(start)
+                if elapsed >= Self.totalScanDuration {
+                    let finalResp = store.stopUnknownScan()
+                    if let finalResp {
+                        applyStepResponse(finalResp)
+                    }
+                    isScanning = false
+                    hasCompletedRealScan = true
+                    break
+                }
+
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { break }
+
+                let poll = store.pollUnknownScan()
+                guard !Task.isCancelled else { break }
+                applyStepResponse(poll)
+
+                if poll?.status != .scanning {
+                    isScanning = false
+                    hasCompletedRealScan = true
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopScan(markCompleted: Bool) {
+        let wasScanning = isScanning
+        scanLoopTask?.cancel()
+        scanLoopTask = nil
+        isScanning = false
+        if wasScanning {
+            if markCompleted {
+                hasCompletedRealScan = true
+            }
+            if let finalResp = store.stopUnknownScan() {
+                applyStepResponse(finalResp)
+            }
+        }
+    }
+
+    private func applyStepResponse(_ response: UnknownScanStepResponse?) {
+        guard let response else {
+            capturedFrameCount = 0
+            candidates = []
+            rawCandidatesByID = [:]
+            return
+        }
+        capturedFrameCount = Int(response.capturedFrames)
+        var rawMap: [String: UnknownScanByteCandidate] = [:]
+        rawMap.reserveCapacity(response.byteCandidates.count)
+        let mapped = response.byteCandidates.map { item -> CandidateBatteryByte in
+            rawMap[item.id] = item
+            return ReceiverScannerHelper.mapByteCandidate(item)
+        }
+        rawCandidatesByID = rawMap
+        candidates = mapped
+
+        if let err = response.error, !err.isEmpty {
+            isStatusBannerError = true
+            statusBannerText = err
+        }
+    }
+
+    private func bindCandidate(_ candidate: CandidateBatteryByte) {
+        guard bindingCandidateID == nil else { return }
+        bindingCandidateID = candidate.id
+
+        Task { @MainActor in
+            defer { bindingCandidateID = nil }
+
+            if let raw = rawCandidatesByID[candidate.id] {
+                let resp = store.bindCustomHIDCandidate(raw)
+                guard let resp, resp.status != .error else {
+                    isStatusBannerError = true
+                    statusBannerText = resp?.error ?? l10n.text(
+                        zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
+                        en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                    )
+                    return
+                }
+                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                stopScan(markCompleted: false)
+                isStatusBannerError = false
+                statusBannerText = l10n.text(
+                    zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
+                    en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+                )
+                await store.refreshNow(userInitiated: false)
+                return
+            }
+
+            if !candidate.isLiveTelemetry {
+                guard store.useShowcasePreview else {
+                    candidates.removeAll { !$0.isLiveTelemetry }
+                    return
+                }
+                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                isStatusBannerError = false
+                statusBannerText = l10n.text(
+                    zh: "已保存预览绑定「\(candidate.deviceLabel)」(\(candidate.interpretedPct)%)",
+                    en: "Saved preview binding for “\(candidate.deviceLabel)” (\(candidate.interpretedPct)%)"
+                )
+                return
+            }
+
+            guard let (vid, pid) = ReceiverScannerHelper.parseVidPidHex(candidate.vidPidHex),
+                  let usagePage = ReceiverScannerHelper.parseHexUInt16(candidate.usagePageHex),
+                  let reportId = ReceiverScannerHelper.parseHexUInt8(candidate.reportIdHex)
+            else {
+                isStatusBannerError = true
+                statusBannerText = l10n.text(
+                    zh: "无法解析「\(candidate.deviceLabel)」的 HID 描述符",
+                    en: "Unable to parse HID descriptor for “\(candidate.deviceLabel)”"
+                )
+                return
+            }
+
+            let usageVal = candidate.usageHex.flatMap(ReceiverScannerHelper.parseHexUInt16)
+            let isInput = (candidate.reportKind ?? "input").lowercased() != "feature"
+            let profile = CustomHIDProfile(
+                usagePage: usagePage,
+                usage: (usageVal == 0) ? nil : usageVal,
+                reportKind: isInput ? "input" : "feature",
+                reportId: reportId,
+                readLength: candidate.readLength ?? max(candidate.frameBytes.count, candidate.byteOffset + 1),
+                trigger: isInput ? Array(repeating: 0, count: 17) : nil,
+                byteOffset: candidate.byteOffset
+            )
+            let resp = store.bindCustomHIDRule(
+                vendorID: vid,
+                productID: pid,
+                deviceLabel: candidate.deviceLabel,
+                profile: profile
+            )
+            guard let resp, resp.status != .error else {
+                isStatusBannerError = true
+                statusBannerText = resp?.error ?? l10n.text(
+                    zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
+                    en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                )
+                return
+            }
+            preferences.saveBoundHIDRule(candidate.toBoundRule())
+            stopScan(markCompleted: false)
+            isStatusBannerError = false
+            statusBannerText = l10n.text(
+                zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
+                en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+            )
+            await store.refreshNow(userInitiated: false)
+        }
+    }
+
+    private func removeBoundRule(_ rule: DisplayedBoundReceiverRule) {
+        guard removingRuleID == nil else { return }
+        removingRuleID = rule.id
+
+        Task { @MainActor in
+            defer { removingRuleID = nil }
+
+            if rule.rustRuleID != nil {
+                let resp = store.removeCustomHIDRule(
+                    ruleID: rule.rustRuleID,
+                    vendorID: rule.vendorID,
+                    productID: rule.productID
+                )
+                guard let resp, resp.status != .error else {
+                    isStatusBannerError = true
+                    statusBannerText = resp?.error ?? l10n.text(
+                        zh: "移除「\(rule.deviceLabel)」失败，请重试",
+                        en: "Failed to remove “\(rule.deviceLabel)”. Please retry."
+                    )
+                    return
+                }
+                for prefID in rule.preferenceRuleIDs {
+                    preferences.removeBoundHIDRule(id: prefID)
+                }
+                isStatusBannerError = false
+                statusBannerText = l10n.text(
+                    zh: "已移除「\(rule.deviceLabel)」",
+                    en: "Removed “\(rule.deviceLabel)”"
+                )
+                await store.refreshNow(userInitiated: false)
+                return
+            }
+
+            for prefID in rule.preferenceRuleIDs {
+                preferences.removeBoundHIDRule(id: prefID)
+            }
+            isStatusBannerError = false
+            statusBannerText = l10n.text(
+                zh: "已移除「\(rule.deviceLabel)」",
+                en: "Removed “\(rule.deviceLabel)”"
+            )
+        }
+    }
+
+    /// Loads illustrative demo candidates **strictly** when `store.useShowcasePreview == true`.
+    private func loadShowcaseDemoSamples() {
+        guard store.useShowcasePreview else { return }
+        statusBannerText = nil
+        isStatusBannerError = false
+        rawCandidatesByID = [:]
+        candidates = ReceiverScannerHelper.showcaseDemoCandidates(l10n: l10n)
+    }
+}
+
+// MARK: - Backward-Compatible Thin Sheet Wrapper
+
+/// Thin native macOS grouped-form sheet wrapper preserving the legacy `UnknownDeviceScanSheet`
+/// signature for cross-lane compatibility while presenting the same restrained Bluetooth
+/// "Nearby Devices" scanner experience without oversized rings or promotional badges.
+///
+/// Bound to `@MainActor` via SwiftUI `View` conformance. Never fabricates frame counts or inserts
+/// hardcoded sample candidates during real hardware scans; demo samples are strictly restricted to
+/// `isShowcasePreview == true`.
 struct UnknownDeviceScanSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Observable preference store persisting locally bound unknown-HID byte rules.
     @Bindable var preferences: DevicePresentationPreferences
@@ -210,9 +583,10 @@ struct UnknownDeviceScanSheet: View {
     @State private var scanStartDate: Date?
     @State private var capturedFrameCount = 0
     @State private var candidates: [CandidateBatteryByte] = []
-    @State private var selectedCandidateID: String?
     @State private var statusBannerText: String?
     @State private var isStatusBannerError = false
+    @State private var bindingCandidateID: String?
+    @State private var removingRuleID: String?
     @State private var scanLoopTask: Task<Void, Never>?
     @State private var stopScanTask: Task<Void, Never>?
 
@@ -235,459 +609,117 @@ struct UnknownDeviceScanSheet: View {
         self.driver = driver
     }
 
-    private var lang: ResolvedLanguage {
-        l10n.resolved
-    }
-
-    private var selectedCandidate: CandidateBatteryByte? {
-        candidates.first { $0.id == selectedCandidateID }
+    private var displayedBoundRules: [DisplayedBoundReceiverRule] {
+        ReceiverScannerHelper.mergedBoundRules(
+            rustRules: [],
+            preferenceRules: preferences.boundHIDRules
+        )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerSection
-
-            countdownAndGuideCard
-
-            if !candidates.isEmpty {
-                candidatesSection
-            } else if hasCompletedRealScan && !isScanning {
-                honestEmptyScanResultCard
-            }
-
-            if !preferences.boundHIDRules.isEmpty {
-                savedRulesSection
-            }
-
-            if let statusBannerText {
-                HStack(spacing: 6) {
-                    Image(systemName: isStatusBannerError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: isStatusBannerError ? .systemOrange : .systemGreen))
-                    Text(statusBannerText)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            footerActions
-        }
-        .padding(20)
-        .frame(width: 480)
-        .onDisappear {
-            stopScan()
-        }
-    }
-
-    // MARK: - Header
-
-    private var headerSection: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Color(nsColor: .systemBlue).opacity(0.14))
-                    .frame(width: 42, height: 42)
-                Image(systemName: "sensor.tag.radiowaves.forward.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color(nsColor: .systemBlue))
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(l10n.text(zh: "未知 2.4G 接收器特征扫描向导", en: "Unknown 2.4G Receiver Scanner"))
-                        .font(.system(size: 15, weight: .semibold))
-                    AppleMicroPill(
-                        l10n.text(zh: "零 TCC", en: "Zero TCC"),
-                        systemImage: "checkmark.shield",
-                        tint: Color(nsColor: .systemGreen),
-                        isTintedBackground: true
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    ReceiverScannerControlRow(
+                        l10n: l10n,
+                        isScanning: isScanning,
+                        isShowcasePreview: isShowcasePreview,
+                        scanStartDate: scanStartDate,
+                        totalScanDuration: Self.totalScanDuration,
+                        capturedFrameCount: capturedFrameCount,
+                        onStartScan: startScan,
+                        onStopScan: { stopScan(markCompleted: true) },
+                        onLoadShowcaseSamples: loadShowcaseDemoSamples
                     )
-                }
-                Text(
-                    l10n.text(
-                        zh: "仅监听 0xFF00–0xFFFF 厂商自定义集合 · 绝不触发输入监控权限",
-                        en: "Listens only on 0xFF00–0xFFFF vendor pages · Never triggers Input Monitoring"
-                    )
-                )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
 
-    // MARK: - 30s Smooth Circular Countdown & Setup Steps
-
-    private var countdownAndGuideCard: some View {
-        AppleGlassSurface {
-            HStack(alignment: .center, spacing: 16) {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isScanning)) { timeline in
-                    let remaining = remainingTime(at: timeline.date)
-                    let progress = max(0, min(1, remaining / Self.totalScanDuration))
-                    countdownRingView(remaining: remaining, progress: progress)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    stepRow(
-                        index: "1",
-                        title: l10n.text(zh: "保持 2.4G 接收器连接 Mac", en: "Keep Your 2.4G Receiver Plugged In"),
-                        detail: l10n.text(
-                            zh: "自动过滤 0xFF00–0xFFFF 厂商自定义页，不读取按键或鼠标坐标。",
-                            en: "Filters 0xFF00–0xFFFF vendor pages automatically without reading input events."
+                    if !candidates.isEmpty {
+                        ReceiverScannerSubheaderRow(
+                            title: l10n.text(zh: "发现的候选电量", en: "Discovered Battery Candidates"),
+                            count: candidates.count
                         )
-                    )
-                    stepRow(
-                        index: "2",
-                        title: l10n.text(zh: "开始扫描后拨动外设电源开关", en: "Power-Cycle the Peripheral While Scanning"),
-                        detail: l10n.text(
-                            zh: "捕获外设上电握手瞬间广播的真实候选电量字节。",
-                            en: "Captures live battery telemetry bytes broadcast during wireless wake-up."
-                        )
-                    )
-                    stepRow(
-                        index: "3",
-                        title: l10n.text(zh: "点选下方候选字节卡片并绑定", en: "Select a Candidate Byte and Bind"),
-                        detail: l10n.text(
-                            zh: "本地持久化偏移规则，后续自动静默读取电量。",
-                            en: "Saves the byte-offset rule locally for automatic future battery polling."
-                        )
-                    )
-                }
-            }
-            .padding(14)
-        }
-    }
 
-    private func countdownRingView(remaining: TimeInterval, progress: Double) -> some View {
-        let ringTint: Color = {
-            if !candidates.isEmpty && !isScanning {
-                return Color(nsColor: .systemGreen)
-            }
-            if isScanning && remaining <= 5.0 && candidates.isEmpty {
-                return Color(nsColor: .systemOrange)
-            }
-            return Color(nsColor: .systemBlue)
-        }()
-
-        let wholeSeconds = Int(ceil(remaining))
-        let stateLabel: String = {
-            if isScanning {
-                return l10n.text(zh: "监听中", en: "Scanning")
-            }
-            if !candidates.isEmpty {
-                return l10n.text(zh: "已捕获", en: "Found")
-            }
-            if hasCompletedRealScan {
-                return l10n.text(zh: "已完成", en: "Finished")
-            }
-            return l10n.text(zh: "待机", en: "Ready")
-        }()
-
-        return VStack(spacing: 6) {
-            ZStack {
-                if isScanning && !reduceMotion {
-                    Circle()
-                        .stroke(ringTint.opacity(0.18), lineWidth: 1.5)
-                        .frame(width: 96, height: 96)
-                        .scaleEffect(0.95 + 0.08 * sin(remaining * 3.5))
-                }
-
-                Circle()
-                    .stroke(
-                        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
-                        lineWidth: 6.5
-                    )
-
-                Circle()
-                    .trim(from: 0, to: isScanning ? progress : 1.0)
-                    .stroke(
-                        ringTint,
-                        style: StrokeStyle(lineWidth: 6.5, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-
-                VStack(spacing: 1) {
-                    Text("\(wholeSeconds)s")
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(isScanning ? .primary : .secondary)
-                    Text(stateLabel)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isScanning ? ringTint : .secondary)
-                }
-            }
-            .frame(width: 86, height: 86)
-
-            Text(
-                isScanning || hasCompletedRealScan
-                    ? l10n.text(
-                        zh: "已采 \(capturedFrameCount) 帧",
-                        en: "\(capturedFrameCount) \(capturedFrameCount == 1 ? "frame" : "frames")"
-                    )
-                    : l10n.text(zh: "30 秒窗口", en: "30s Window")
-            )
-                .font(.system(size: 10, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-        }
-        .frame(width: 96)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            l10n.text(zh: "30 秒未知接收器扫描倒计时", en: "30-second unknown receiver scan countdown")
-        )
-        .accessibilityValue(
-            isScanning
-                ? l10n.text(
-                    zh: "剩余 \(wholeSeconds) 秒，已捕获 \(capturedFrameCount) 帧",
-                    en: "\(wholeSeconds) seconds remaining, \(capturedFrameCount) frames captured"
-                )
-                : l10n.text(zh: "未在扫描", en: "Not scanning")
-        )
-    }
-
-    // MARK: - Honest Real-Mode Empty State
-
-    private var honestEmptyScanResultCard: some View {
-        AppleGlassSurface(
-            cornerRadius: AppleDesignTokens.recessedCornerRadius,
-            style: .recessed
-        ) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "waveform.path.ecg.rectangle")
-                    .font(.system(size: 18, weight: .medium))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(
-                        l10n.text(
-                            zh: "未捕获到电量特征帧",
-                            en: "No Battery Telemetry Frames Captured"
-                        )
-                    )
-                        .font(.system(size: 12.5, weight: .semibold))
-
-                    Text(
-                        l10n.text(
-                            zh: "本次扫描共采集 \(capturedFrameCount) 帧，未检测到外设发送电量特征字节，或该公版 2.4G 接收器固件不支持通过厂商 HID 页上报电量。可尝试重新拨动外设电源开关或切换充电线后再次扫描。",
-                            en: "Captured \(capturedFrameCount) frames during the scan without detecting any battery telemetry byte. The peripheral may not have broadcast battery status during the scan, or this generic 2.4G receiver firmware does not expose HID battery reporting."
-                        )
-                    )
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(12)
-        }
-    }
-
-    // MARK: - Candidate Battery Byte Interactive Cards
-
-    private var candidatesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(l10n.text(zh: "候选电量字节（点击选中绑定）", en: "Candidate Battery Bytes (Select to Bind)"))
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                AppleMicroPill(
-                    l10n.text(
-                        zh: "\(candidates.count) 项候选",
-                        en: "\(candidates.count) \(candidates.count == 1 ? "Candidate" : "Candidates")"
-                    ),
-                    tint: Color(nsColor: .systemBlue),
-                    isTintedBackground: true
-                )
-            }
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 7) {
-                    ForEach(candidates) { candidate in
-                        CandidateByteCard(
-                            candidate: candidate,
-                            isSelected: candidate.id == selectedCandidateID,
-                            language: lang
-                        ) {
-                            if reduceMotion {
-                                selectedCandidateID = candidate.id
-                            } else {
-                                withAnimation(.snappy(duration: 0.16)) {
-                                    selectedCandidateID = candidate.id
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: 196)
-        }
-    }
-
-    // MARK: - Saved Local Rules
-
-    private var savedRulesSection: some View {
-        AppleGlassSurface(
-            cornerRadius: AppleDesignTokens.recessedCornerRadius,
-            style: .recessed
-        ) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label(
-                        l10n.text(zh: "已绑定本地 HID 规则", en: "Bound Local HID Rules"),
-                        systemImage: "checkmark.seal.fill"
-                    )
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .systemGreen))
-                    Spacer()
-                    AppleMicroPill("\(preferences.boundHIDRules.count)")
-                }
-
-                ForEach(preferences.boundHIDRules.prefix(2)) { rule in
-                    HStack(spacing: 6) {
-                        Text(rule.deviceLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                        AppleMicroPill("\(rule.vidPidHex)")
-                        AppleMicroPill("Offset #\(rule.byteOffset) · \(rule.confirmedPercentage)%")
-                        Spacer()
-                        Button {
-                            Task {
-                                _ = await driver.removeRule(rule)
-                                preferences.removeBoundHIDRule(id: rule.id)
-                                isStatusBannerError = false
-                                statusBannerText = l10n.text(
-                                    zh: "已移除「\(rule.deviceLabel)」的本地规则",
-                                    en: "Removed local rule for “\(rule.deviceLabel)”"
-                                )
-                            }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(l10n.text(zh: "移除此本地绑定规则", en: "Remove local binding rule"))
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-        }
-    }
-
-    // MARK: - Footer Controls
-
-    private var footerActions: some View {
-        HStack(spacing: 8) {
-            if isShowcasePreview && !isScanning && candidates.isEmpty {
-                Button {
-                    loadShowcaseDemoSamples()
-                } label: {
-                    Label(
-                        l10n.text(zh: "载入预览演示样本", en: "Load Preview Samples"),
-                        systemImage: "sparkles.rectangle.stack"
-                    )
-                        .font(.system(size: 11.5))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .help(
-                    l10n.text(
-                        zh: "仅在 Showcase 预览模式下可用：载入示例特征帧以预览绑定卡片",
-                        en: "Showcase Preview only: load sample frames to inspect the binding UI"
-                    )
-                )
-            }
-
-            Spacer()
-
-            Button(l10n.text(zh: "关闭", en: "Close")) {
-                stopScan()
-                dismiss()
-            }
-            .keyboardShortcut(.cancelAction)
-
-            if let selected = selectedCandidate {
-                Button {
-                    Task {
-                        let bound = await driver.bindRule(selected)
-                        guard bound else {
-                            isStatusBannerError = true
-                            statusBannerText = l10n.text(
-                                zh: "保存「\(selected.deviceLabel)」规则失败，请重试",
-                                en: "Failed to save rule for “\(selected.deviceLabel)”. Please retry."
+                        ForEach(candidates) { candidate in
+                            ReceiverCandidateRow(
+                                candidate: candidate,
+                                l10n: l10n,
+                                isBinding: bindingCandidateID == candidate.id,
+                                onBind: { bindCandidate(candidate) }
                             )
-                            return
                         }
-                        preferences.saveBoundHIDRule(selected.toBoundRule())
-                        stopScan()
-                        isStatusBannerError = false
-                        statusBannerText = l10n.text(
-                            zh: "已保存「\(selected.deviceLabel)」Offset #\(selected.byteOffset) (\(selected.interpretedPct)%) 本地规则",
-                            en: "Saved local rule for “\(selected.deviceLabel)” Offset #\(selected.byteOffset) (\(selected.interpretedPct)%)"
+                    } else if hasCompletedRealScan && !isScanning {
+                        ReceiverScannerEmptyRow(
+                            capturedFrameCount: capturedFrameCount,
+                            l10n: l10n
                         )
                     }
-                } label: {
-                    Label(
-                        l10n.text(zh: "绑定并保存规则", en: "Bind & Save Rule"),
-                        systemImage: "checkmark.circle.fill"
+
+                    if !displayedBoundRules.isEmpty {
+                        ReceiverScannerSubheaderRow(
+                            title: l10n.text(zh: "已绑定接收器", en: "Bound Receivers"),
+                            count: displayedBoundRules.count
+                        )
+
+                        ForEach(displayedBoundRules) { rule in
+                            ReceiverBoundRuleRow(
+                                rule: rule,
+                                l10n: l10n,
+                                isRemoving: removingRuleID == rule.id,
+                                onRemove: { removeBoundRule(rule) }
+                            )
+                        }
+                    }
+
+                    if let statusBannerText {
+                        ReceiverScannerStatusRow(
+                            message: statusBannerText,
+                            isError: isStatusBannerError
+                        )
+                    }
+                } header: {
+                    Text(l10n.text(zh: "未知 2.4GHz 接收器扫描", en: "Unknown 2.4GHz Receiver Scanner"))
+                } footer: {
+                    Text(
+                        l10n.text(
+                            zh: "仅监听 0xFF00–0xFFFF 厂商自定义页，绝不申请输入监控权限。",
+                            en: "Listens exclusively on 0xFF00–0xFFFF Vendor-Defined HID pages; never requests Input Monitoring."
+                        )
                     )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(nsColor: .systemGreen))
             }
+            .formStyle(.grouped)
 
-            Button(
-                isScanning
-                    ? l10n.text(zh: "停止扫描", en: "Stop Scan")
-                    : l10n.text(zh: "开始 30 秒扫描", en: "Start 30s Scan")
-            ) {
-                if isScanning {
-                    stopScan()
-                } else {
-                    startScan()
+            Divider()
+
+            HStack {
+                Spacer()
+                Button(l10n.text(zh: "关闭", en: "Close")) {
+                    stopScan(markCompleted: false)
+                    dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
             }
-            .buttonStyle(.borderedProminent)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
-    }
-
-    private func stepRow(index: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(index)
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                .foregroundStyle(Color(nsColor: .systemBlue))
-                .frame(width: 18, height: 18)
-                .background(Circle().fill(Color(nsColor: .systemBlue).opacity(0.14)))
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                Text(detail)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 480, height: 400)
+        .onDisappear {
+            stopScan(markCompleted: false)
+        }
+        .onChange(of: isShowcasePreview) { _, isPreview in
+            if !isPreview {
+                candidates.removeAll { !$0.isLiveTelemetry }
             }
         }
     }
 
-    // MARK: - Scan Lifecycle & Real Driver Polling
-
-    private func remainingTime(at date: Date) -> TimeInterval {
-        guard isScanning, let start = scanStartDate else {
-            return Self.totalScanDuration
-        }
-        return max(0, Self.totalScanDuration - date.timeIntervalSince(start))
-    }
+    // MARK: - Driver-Backed Scan Lifecycle
 
     private func startScan() {
-        stopScan()
+        stopScan(markCompleted: false)
         statusBannerText = nil
         isStatusBannerError = false
         hasCompletedRealScan = false
         candidates = []
-        selectedCandidateID = nil
         capturedFrameCount = 0
         scanStartDate = Date()
         isScanning = true
@@ -734,13 +766,15 @@ struct UnknownDeviceScanSheet: View {
         }
     }
 
-    private func stopScan() {
+    private func stopScan(markCompleted: Bool) {
         let wasScanning = isScanning
         scanLoopTask?.cancel()
         scanLoopTask = nil
         isScanning = false
         if wasScanning {
-            hasCompletedRealScan = true
+            if markCompleted {
+                hasCompletedRealScan = true
+            }
             let stopClosure = driver.stopScan
             let previousStop = stopScanTask
             stopScanTask = Task { @MainActor in
@@ -753,24 +787,669 @@ struct UnknownDeviceScanSheet: View {
     private func applyPollResult(_ result: UnknownScanPollResult) {
         capturedFrameCount = max(0, result.capturedFrameCount)
         candidates = result.candidates
-        if let current = selectedCandidateID,
-           !candidates.contains(where: { $0.id == current }) {
-            selectedCandidateID = candidates.first?.id
-        } else if selectedCandidateID == nil {
-            selectedCandidateID = candidates.first?.id
-        }
         if let msg = result.statusMessage, !msg.isEmpty {
+            isStatusBannerError = true
             statusBannerText = msg
+        }
+    }
+
+    private func bindCandidate(_ candidate: CandidateBatteryByte) {
+        guard bindingCandidateID == nil else { return }
+        bindingCandidateID = candidate.id
+
+        Task { @MainActor in
+            defer { bindingCandidateID = nil }
+
+            if !candidate.isLiveTelemetry {
+                guard isShowcasePreview else {
+                    candidates.removeAll { !$0.isLiveTelemetry }
+                    return
+                }
+                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                isStatusBannerError = false
+                statusBannerText = l10n.text(
+                    zh: "已保存预览绑定「\(candidate.deviceLabel)」(\(candidate.interpretedPct)%)",
+                    en: "Saved preview binding for “\(candidate.deviceLabel)” (\(candidate.interpretedPct)%)"
+                )
+                return
+            }
+
+            let bound = await driver.bindRule(candidate)
+            guard bound else {
+                isStatusBannerError = true
+                statusBannerText = l10n.text(
+                    zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
+                    en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                )
+                return
+            }
+            preferences.saveBoundHIDRule(candidate.toBoundRule())
+            stopScan(markCompleted: false)
+            isStatusBannerError = false
+            statusBannerText = l10n.text(
+                zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
+                en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+            )
+        }
+    }
+
+    private func removeBoundRule(_ rule: DisplayedBoundReceiverRule) {
+        guard removingRuleID == nil else { return }
+        removingRuleID = rule.id
+
+        Task { @MainActor in
+            defer { removingRuleID = nil }
+            if let existing = preferences.boundHIDRules.first(where: { rule.preferenceRuleIDs.contains($0.id) }) {
+                _ = await driver.removeRule(existing)
+            }
+            for prefID in rule.preferenceRuleIDs {
+                preferences.removeBoundHIDRule(id: prefID)
+            }
+            isStatusBannerError = false
+            statusBannerText = l10n.text(
+                zh: "已移除「\(rule.deviceLabel)」",
+                en: "Removed “\(rule.deviceLabel)”"
+            )
         }
     }
 
     /// Loads illustrative demo candidates **strictly** when `isShowcasePreview == true`.
     private func loadShowcaseDemoSamples() {
         guard isShowcasePreview else { return }
-        let samples: [CandidateBatteryByte] = [
+        statusBannerText = nil
+        isStatusBannerError = false
+        candidates = ReceiverScannerHelper.showcaseDemoCandidates(l10n: l10n)
+    }
+}
+
+// MARK: - Shared Native Grouped Settings Rows
+
+/// Deduplicated display model merging persisted Rust `CustomHIDRule` entries with local
+/// `DevicePresentationPreferences.boundHIDRules` records.
+private struct DisplayedBoundReceiverRule: Identifiable, Equatable, Sendable {
+    /// Stable deduplication key (canonical uppercase `0xVID:0xPID` or rule ID fallback).
+    let id: String
+    /// User-visible peripheral label.
+    let deviceLabel: String
+    /// Canonical `0xVID:0xPID` string.
+    let vidPidHex: String
+    /// Vendor-Defined Usage Page string (e.g. `0xFF01`).
+    let usagePageHex: String
+    /// HID Report ID in hexadecimal (e.g. `0x06`).
+    let reportIdHex: String
+    /// Zero-based payload byte offset holding battery percentage.
+    let byteOffset: Int
+    /// Optional battery percentage recorded at bind time from local preferences.
+    let confirmedPercentage: UInt8?
+    /// Canonical Rust rule identifier (`hid:vid:pid`) when backed by `custom-profiles.v1.json`.
+    let rustRuleID: String?
+    /// Parsed USB Vendor ID, when available.
+    let vendorID: UInt16?
+    /// Parsed USB Product ID, when available.
+    let productID: UInt16?
+    /// Matching local `DevicePresentationPreferences.boundHIDRules` identifiers to remove in sync.
+    let preferenceRuleIDs: [String]
+    /// Inferred hardware category used for the row's SF Symbol icon.
+    let category: DeviceCategory
+}
+
+/// Top `LabeledContent` scan control row matching macOS System Settings Bluetooth "Nearby Devices".
+private struct ReceiverScannerControlRow: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Observable bilingual localization controller.
+    @Bindable var l10n: OmniL10n
+    /// Indicates whether a 30-second Vendor-Defined HID scan is currently running.
+    let isScanning: Bool
+    /// Enables the lightweight demo candidate trigger strictly in Showcase Preview mode.
+    let isShowcasePreview: Bool
+    /// Timestamp when the active scan started (`nil` when idle).
+    let scanStartDate: Date?
+    /// Total scan countdown duration in seconds.
+    let totalScanDuration: TimeInterval
+    /// Exact count of real Vendor-Defined HID frames captured in the current session.
+    let capturedFrameCount: Int
+    /// Action invoked when the user clicks "Scan Receivers…".
+    let onStartScan: () -> Void
+    /// Action invoked when the user clicks "Stop".
+    let onStopScan: () -> Void
+    /// Action invoked in Showcase Preview mode to load illustrative sample candidates.
+    let onLoadShowcaseSamples: () -> Void
+
+    private var secondaryForeground: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.84) : Color.secondary
+    }
+
+    var body: some View {
+        LabeledContent {
+            if isScanning {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+
+                    TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
+                        let wholeSeconds = remainingWholeSeconds(at: timeline.date)
+                        Text(
+                            l10n.text(
+                                zh: "\(wholeSeconds)s · \(capturedFrameCount) 帧",
+                                en: "\(wholeSeconds)s · \(capturedFrameCount) \(capturedFrameCount == 1 ? "frame" : "frames")"
+                            )
+                        )
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(secondaryForeground)
+                        .accessibilityLabel(
+                            l10n.text(
+                                zh: "正在扫描，剩余 \(wholeSeconds) 秒，已捕获 \(capturedFrameCount) 帧",
+                                en: "Scanning, \(wholeSeconds) seconds remaining, \(capturedFrameCount) frames captured"
+                            )
+                        )
+                    }
+
+                    Button(l10n.text(zh: "停止", en: "Stop"), action: onStopScan)
+                        .controlSize(.small)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    if isShowcasePreview {
+                        Button(l10n.text(zh: "加载演示候选", en: "Load Demo"), action: onLoadShowcaseSamples)
+                            .controlSize(.small)
+                            .help(
+                                l10n.text(
+                                    zh: "仅在预览模式下可用：载入示例候选以检查绑定与原始报文折叠",
+                                    en: "Showcase Preview only: load sample candidates to inspect binding and raw hex disclosure"
+                                )
+                            )
+                    }
+
+                    Button(l10n.text(zh: "扫描接收器…", en: "Scan Receivers…"), action: onStartScan)
+                        .controlSize(.small)
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n.text(zh: "附近未识别 2.4G 接收器", en: "Nearby Unrecognized 2.4G Receivers"))
+                Text(
+                    l10n.text(
+                        zh: "在 30 秒扫描期内拨动一次未识别 2.4G 外设电源开关",
+                        en: "Toggle an unrecognized 2.4G peripheral's power switch during the 30s scan"
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(secondaryForeground)
+            }
+        }
+    }
+
+    private func remainingWholeSeconds(at date: Date) -> Int {
+        guard isScanning, let start = scanStartDate else {
+            return Int(totalScanDuration)
+        }
+        let remaining = max(0, totalScanDuration - date.timeIntervalSince(start))
+        return Int(ceil(remaining))
+    }
+}
+
+/// Compact inline subheader separating candidate results and bound receiver rules inside a Section.
+private struct ReceiverScannerSubheaderRow: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Localized subheader title.
+    let title: String
+    /// Item count displayed in rounded monospaced digits.
+    let count: Int
+
+    private var secondaryForeground: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.84) : Color.secondary
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(secondaryForeground)
+            Spacer()
+            Text("\(count)")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(secondaryForeground)
+        }
+    }
+}
+
+/// Native macOS settings row presenting a discovered candidate battery percentage with a
+/// human-centric right-side percentage + "Bind" action and collapsed-by-default raw hex disclosure.
+private struct ReceiverCandidateRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Candidate battery byte telemetry entry.
+    let candidate: CandidateBatteryByte
+    /// Observable bilingual localization controller.
+    @Bindable var l10n: OmniL10n
+    /// Disables the Bind button while persistence is in flight.
+    let isBinding: Bool
+    /// Invoked when the user confirms binding this candidate percentage.
+    let onBind: () -> Void
+
+    @State private var isRawHexExpanded = false
+
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var secondaryForeground: Color {
+        isHighContrast ? Color.primary.opacity(0.84) : Color.secondary
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: AppleDesignTokens.symbolName(for: candidate.category))
+                    .font(.system(size: 15, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(isHighContrast ? Color.primary : Color.secondary)
+                    .frame(width: 22, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(candidate.deviceLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(1)
+
+                        if !candidate.isLiveTelemetry {
+                            Text(l10n.text(zh: "预览样本", en: "Demo"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(secondaryForeground)
+                        }
+                    }
+
+                    Text("\(candidate.vidPidHex) · Report \(candidate.reportIdHex) · Offset #\(candidate.byteOffset)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(secondaryForeground)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 8)
+
+                Text("\(candidate.interpretedPct)%")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+
+                Button(l10n.text(zh: "绑定", en: "Bind"), action: onBind)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBinding)
+            }
+
+            DisclosureGroup(isExpanded: $isRawHexExpanded) {
+                rawHexPayloadView
+                    .padding(.top, 4)
+            } label: {
+                Text(l10n.text(zh: "查看原始报文", en: "Raw Hex"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondaryForeground)
+            }
+            .padding(.leading, 32)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var rawHexPayloadView: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("UsagePage \(candidate.usagePageHex)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(secondaryForeground)
+
+                if let kind = candidate.reportKind, !kind.isEmpty {
+                    Text(kind.uppercased())
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(secondaryForeground)
+                }
+
+                Text("\(candidate.rawByteHex) → \(candidate.interpretedPct)%")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 4)
+
+                if let mv = candidate.voltageMv {
+                    Text("\(mv) mV")
+                        .font(.system(size: 10, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(secondaryForeground)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(candidate.frameBytes.enumerated()), id: \.offset) { offset, byte in
+                        let isTarget = offset == candidate.byteOffset
+                        Text(String(format: "%02X", byte))
+                            .font(.system(size: 10, weight: isTarget ? .bold : .regular, design: .monospaced))
+                            .foregroundStyle(isTarget ? Color.white : secondaryForeground)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 2)
+                            .background {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(byteChipFill(isTarget: isTarget))
+                            }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(rawHexContainerFill)
+        }
+        .overlay {
+            if isHighContrast || reduceTransparency {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(isHighContrast ? 0.34 : 0.14),
+                        lineWidth: isHighContrast ? 1.0 : 0.5
+                    )
+            }
+        }
+    }
+
+    private var rawHexContainerFill: Color {
+        if reduceTransparency {
+            return Color(nsColor: .controlBackgroundColor)
+        }
+        return Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035)
+    }
+
+    private func byteChipFill(isTarget: Bool) -> Color {
+        if isTarget {
+            return Color.accentColor
+        }
+        if reduceTransparency {
+            return Color(nsColor: .windowBackgroundColor)
+        }
+        return Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06)
+    }
+}
+
+/// Native macOS settings row displaying a bound custom 2.4GHz HID receiver with a "Remove" button.
+private struct ReceiverBoundRuleRow: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Deduplicated bound receiver rule metadata.
+    let rule: DisplayedBoundReceiverRule
+    /// Observable bilingual localization controller.
+    @Bindable var l10n: OmniL10n
+    /// Disables the Remove button while persistence is in flight.
+    let isRemoving: Bool
+    /// Invoked when the user clicks "Remove".
+    let onRemove: () -> Void
+
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var secondaryForeground: Color {
+        isHighContrast ? Color.primary.opacity(0.84) : Color.secondary
+    }
+
+    private var metadataLine: String {
+        if let pct = rule.confirmedPercentage {
+            return "\(rule.vidPidHex) · Report \(rule.reportIdHex) · Offset #\(rule.byteOffset) · \(pct)%"
+        }
+        return "\(rule.vidPidHex) · Report \(rule.reportIdHex) · Offset #\(rule.byteOffset)"
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: AppleDesignTokens.symbolName(for: rule.category))
+                .font(.system(size: 15, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isHighContrast ? Color.primary : Color.secondary)
+                .frame(width: 22, alignment: .center)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.deviceLabel)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+
+                Text(metadataLine)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(secondaryForeground)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(l10n.text(zh: "移除", en: "Remove"), action: onRemove)
+                .controlSize(.small)
+                .disabled(isRemoving)
+        }
+        .padding(.vertical, 1)
+    }
+}
+
+/// Honest inline empty state rendered when a real hardware scan completes with zero candidates.
+private struct ReceiverScannerEmptyRow: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Exact number of real frames observed during the completed scan.
+    let capturedFrameCount: Int
+    /// Observable bilingual localization controller.
+    @Bindable var l10n: OmniL10n
+
+    private var secondaryForeground: Color {
+        colorSchemeContrast == .increased ? Color.primary.opacity(0.84) : Color.secondary
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 13))
+                .foregroundStyle(secondaryForeground)
+                .padding(.top, 1)
+
+            Text(
+                l10n.text(
+                    zh: "本次共采集 \(capturedFrameCount) 帧，未发现电量特征字节。外设可能未在扫描期唤醒，或接收器固件不支持厂商 HID 电量上报。",
+                    en: "Captured \(capturedFrameCount) frames with no battery byte detected. The peripheral may not have woken during the scan, or this receiver firmware does not expose vendor HID battery telemetry."
+                )
+            )
+            .font(.caption)
+            .foregroundStyle(secondaryForeground)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Concise inline feedback line surfaced after binding, removing, or encountering a scanner error.
+private struct ReceiverScannerStatusRow: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Localized feedback text.
+    let message: String
+    /// `true` when reporting an error or validation refusal; `false` for confirmation feedback.
+    let isError: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(nsColor: isError ? .systemOrange : .systemGreen))
+
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(colorSchemeContrast == .increased ? Color.primary : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - Pure Mapping, Deduplication & Preview Helpers
+
+/// Stateless, `Sendable` helpers mapping Rust scanner responses, deduplicating bound rules,
+/// and generating strictly gated Showcase Preview demo candidates.
+private enum ReceiverScannerHelper: Sendable {
+    /// Converts a live Rust `UnknownScanByteCandidate` into a UI `CandidateBatteryByte`.
+    static func mapByteCandidate(_ item: UnknownScanByteCandidate) -> CandidateBatteryByte {
+        let bytes = parseSampleHexBytes(item.sampleHex)
+        let confidence = item.changedFromBaseline
+            ? min(0.98, 0.88 + Double(min(item.observationCount, 5)) * 0.02)
+            : min(0.84, 0.68 + Double(min(item.observationCount, 5)) * 0.03)
+        return CandidateBatteryByte(
+            id: item.id,
+            deviceLabel: item.productName,
+            vidPidHex: "\(item.vendorHex):\(item.productHex)",
+            usagePageHex: String(format: "0x%04X", item.usagePage),
+            usageHex: item.usage == 0 ? nil : String(format: "0x%04X", item.usage),
+            reportIdHex: String(format: "0x%02X", item.reportId),
+            reportKind: item.reportKind,
+            readLength: item.readLength,
+            byteOffset: item.byteOffset,
+            interpretedPct: item.percent,
+            voltageMv: nil,
+            confidence: confidence,
+            frameBytes: bytes.isEmpty ? [item.reportId, item.rawValue] : bytes,
+            isLiveTelemetry: true,
+            category: inferCategory(from: item.productName)
+        )
+    }
+
+    /// Merges and deduplicates persisted Rust `CustomHIDRule` entries with local
+    /// `BoundUnknownHIDRule` entries by canonical uppercase `0xVID:0xPID`.
+    static func mergedBoundRules(
+        rustRules: [CustomHIDRule],
+        preferenceRules: [BoundUnknownHIDRule]
+    ) -> [DisplayedBoundReceiverRule] {
+        var result: [DisplayedBoundReceiverRule] = []
+        var coveredVidPids = Set<String>()
+
+        for rustRule in rustRules {
+            let vidPid = "\(rustRule.vendorHex):\(rustRule.productHex)"
+            let key = vidPid.uppercased()
+            coveredVidPids.insert(key)
+
+            let matchingPrefs = preferenceRules.filter { $0.vidPidHex.uppercased() == key }
+            result.append(
+                DisplayedBoundReceiverRule(
+                    id: key,
+                    deviceLabel: rustRule.deviceLabel,
+                    vidPidHex: vidPid,
+                    usagePageHex: String(format: "0x%04X", rustRule.profile.usagePage),
+                    reportIdHex: String(format: "0x%02X", rustRule.profile.reportId),
+                    byteOffset: rustRule.profile.byteOffset,
+                    confirmedPercentage: matchingPrefs.first?.confirmedPercentage,
+                    rustRuleID: rustRule.id,
+                    vendorID: rustRule.vendorId,
+                    productID: rustRule.productId,
+                    preferenceRuleIDs: matchingPrefs.map(\.id),
+                    category: inferCategory(from: rustRule.deviceLabel)
+                )
+            )
+        }
+
+        for prefRule in preferenceRules {
+            let key = prefRule.vidPidHex.uppercased()
+            guard !coveredVidPids.contains(key) else { continue }
+            coveredVidPids.insert(key)
+
+            let matchingPrefs = preferenceRules.filter { $0.vidPidHex.uppercased() == key }
+            let parsed = parseVidPidHex(prefRule.vidPidHex)
+            result.append(
+                DisplayedBoundReceiverRule(
+                    id: key.isEmpty ? prefRule.id : key,
+                    deviceLabel: prefRule.deviceLabel,
+                    vidPidHex: prefRule.vidPidHex,
+                    usagePageHex: prefRule.usagePageHex,
+                    reportIdHex: prefRule.reportIdHex,
+                    byteOffset: prefRule.byteOffset,
+                    confirmedPercentage: prefRule.confirmedPercentage,
+                    rustRuleID: nil,
+                    vendorID: parsed?.0,
+                    productID: parsed?.1,
+                    preferenceRuleIDs: matchingPrefs.map(\.id),
+                    category: inferCategory(from: prefRule.deviceLabel)
+                )
+            )
+        }
+
+        return result
+    }
+
+    /// Parses a whitespace-delimited hexadecimal byte dump into `[UInt8]`.
+    static func parseSampleHexBytes(_ hex: String) -> [UInt8] {
+        hex.split(whereSeparator: \.isWhitespace).compactMap { token in
+            let cleaned = (token.hasPrefix("0x") || token.hasPrefix("0X"))
+                ? String(token.dropFirst(2))
+                : String(token)
+            return UInt8(cleaned, radix: 16)
+        }
+    }
+
+    /// Parses a canonical `"0xVID:0xPID"` string into `(UInt16, UInt16)`.
+    static func parseVidPidHex(_ raw: String) -> (UInt16, UInt16)? {
+        let parts = raw.split(separator: ":")
+        guard parts.count == 2,
+              let vid = parseHexUInt16(String(parts[0])),
+              let pid = parseHexUInt16(String(parts[1]))
+        else {
+            return nil
+        }
+        return (vid, pid)
+    }
+
+    /// Parses a hexadecimal `UInt16` token with optional `0x` prefix.
+    static func parseHexUInt16(_ raw: String) -> UInt16? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
+            ? String(trimmed.dropFirst(2))
+            : trimmed
+        return UInt16(stripped, radix: 16)
+    }
+
+    /// Parses a hexadecimal `UInt8` token with optional `0x` prefix.
+    static func parseHexUInt8(_ raw: String) -> UInt8? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = (trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X"))
+            ? String(trimmed.dropFirst(2))
+            : trimmed
+        return UInt8(stripped, radix: 16)
+    }
+
+    /// Infers a matching `DeviceCategory` SF Symbol classification from a USB product name.
+    static func inferCategory(from productName: String) -> DeviceCategory {
+        let lower = productName.lowercased()
+        if lower.contains("keyboard") || lower.contains("kbd") || lower.contains("键盘") {
+            return .keyboard
+        }
+        if lower.contains("headset") || lower.contains("headphone") || lower.contains("耳机") {
+            return .headset
+        }
+        if lower.contains("controller") || lower.contains("gamepad") || lower.contains("手柄") {
+            return .controller
+        }
+        if lower.contains("trackpad") || lower.contains("触控板") {
+            return .trackpad
+        }
+        return .mouse
+    }
+
+    /// Builds illustrative sample candidates **exclusively** for Showcase Preview UI inspection.
+    @MainActor
+    static func showcaseDemoCandidates(l10n: OmniL10n) -> [CandidateBatteryByte] {
+        [
             CandidateBatteryByte(
                 id: "0x1A2C:0x7FFF:0xFF01:0x06:4",
-                deviceLabel: l10n.text(zh: "2.4G 无线机械键盘（预览样本）", en: "2.4G Wireless Keyboard (Demo)"),
+                deviceLabel: l10n.text(zh: "2.4G 无线机械键盘", en: "2.4G Wireless Keyboard"),
                 vidPidHex: "0x1A2C:0x7FFF",
                 usagePageHex: "0xFF01",
                 usageHex: "0x0001",
@@ -778,16 +1457,16 @@ struct UnknownDeviceScanSheet: View {
                 reportKind: "input",
                 readLength: 8,
                 byteOffset: 4,
-                interpretedPct: 64,
-                voltageMv: 3910,
+                interpretedPct: 75,
+                voltageMv: 3980,
                 confidence: 0.94,
-                frameBytes: [0x06, 0x01, 0xA0, 0x00, 0x40, 0x0F, 0x46, 0x2B],
+                frameBytes: [0x06, 0x01, 0xA0, 0x00, 0x4B, 0x0F, 0x8C, 0x2B],
                 isLiveTelemetry: false,
                 category: .keyboard
             ),
             CandidateBatteryByte(
                 id: "0x1A2C:0x7FFF:0xFF01:0x06:6",
-                deviceLabel: l10n.text(zh: "2.4G 无线机械键盘（预览样本）", en: "2.4G Wireless Keyboard (Demo)"),
+                deviceLabel: l10n.text(zh: "2.4G 无线鼠标", en: "2.4G Wireless Mouse"),
                 vidPidHex: "0x1A2C:0x7FFF",
                 usagePageHex: "0xFF01",
                 usageHex: "0x0001",
@@ -795,149 +1474,32 @@ struct UnknownDeviceScanSheet: View {
                 reportKind: "input",
                 readLength: 8,
                 byteOffset: 6,
-                interpretedPct: 70,
+                interpretedPct: 64,
                 voltageMv: nil,
-                confidence: 0.72,
-                frameBytes: [0x06, 0x01, 0xA0, 0x00, 0x40, 0x0F, 0x46, 0x2B],
+                confidence: 0.78,
+                frameBytes: [0x06, 0x01, 0xA0, 0x00, 0x4B, 0x0F, 0x40, 0x2B],
                 isLiveTelemetry: false,
-                category: .keyboard
+                category: .mouse
             ),
         ]
-        candidates = samples
-        selectedCandidateID = samples.first?.id
-    }
-}
-
-/// Interactive card displaying a candidate HID battery byte offset, confidence score, and
-/// highlighted raw hex payload ribbon.
-private struct CandidateByteCard: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    let candidate: CandidateBatteryByte
-    let isSelected: Bool
-    let language: ResolvedLanguage
-    let onSelect: () -> Void
-
-    private var confidenceTint: Color {
-        candidate.confidence >= 0.85 ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange)
-    }
-
-    var body: some View {
-        Button(action: onSelect) {
-            AppleGlassSurface(
-                cornerRadius: 12,
-                isHighlighted: isSelected || isHovered
-            ) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-
-                        AppleBatteryRingGauge(
-                            device: candidate.previewSnapshot(),
-                            diameter: 32,
-                            lineWidth: 3.2,
-                            language: language
-                        )
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(candidate.deviceLabel)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                AppleMicroPill(candidate.vidPidHex)
-                                AppleMicroPill(candidate.usagePageHex)
-                            }
-                            HStack(spacing: 5) {
-                                AppleMicroPill(
-                                    "Offset #\(candidate.byteOffset) · \(candidate.rawByteHex) → \(candidate.interpretedPct)%",
-                                    tint: Color.accentColor,
-                                    isTintedBackground: true
-                                )
-                                AppleMicroPill(
-                                    OmniL10n.text(
-                                        zh: "置信度 \(Int(candidate.confidence * 100))%",
-                                        en: "Confidence \(Int(candidate.confidence * 100))%",
-                                        language: language
-                                    ),
-                                    tint: confidenceTint,
-                                    isTintedBackground: true
-                                )
-                                AppleMicroPill(
-                                    candidate.isLiveTelemetry
-                                        ? OmniL10n.text(zh: "实测 HID", en: "Live HID", language: language)
-                                        : OmniL10n.text(zh: "预览样本", en: "Demo Sample", language: language)
-                                )
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-
-                        Text("\(candidate.interpretedPct)%")
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.primary)
-                    }
-
-                    hexFrameRibbon
-                }
-                .padding(10)
-            }
-            .overlay {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-
-    private var hexFrameRibbon: some View {
-        HStack(spacing: 4) {
-            Text("HID \(candidate.reportIdHex):")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.secondary)
-
-            ForEach(Array(candidate.frameBytes.enumerated()), id: \.offset) { offset, byte in
-                let isTarget = offset == candidate.byteOffset
-                Text(String(format: "%02X", byte))
-                    .font(.system(size: 10, weight: isTarget ? .bold : .regular, design: .monospaced))
-                    .foregroundStyle(isTarget ? Color.white : .secondary)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 2)
-                    .background {
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .fill(
-                                isTarget
-                                    ? Color.accentColor
-                                    : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)
-                            )
-                    }
-            }
-
-            Spacer(minLength: 4)
-
-            if let mv = candidate.voltageMv {
-                Text("\(mv) mV")
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
-        }
     }
 }
 
 // MARK: - Xcode Canvas Previews
+
+#Preview("Settings Inline Receiver Scanner — Showcase Mode") {
+    let store = BatteryDashboardStore(startBackgroundTasks: false)
+    let prefs = DevicePresentationPreferences(shouldPersist: false)
+    let l10n = OmniL10n(initial: .zhHans, shouldPersist: false)
+    Form {
+        ReceiverScannerSettingsSection(store: store, preferences: prefs, l10n: l10n)
+    }
+    .formStyle(.grouped)
+    .frame(width: 500, height: 340)
+    .onAppear {
+        store.useShowcasePreview = true
+    }
+}
 
 #Preview("Unknown 2.4G Scan Sheet — Preview Mode") {
     UnknownDeviceScanSheet(
