@@ -22,6 +22,6 @@
 
 ## 4. Verification, Review, Merge & Live Host Check
 - [x] Pass `./scripts/verify-all.sh` (6/6 gates EXIT 0) and `openspec validate --all --strict` in worktree.
-- [ ] Complete independent read-only code review (0 P0/P1 findings).
-- [ ] Merge into `main` (`--no-ff`), run `openspec archive -y cold-start-asleep-cache`, clean up worktree & branch, release single `lease_id`, and re-verify `./scripts/verify-all.sh` on `main`.
-- [ ] Reinstall `~/Applications/OmniBattery.app` via `./scripts/install-local.sh`, verify live `snapshot.v1.json` contains `0x3554:0xF503` as `asleep` + `hasKnownReading: false`, and post completion summary to GemBridge `collab_board`.
+- [x] Complete independent read-only code review (0 P0/P1 findings).
+- [x] Merge into `main` (`--no-ff`), run `openspec archive -y cold-start-asleep-cache`, clean up worktree & branch, release single `lease_id`, and re-verify `./scripts/verify-all.sh` on `main`.
+- [x] Reinstall `~/Applications/OmniBattery.app` via `./scripts/install-local.sh`, verify live `snapshot.v1.json` contains `0x3554:0xF503` as `asleep` + `hasKnownReading: false`, and post completion summary to GemBridge `collab_board`.
