@@ -6,9 +6,11 @@ import SwiftUI
 /// with SF Symbols tabs and `.formStyle(.grouped)`).
 ///
 /// Bound to `@MainActor` via SwiftUI `View` conformance. Synchronizes background polling cadence
-/// directly to `BatteryDashboardStore`, drives restart-free language switching via `OmniL10n`,
-/// persists notification toggles (`enableLowBatteryAlert` / `enableChargeCompleteAlert`), and
-/// performs offline-only update checks via `NSWorkspace.shared.open` with zero network symbols.
+/// directly to `BatteryDashboardStore`, embeds `ReceiverScannerSettingsSection` inside the
+/// Collectors tab for inline unknown 2.4GHz receiver scanning and rule management, drives
+/// restart-free language switching via `OmniL10n`, persists notification toggles
+/// (`enableLowBatteryAlert` / `enableChargeCompleteAlert`), and performs offline-only update
+/// checks via `NSWorkspace.shared.open` with zero network symbols.
 struct SettingsView: View {
     private static let githubReleasesURL = URL(string: "https://github.com/JingYao152/OmniBattery/releases")!
 
@@ -67,7 +69,7 @@ struct SettingsView: View {
                     Label(l10n.text(zh: "隐私与合规", en: "Privacy & Legal"), systemImage: "checkmark.shield")
                 }
         }
-        .frame(width: 500, height: 470)
+        .frame(width: 500, height: 510)
         .onChange(of: l10n.language) { _, _ in
             PinnedMenuBarStatusController.shared.refreshForLanguageChange()
             if store.useShowcasePreview {
@@ -219,6 +221,12 @@ struct SettingsView: View {
                     isOn: $enableExternalHeadsetCLI
                 )
             }
+
+            ReceiverScannerSettingsSection(
+                store: store,
+                preferences: preferences,
+                l10n: l10n
+            )
         }
         .formStyle(.grouped)
     }
