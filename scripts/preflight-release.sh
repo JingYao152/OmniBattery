@@ -179,17 +179,21 @@ BUILT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 
 [[ -s "${APP_OUT}/Contents/Resources/AppIcon.icns" ]] || fail "Missing compiled AppIcon.icns in ${APP_OUT}/Contents/Resources/"
 pass "Built Info.plist valid (v${BUILT_VERSION}) & AppIcon.icns present"
 
-# Dual-arch zero outbound network symbols & zero third-party dylibs audit
-for arch in arm64 x86_64; do
-  NET_SYMS="$(nm -u -arch "${arch}" "${APP_BIN}" | grep -E 'URLSession|CFNetwork|nw_connection' | wc -l | tr -d ' ' || true)"
-  EXT_DYLIBS="$(otool -L -arch "${arch}" "${APP_BIN}" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' | wc -l | tr -d ' ' || true)"
-  if [[ "${NET_SYMS}" != "0" ]]; then
-    fail "Outbound network symbols detected in ${arch} slice (${NET_SYMS})"
-  fi
-  if [[ "${EXT_DYLIBS}" != "0" ]]; then
-    fail "Unexpected third-party dylibs detected in ${arch} slice (${EXT_DYLIBS})"
-  fi
-  pass "Mach-O security audit (${arch}: 0 network symbols, 0 third-party dylibs)"
+# Dual-arch zero outbound network symbols & zero third-party dylibs audit (App + Widget)
+for bin_entry in "OmniBattery:${APP_BIN}" "OmniBatteryWidgetExtension:${WIDGET_BIN}"; do
+  BIN_LABEL="${bin_entry%%:*}"
+  BIN_PATH="${bin_entry#*:}"
+  for arch in arm64 x86_64; do
+    NET_SYMS="$(nm -u -arch "${arch}" "${BIN_PATH}" | grep -E 'URLSession|CFNetwork|nw_connection' | wc -l | tr -d ' ' || true)"
+    EXT_DYLIBS="$(otool -L -arch "${arch}" "${BIN_PATH}" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' | wc -l | tr -d ' ' || true)"
+    if [[ "${NET_SYMS}" != "0" ]]; then
+      fail "Outbound network symbols detected in ${BIN_LABEL} ${arch} slice (${NET_SYMS})"
+    fi
+    if [[ "${EXT_DYLIBS}" != "0" ]]; then
+      fail "Unexpected third-party dylibs detected in ${BIN_LABEL} ${arch} slice (${EXT_DYLIBS})"
+    fi
+    pass "Mach-O security audit (${BIN_LABEL} ${arch}: 0 network symbols, 0 third-party dylibs)"
+  done
 done
 
 # 5. Distribution archives & SHA-256 verification

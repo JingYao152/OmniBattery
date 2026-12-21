@@ -76,13 +76,13 @@ jobs:
           DEVELOPER_ID_APP_SECRET: ${{ secrets.DEVELOPER_ID_APP }}
         run: |
           set -euo pipefail
-          if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" && -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" && -z "${APPLE_TEAM_ID:-}" ]]; then
+          if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" && -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" && -z "${APPLE_TEAM_ID:-}" && -z "${DEVELOPER_ID_APP_SECRET:-}" ]]; then
             echo "has_signing=false" >> "${GITHUB_OUTPUT}"
             echo "No Developer ID Secrets configured; automatically falling back to --unsigned Hardened Runtime mode."
             exit 0
           fi
           if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64:-}" || -z "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
-            echo "Error: Partial Developer ID Secrets detected. Set all three of APPLE_DEVELOPER_ID_P12_BASE64, APPLE_DEVELOPER_ID_P12_PASSWORD, and APPLE_TEAM_ID (or leave all three unset for --unsigned fallback)." >&2
+            echo "Error: Partial Developer ID Secrets detected. Set all three of APPLE_DEVELOPER_ID_P12_BASE64, APPLE_DEVELOPER_ID_P12_PASSWORD, and APPLE_TEAM_ID (or leave all signing secrets unset for --unsigned fallback)." >&2
             exit 1
           fi
 
@@ -274,7 +274,18 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            EXISTING_ASSETS="$(gh release view "${RELEASE_TAG}" --json assets -q ".assets[].name | select(. == \"${ZIP_NAME}\" or . == \"${DMG_NAME}\")" || true)"
+            # Fail-closed asset inspection (no `|| true`): any API or JSON parsing failure
+            # aborts non-zero rather than silently falling through to `--clobber`.
+            RELEASE_ASSETS_JSON="$(gh release view "${RELEASE_TAG}" --json assets)"
+            EXISTING_ASSETS="$(RELEASE_ASSETS_JSON="${RELEASE_ASSETS_JSON}" /usr/bin/python3 - "${ZIP_NAME}" "${DMG_NAME}" <<'PY'
+          import json, os, sys
+          targets = set(sys.argv[1:3])
+          data = json.loads(os.environ["RELEASE_ASSETS_JSON"])
+          names = [a.get("name", "") for a in data.get("assets", []) if isinstance(a, dict)]
+          hits = [n for n in names if n in targets]
+          print(", ".join(hits))
+          PY
+            )"
             if [[ "${SIGNING_MODE}" == "unsigned" && -n "${EXISTING_ASSETS}" ]]; then
               echo "Error: Refusing --clobber in --unsigned mode! Existing release '${RELEASE_TAG}' already contains: ${EXISTING_ASSETS}. Aborting to protect previously published/signed assets." >&2
               exit 1
@@ -346,7 +357,7 @@ jobs:
           NOTARIZED: ${{ steps.build.outputs.notarized }}
           ZIP_SHA256: ${{ steps.build.outputs.zip_sha256 }}
           DMG_SHA256: ${{ steps.build.outputs.dmg_sha256 }}
-          SHOULD_PUBLISH: ${{ steps.gate.outputs.should_publish }}
+          RELEASE_PUBLISHED: ${{ steps.publish.outcome == 'success' }}
           TAP_DISPATCHED: ${{ steps.tap.outputs.dispatched || 'false' }}
         run: |
           {
@@ -357,7 +368,7 @@ jobs:
             echo "- **Notarized**: \`${NOTARIZED}\`"
             echo "- **ZIP SHA-256**: \`${ZIP_SHA256}\`"
             echo "- **DMG SHA-256**: \`${DMG_SHA256}\`"
-            echo "- **GitHub Release Published**: \`${SHOULD_PUBLISH}\`"
+            echo "- **GitHub Release Published**: \`${RELEASE_PUBLISHED}\`"
             echo "- **Homebrew Tap Dispatched**: \`${TAP_DISPATCHED}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
