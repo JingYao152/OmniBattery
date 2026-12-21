@@ -25,7 +25,21 @@ public enum AppleDesignTokens: Sendable {
     /// Maximum number of peripherals that can be pinned beside the macOS menu bar icon.
     public static let maxPinnedMenuBarDevices: Int = 2
     /// Localized status label shown for connected 2.4GHz receivers awaiting first peripheral wake.
-    public static let asleepPlaceholderStatusText: String = "已连接接收器 · 浅休眠待唤醒"
+    public static var asleepPlaceholderStatusText: String {
+        asleepPlaceholderStatusText(for: OmniL10nStore.currentResolvedLanguage())
+    }
+
+    /// Returns the localized status label shown for connected 2.4GHz receivers awaiting first wake.
+    ///
+    /// - Parameter language: Active resolved display language.
+    /// - Returns: `"已连接接收器 · 浅休眠待唤醒"` in Chinese or `"Receiver Connected · Asleep"` in English.
+    public static func asleepPlaceholderStatusText(for language: ResolvedLanguage) -> String {
+        OmniL10n.text(
+            zh: "已连接接收器 · 浅休眠待唤醒",
+            en: "Receiver Connected · Asleep",
+            language: language
+        )
+    }
 
     // MARK: - Control Center Material & Specular Border Tokens
 
@@ -189,11 +203,16 @@ public enum AppleDesignTokens: Sendable {
         }
     }
 
-    /// Maps a `DeviceCategory` to a concise localized Chinese display label.
+    /// Maps a `DeviceCategory` to a concise localized display label.
     ///
-    /// - Parameter category: Normalized hardware category.
+    /// - Parameters:
+    ///   - category: Normalized hardware category.
+    ///   - language: Resolved display language (defaults to `OmniL10nStore.currentResolvedLanguage()`).
     /// - Returns: Localized display title.
-    public static func categoryDisplayName(for category: DeviceCategory) -> String {
+    public static func categoryDisplayName(
+        for category: DeviceCategory,
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
+    ) -> String {
         switch category {
         case .mac:
             return "Mac"
@@ -206,30 +225,35 @@ public enum AppleDesignTokens: Sendable {
         case .watch:
             return "Apple Watch"
         case .earbuds:
-            return "分体耳机"
+            return OmniL10n.text(zh: "分体耳机", en: "Earbuds", language: language)
         case .headset:
-            return "头戴耳机"
+            return OmniL10n.text(zh: "头戴耳机", en: "Headset", language: language)
         case .mouse:
-            return "鼠标"
+            return OmniL10n.text(zh: "鼠标", en: "Mouse", language: language)
         case .keyboard:
-            return "键盘"
+            return OmniL10n.text(zh: "键盘", en: "Keyboard", language: language)
         case .trackpad:
-            return "触控板"
+            return OmniL10n.text(zh: "触控板", en: "Trackpad", language: language)
         case .controller:
-            return "手柄"
+            return OmniL10n.text(zh: "手柄", en: "Controller", language: language)
         case .other:
-            return "其他外设"
+            return OmniL10n.text(zh: "其他外设", en: "Other", language: language)
         }
     }
 
     /// Maps a `TransportKind` to a compact user-facing Apple badge label.
     ///
-    /// - Parameter transport: Underlying telemetry bus kind.
+    /// - Parameters:
+    ///   - transport: Underlying telemetry bus kind.
+    ///   - language: Resolved display language (defaults to `OmniL10nStore.currentResolvedLanguage()`).
     /// - Returns: Short localized transport tag (`2.4G`, `Wi-Fi`, `BLE`, etc.).
-    public static func transportBadgeTitle(for transport: TransportKind) -> String {
+    public static func transportBadgeTitle(
+        for transport: TransportKind,
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
+    ) -> String {
         switch transport {
         case .internal:
-            return "内置"
+            return OmniL10n.text(zh: "内置", en: "Built-In", language: language)
         case .usb24g:
             return "2.4G"
         case .usbWired:
@@ -241,7 +265,7 @@ public enum AppleDesignTokens: Sendable {
         case .bluetoothLe:
             return "BLE"
         case .remoteLan:
-            return "跨机"
+            return OmniL10n.text(zh: "跨机", en: "LAN", language: language)
         }
     }
 
@@ -268,28 +292,33 @@ public enum AppleDesignTokens: Sendable {
 
     /// Produces a concise localized state phrase for VoiceOver and diagnostic rows.
     ///
-    /// - Parameter device: Device battery snapshot.
-    /// - Returns: Localized state description (e.g. `"充电中"`, `"浅休眠"`, `"离线"`).
-    public static func statusDescription(for device: UnifiedDeviceSnapshot) -> String {
+    /// - Parameters:
+    ///   - device: Device battery snapshot.
+    ///   - language: Resolved display language (defaults to `OmniL10nStore.currentResolvedLanguage()`).
+    /// - Returns: Localized state description (e.g. `"充电中"` / `"Charging"`, `"浅休眠"` / `"Asleep"`).
+    public static func statusDescription(
+        for device: UnifiedDeviceSnapshot,
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
+    ) -> String {
         if device.presence == .offline {
-            return "离线"
+            return OmniL10n.text(zh: "离线", en: "Offline", language: language)
         }
         if !device.hasKnownReading {
-            return asleepPlaceholderStatusText
+            return asleepPlaceholderStatusText(for: language)
         }
         if device.isStale {
-            return "缓存过期"
+            return OmniL10n.text(zh: "缓存过期", en: "Stale", language: language)
         }
         if device.chargingState == .charging {
-            return "充电中"
+            return OmniL10n.text(zh: "充电中", en: "Charging", language: language)
         }
         if device.chargingState == .full {
-            return "已充满"
+            return OmniL10n.text(zh: "已充满", en: "Charged", language: language)
         }
         if device.presence == .asleep {
-            return "浅休眠"
+            return OmniL10n.text(zh: "浅休眠", en: "Asleep", language: language)
         }
-        return "在线"
+        return OmniL10n.text(zh: "在线", en: "Connected", language: language)
     }
 
     /// Formats a compact relative freshness label for a Unix timestamp.
@@ -297,23 +326,30 @@ public enum AppleDesignTokens: Sendable {
     /// - Parameters:
     ///   - unixTimestamp: Last successful hardware read timestamp in seconds.
     ///   - now: Reference current date.
-    /// - Returns: Concise Chinese relative age string (e.g. `"刚刚"`, `"18秒前"`, `"5分钟前"`).
-    public static func relativeUpdatedText(for unixTimestamp: UInt64, now: Date = Date()) -> String {
+    ///   - language: Resolved display language (defaults to `OmniL10nStore.currentResolvedLanguage()`).
+    /// - Returns: Concise localized relative age string (e.g. `"刚刚"` / `"Just now"`, `"18秒前"` / `"18s ago"`).
+    public static func relativeUpdatedText(
+        for unixTimestamp: UInt64,
+        now: Date = Date(),
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
+    ) -> String {
         let nowUnix = UInt64(max(0, now.timeIntervalSince1970))
-        guard nowUnix >= unixTimestamp else { return "刚刚" }
+        guard nowUnix >= unixTimestamp else {
+            return OmniL10n.text(zh: "刚刚", en: "Just now", language: language)
+        }
         let delta = nowUnix - unixTimestamp
         if delta < 10 {
-            return "刚刚"
+            return OmniL10n.text(zh: "刚刚", en: "Just now", language: language)
         }
         if delta < 60 {
-            return "\(delta)秒前"
+            return OmniL10n.text(zh: "\(delta)秒前", en: "\(delta)s ago", language: language)
         }
         let minutes = delta / 60
         if minutes < 60 {
-            return "\(minutes)分钟前"
+            return OmniL10n.text(zh: "\(minutes)分钟前", en: "\(minutes)m ago", language: language)
         }
         let hours = minutes / 60
-        return "\(hours)小时前"
+        return OmniL10n.text(zh: "\(hours)小时前", en: "\(hours)h ago", language: language)
     }
 
     /// Builds a self-contained plain-text diagnostic summary for clipboard export.
@@ -321,10 +357,12 @@ public enum AppleDesignTokens: Sendable {
     /// - Parameters:
     ///   - device: Target device snapshot.
     ///   - resolvedName: Optional user-configured alias if different from `device.displayName`.
+    ///   - language: Resolved display language for human-readable parenthetical labels.
     /// - Returns: Multi-line diagnostic block suitable for pasting into bug reports or support threads.
     public static func diagnosticSummary(
         for device: UnifiedDeviceSnapshot,
-        resolvedName: String? = nil
+        resolvedName: String? = nil,
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
     ) -> String {
         let formatter = ISO8601DateFormatter()
         let updatedISO = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(device.lastUpdatedUnix)))
@@ -336,11 +374,11 @@ public enum AppleDesignTokens: Sendable {
             lines.append("Hardware Name: \(device.displayName)")
         }
         lines.append("ID: \(device.id)")
-        lines.append("Category: \(device.category.rawValue) (\(categoryDisplayName(for: device.category)))")
-        lines.append("Transport: \(device.transport.rawValue) (\(transportBadgeTitle(for: device.transport)))")
+        lines.append("Category: \(device.category.rawValue) (\(categoryDisplayName(for: device.category, language: language)))")
+        lines.append("Transport: \(device.transport.rawValue) (\(transportBadgeTitle(for: device.transport, language: language)))")
         lines.append("Source Driver: \(device.sourceDriver)")
         let batteryReadout = device.hasKnownReading ? "\(device.capacityPct)%" : "—"
-        lines.append("Battery: \(batteryReadout) (\(statusDescription(for: device)))")
+        lines.append("Battery: \(batteryReadout) (\(statusDescription(for: device, language: language)))")
         lines.append("Known Reading: \(device.hasKnownReading ? "true" : "false")")
         if let mv = device.voltageMv {
             lines.append("Pack Voltage: \(mv) mV")
@@ -363,13 +401,18 @@ public enum AppleDesignTokens: Sendable {
     /// (`Compx VGN 2.4G Mouse`, `AirPods Pro`, `iPhone`, `Apple Watch`, `2.4G Keyboard`,
     /// `Magic Trackpad`, and `DualSense Controller`).
     ///
-    /// - Parameter nowUnix: Reference Unix timestamp in seconds.
+    /// - Parameters:
+    ///   - nowUnix: Reference Unix timestamp in seconds.
+    ///   - language: Resolved display language for showcase sample names.
     /// - Returns: Deterministic array of `UnifiedDeviceSnapshot` values for previews and showcase mode.
-    public static func showcaseDevices(nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)) -> [UnifiedDeviceSnapshot] {
+    public static func showcaseDevices(
+        nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970),
+        language: ResolvedLanguage = OmniL10nStore.currentResolvedLanguage()
+    ) -> [UnifiedDeviceSnapshot] {
         [
             UnifiedDeviceSnapshot(
                 id: "hid:3554:f503:vgn-dragonfly",
-                displayName: "VGN 蜻蜓无线鼠标",
+                displayName: OmniL10n.text(zh: "VGN 蜻蜓无线鼠标", en: "VGN Dragonfly Wireless Mouse", language: language),
                 category: .mouse,
                 transport: .usb24g,
                 sourceDriver: "hub_core::kysona",
@@ -429,7 +472,7 @@ public enum AppleDesignTokens: Sendable {
             ),
             UnifiedDeviceSnapshot(
                 id: "hid:1a2c:7fff:24g-kbd",
-                displayName: "2.4G 无线机械键盘",
+                displayName: OmniL10n.text(zh: "2.4G 无线机械键盘", en: "2.4G Wireless Keyboard", language: language),
                 category: .keyboard,
                 transport: .usb24g,
                 sourceDriver: "hub_core::inspector",
@@ -444,7 +487,7 @@ public enum AppleDesignTokens: Sendable {
             ),
             UnifiedDeviceSnapshot(
                 id: "bt:magic-trackpad",
-                displayName: "妙控板",
+                displayName: OmniL10n.text(zh: "妙控板", en: "Magic Trackpad", language: language),
                 category: .trackpad,
                 transport: .bluetoothClassic,
                 sourceDriver: "macos::SPBluetoothDataType",
@@ -459,7 +502,7 @@ public enum AppleDesignTokens: Sendable {
             ),
             UnifiedDeviceSnapshot(
                 id: "bt:dualsense-edge",
-                displayName: "DualSense 手柄",
+                displayName: OmniL10n.text(zh: "DualSense 手柄", en: "DualSense Controller", language: language),
                 category: .controller,
                 transport: .bluetoothClassic,
                 sourceDriver: "macos::SPBluetoothDataType",

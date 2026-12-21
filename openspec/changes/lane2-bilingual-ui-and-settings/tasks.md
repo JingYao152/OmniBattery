@@ -1,0 +1,24 @@
+# Implementation Tasks: `lane2-bilingual-ui-and-settings`
+
+- [x] **T1 — OpenSpec 规格建立与严格校验** (`openspec/changes/lane2-bilingual-ui-and-settings/**`)
+  - 补齐 `proposal.md`、`design.md`、`tasks.md` 及 `apple-hig-design-system`、`menubar-and-widget-sync` delta specs。
+  - 运行 `openspec validate --all --strict` 确认零错误。
+- [x] **T2 — 实现免重启中英双语引擎** (`macos/Shared/DesignSystem/OmniL10n.swift`)
+  - 实现 `AppLanguage`、`ResolvedLanguage`、`OmniL10nStore` 与 `@MainActor @Observable OmniL10n`，同步读写 App Group 与 `.standard` `UserDefaults`（键名 `"appLanguage"`）并触发 `WidgetCenter.shared.reloadAllTimelines()`。
+  - 覆盖完整 Apple DocC `///` 注释。
+- [x] **T3 — 接入 DesignSystem 与偏好过滤双语** (`macos/Shared/DesignSystem/{AppleDesignTokens,AppleBatteryComponents,DevicePresentationPreferences}.swift`)
+  - 接入类别名、传输胶囊、状态描述、浅休眠占位胶囊（`"已连接接收器 · 浅休眠待唤醒"` / `"Receiver Connected · Asleep"`）、相对时间、VoiceOver 标签、诊断摘要、Showcase 设备名及过滤胶囊双语支持。
+- [x] **T4 — 接入主弹窗、置顶状态栏与 App 入口双语** (`macos/OmniBatteryApp/OmniBatteryApp.swift`, `macos/OmniBatteryApp/Views/{MenuBarPopoverView,PinnedMenuBarStatusController}.swift`)
+  - 全量替换硬编码中文文案为 `OmniL10n`；切换语言时同步刷新 `PinnedMenuBarStatusController` 与 Showcase 预览数据；向 `UnknownDeviceScanSheet` 传递 `isShowcasePreview: store.useShowcasePreview`。
+- [x] **T5 — 修复设置页断路并补齐语言、通知与合规更新入口** (`macos/OmniBatteryApp/Views/SettingsView.swift`)
+  - 为 `pollIntervalSec` 选择器补齐 `.onAppear` 与 `.onChange` 调用 `store.updatePollInterval(seconds:)`。
+  - 通用页新增界面语言切换器与低电量/充满系统通知开关（`enableLowBatteryAlert` / `enableChargeCompleteAlert`）。
+  - 隐私与合规页修正许可证为 `"MIT + NO CLAUDE (MITNC-1.0)"` 并新增纯 `NSWorkspace.shared.open` GitHub Releases 离线检查更新按钮。
+- [x] **T6 — 改造未知 2.4G 扫描向导去伪存真并预留驱动接口** (`macos/OmniBatteryApp/Views/UnknownDeviceScanSheet.swift`)
+  - 移除 `Int.random` 假帧计数与自动回退硬编码样本；仅在 `isShowcasePreview == true` 时提供演示样本按钮；真实模式 30 秒无结果展示双语诚实空状态。
+  - 定义 `UnknownScanDriver` 与 `UnknownScanPollResult` 注入接口并提供安全默认回退实现，全量接入双语。
+- [x] **T7 — 接入三尺寸 WidgetKit 双语渲染与双语友好 AppIntents 元数据** (`macos/OmniBatteryWidget/OmniBatteryWidget.swift`)
+  - Timeline Entry 读取共享 `"appLanguage"`，Small / Medium / Large 视图与空状态/浅休眠胶囊动态双语渲染，静态 `AppIntents` 元数据提供清晰双语友好描述。
+- [x] **T8 — 确定性预提交门禁与独立只读自审**
+  - 在 Worktree 内执行 `./scripts/verify-all.sh` 与 `openspec validate --all --strict` 确认退出码 `0` 且主程序/小组件 `NETWORK_SYMBOLS_COUNT == 0`。
+  - 启动独立只读子代理审查 `git diff main...HEAD`（零越界修改、零 `P0/P1`），提交 Worktree 分支并回帖 GemBridge `collab_board(kind="done")`。

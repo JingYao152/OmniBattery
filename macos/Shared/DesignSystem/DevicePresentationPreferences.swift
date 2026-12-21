@@ -20,21 +20,29 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
     /// Stable identifier for SwiftUI `ForEach`.
     public var id: String { rawValue }
 
-    /// Concise localized capsule title.
+    /// Concise localized capsule title resolved using the persisted language preference.
     public var title: String {
+        title(for: OmniL10nStore.currentResolvedLanguage())
+    }
+
+    /// Concise localized capsule title for an explicit resolved display language.
+    ///
+    /// - Parameter language: Active resolved display language.
+    /// - Returns: Localized filter capsule title.
+    public func title(for language: ResolvedLanguage) -> String {
         switch self {
         case .all:
-            return "全部"
+            return OmniL10n.text(zh: "全部", en: "All", language: language)
         case .wireless24G:
             return "2.4G"
         case .peripherals:
-            return "键鼠外设"
+            return OmniL10n.text(zh: "键鼠外设", en: "Peripherals", language: language)
         case .audio:
-            return "音频"
+            return OmniL10n.text(zh: "音频", en: "Audio", language: language)
         case .appleEcosystem:
-            return "Apple 生态"
+            return OmniL10n.text(zh: "Apple 生态", en: "Apple", language: language)
         case .lowBattery:
-            return "低电量"
+            return OmniL10n.text(zh: "低电量", en: "Low", language: language)
         }
     }
 

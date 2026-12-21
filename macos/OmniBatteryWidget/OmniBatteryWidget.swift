@@ -20,52 +20,55 @@ enum WidgetDeviceFocusMode: String, AppEnum, CaseIterable, Sendable {
     /// Shows only Apple ecosystem devices (Mac, iPhone, iPad, Apple Watch).
     case appleEcosystemOnly
 
-    /// Localized AppIntents type title displayed in the Widget editor.
-    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "排序与关注类别")
+    /// Bilingual-friendly AppIntents type title displayed in the Widget editor.
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "排序与关注类别 / Focus Mode")
 
-    /// Localized AppIntents display representations for each focus mode option.
+    /// Bilingual-friendly AppIntents display representations for each focus mode option.
     static let caseDisplayRepresentations: [WidgetDeviceFocusMode: DisplayRepresentation] = [
         .lowestBatteryFirst: DisplayRepresentation(
-            title: "自动按最低电量排序",
-            subtitle: "优先展示低电量与待充电设备"
+            title: "最低电量优先 / Lowest Battery First",
+            subtitle: "优先展示低电量设备 · Prioritize low-battery devices"
         ),
         .pinnedFirst: DisplayRepresentation(
-            title: "置顶外设优先",
-            subtitle: "优先展示菜单栏已固定的关键外设"
+            title: "置顶外设优先 / Pinned First",
+            subtitle: "优先展示菜单栏已固定外设 · Prioritize menu bar pinned devices"
         ),
         .wireless24GOnly: DisplayRepresentation(
-            title: "仅看 2.4G 无线外设",
-            subtitle: "聚焦 2.4GHz 鼠标、键盘与接收器"
+            title: "仅看 2.4G 外设 / 2.4G Wireless Only",
+            subtitle: "聚焦 2.4GHz 鼠标、键盘与接收器 · Focus on 2.4GHz receivers"
         ),
         .peripheralsOnly: DisplayRepresentation(
-            title: "仅看桌面键鼠外设",
-            subtitle: "聚焦鼠标、键盘、触控板与手柄"
+            title: "仅看键鼠外设 / Peripherals Only",
+            subtitle: "聚焦鼠标、键盘、触控板与手柄 · Focus on desktop input devices"
         ),
         .audioOnly: DisplayRepresentation(
-            title: "仅看音频与耳机",
-            subtitle: "聚焦 AirPods 与无线头戴耳机"
+            title: "仅看音频与耳机 / Audio Only",
+            subtitle: "聚焦 AirPods 与无线头戴耳机 · Focus on earbuds & headsets"
         ),
         .appleEcosystemOnly: DisplayRepresentation(
-            title: "仅看 Apple 生态设备",
-            subtitle: "聚焦 Mac、iPhone、iPad 与 Watch"
+            title: "仅看 Apple 生态 / Apple Devices Only",
+            subtitle: "聚焦 Mac、iPhone、iPad 与 Watch · Focus on Apple ecosystem"
         ),
     ]
 
     /// Compact pill badge label shown in Medium/Large widget headers when a filtered mode is active.
-    var badgeTitle: String? {
+    ///
+    /// - Parameter language: Active resolved display language from the shared App Group preference.
+    /// - Returns: Localized compact filter badge, or `nil` for the default automatic sort mode.
+    func badgeTitle(for language: ResolvedLanguage) -> String? {
         switch self {
         case .lowestBatteryFirst:
             return nil
         case .pinnedFirst:
-            return "置顶优先"
+            return OmniL10n.text(zh: "置顶优先", en: "Pinned", language: language)
         case .wireless24GOnly:
-            return "2.4G 外设"
+            return OmniL10n.text(zh: "2.4G 外设", en: "2.4G", language: language)
         case .peripheralsOnly:
-            return "键鼠外设"
+            return OmniL10n.text(zh: "键鼠外设", en: "Peripherals", language: language)
         case .audioOnly:
-            return "音频耳机"
+            return OmniL10n.text(zh: "音频耳机", en: "Audio", language: language)
         case .appleEcosystemOnly:
-            return "Apple 生态"
+            return OmniL10n.text(zh: "Apple 生态", en: "Apple", language: language)
         }
     }
 
@@ -108,8 +111,8 @@ struct WidgetDeviceEntity: AppEntity, Sendable, Equatable {
     /// SF Symbol name representing the device category.
     let symbolName: String
 
-    /// Localized AppIntents type title.
-    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "设备")
+    /// Bilingual-friendly AppIntents type title.
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "设备 / Device")
 
     /// Query loading selectable devices from the shared App Group snapshot.
     static let defaultQuery = WidgetDeviceEntityQuery()
@@ -140,14 +143,15 @@ struct WidgetDeviceEntityQuery: EntityQuery, Sendable {
     }
 
     private func loadAvailableEntities() -> [WidgetDeviceEntity] {
+        let lang = OmniL10nStore.currentResolvedLanguage()
         let prefs = DevicePresentationStore.load()
-        let rawDevices = AppGroupStore.readSnapshot()?.devices ?? AppleDesignTokens.showcaseDevices()
+        let rawDevices = AppGroupStore.readSnapshot()?.devices ?? AppleDesignTokens.showcaseDevices(language: lang)
         return rawDevices.map { device in
             let resolved = prefs.applyingDisplayMetadata(to: device)
             return WidgetDeviceEntity(
                 id: resolved.id,
                 displayName: resolved.displayName,
-                transportTitle: AppleDesignTokens.transportBadgeTitle(for: resolved.transport),
+                transportTitle: AppleDesignTokens.transportBadgeTitle(for: resolved.transport, language: lang),
                 symbolName: AppleDesignTokens.symbolName(for: resolved.category)
             )
         }
@@ -157,24 +161,24 @@ struct WidgetDeviceEntityQuery: EntityQuery, Sendable {
 /// First-party `WidgetConfigurationIntent` powering macOS right-click **Edit Widget** filtering
 /// by automatic lowest-battery sort, hardware focus category, or hand-picked devices.
 struct OmniBatteryWidgetConfigurationIntent: WidgetConfigurationIntent {
-    /// Localized configuration sheet title.
-    static let title: LocalizedStringResource = "配置全设备电量小组件"
+    /// Bilingual-friendly configuration sheet title.
+    static let title: LocalizedStringResource = "配置全设备电量 / Configure Batteries"
 
-    /// Localized configuration sheet description.
+    /// Bilingual-friendly configuration sheet description.
     static let description = IntentDescription(
-        "选择自动按最低电量排序、指定关注设备类别，或手动勾选优先展示的外设。"
+        "选择按最低电量排序、关注设备类别或手动勾选外设。 Sort by lowest battery, focus on a category, or pick specific devices."
     )
 
     /// Primary sorting and category focus mode.
-    @Parameter(title: "排序与关注类别", default: .lowestBatteryFirst)
+    @Parameter(title: "排序与关注类别 / Focus Mode", default: .lowestBatteryFirst)
     var focusMode: WidgetDeviceFocusMode
 
     /// Optional hand-picked devices overriding automatic category selection.
-    @Parameter(title: "手动勾选展示设备（可选）")
+    @Parameter(title: "手动勾选设备 / Selected Devices")
     var selectedDevices: [WidgetDeviceEntity]?
 
     /// When enabled, excludes offline peripherals from widget slots.
-    @Parameter(title: "隐藏离线设备", default: false)
+    @Parameter(title: "隐藏离线设备 / Hide Offline Devices", default: false)
     var hideOfflineDevices: Bool
 
     /// Creates a default widget configuration intent (`lowestBatteryFirst`, showing all devices).
@@ -209,6 +213,8 @@ struct OmniBatteryTimelineEntry: TimelineEntry {
     let configuration: OmniBatteryWidgetConfigurationIntent
     /// Optional concise badge describing the active filter mode or manual device pick.
     let activeFilterBadge: String?
+    /// Resolved display language synchronized from shared App Group `UserDefaults`.
+    let language: ResolvedLanguage
 }
 
 /// Sandboxed `AppIntentTimelineProvider` reading atomic JSON snapshots written by `OmniBattery.app`
@@ -218,7 +224,8 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
     /// Returns a placeholder entry using the Apple HIG 7-device showcase dataset.
     func placeholder(in context: Context) -> OmniBatteryTimelineEntry {
         let intent = OmniBatteryWidgetConfigurationIntent()
-        return makeEntry(from: previewSnapshot(), configuration: intent)
+        let lang = OmniL10nStore.currentResolvedLanguage()
+        return makeEntry(from: previewSnapshot(language: lang), configuration: intent, language: lang)
     }
 
     /// Returns an immediate snapshot entry for widget gallery previews and live refreshes.
@@ -226,8 +233,9 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
         for configuration: OmniBatteryWidgetConfigurationIntent,
         in context: Context
     ) async -> OmniBatteryTimelineEntry {
-        let raw = AppGroupStore.readSnapshot() ?? (context.isPreview ? previewSnapshot() : .empty())
-        return makeEntry(from: raw, configuration: configuration)
+        let lang = OmniL10nStore.currentResolvedLanguage()
+        let raw = AppGroupStore.readSnapshot() ?? (context.isPreview ? previewSnapshot(language: lang) : .empty())
+        return makeEntry(from: raw, configuration: configuration, language: lang)
     }
 
     /// Builds a 15-minute throttled timeline aligned with `AppGroupStore.widgetReloadMinIntervalSec`.
@@ -235,8 +243,9 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
         for configuration: OmniBatteryWidgetConfigurationIntent,
         in context: Context
     ) async -> Timeline<OmniBatteryTimelineEntry> {
+        let lang = OmniL10nStore.currentResolvedLanguage()
         let raw = AppGroupStore.readSnapshot() ?? .empty()
-        let entry = makeEntry(from: raw, configuration: configuration)
+        let entry = makeEntry(from: raw, configuration: configuration, language: lang)
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: .now)
             ?? .now.addingTimeInterval(900)
         return Timeline(entries: [entry], policy: .after(nextRefresh))
@@ -244,7 +253,8 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
 
     private func makeEntry(
         from rawSnapshot: UnifiedSnapshot,
-        configuration: OmniBatteryWidgetConfigurationIntent
+        configuration: OmniBatteryWidgetConfigurationIntent,
+        language lang: ResolvedLanguage
     ) -> OmniBatteryTimelineEntry {
         let prefs = DevicePresentationStore.load()
         let resolvedDevices = rawSnapshot.devices.map { prefs.applyingDisplayMetadata(to: $0) }
@@ -265,7 +275,11 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
                 }
                 return dev
             }
-            badge = "自选 \(filtered.count)"
+            badge = OmniL10n.text(
+                zh: "自选 \(filtered.count)",
+                en: "Selected \(filtered.count)",
+                language: lang
+            )
         } else {
             let candidateDevices = resolvedDevices.filter { dev in
                 guard !prefs.isHidden(dev.id) else { return false }
@@ -279,7 +293,7 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
                 mode: configuration.focusMode,
                 pinnedOrder: prefs.pinnedDeviceIDs
             )
-            badge = configuration.focusMode.badgeTitle
+            badge = configuration.focusMode.badgeTitle(for: lang)
         }
 
         let transformed = UnifiedSnapshot(
@@ -293,7 +307,8 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
             date: .now,
             snapshot: transformed,
             configuration: configuration,
-            activeFilterBadge: badge
+            activeFilterBadge: badge,
+            language: lang
         )
     }
 
@@ -346,12 +361,12 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider {
         return 0
     }
 
-    private func previewSnapshot() -> UnifiedSnapshot {
+    private func previewSnapshot(language lang: ResolvedLanguage) -> UnifiedSnapshot {
         UnifiedSnapshot(
             schemaVersion: UnifiedSnapshot.currentSchemaVersion,
             generatedAtUnix: UInt64(Date().timeIntervalSince1970),
             hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices()
+            devices: AppleDesignTokens.showcaseDevices(language: lang)
         )
     }
 }
@@ -394,7 +409,12 @@ struct OmniBatteryWidgetEntryView: View {
                     ForEach(0..<2, id: \.self) { col in
                         let idx = row * 2 + col
                         if let dev = slots[idx] {
-                            AppleBatteryRingGauge(device: dev, diameter: 50, lineWidth: 4.8)
+                            AppleBatteryRingGauge(
+                                device: dev,
+                                diameter: 50,
+                                lineWidth: 4.8,
+                                language: entry.language
+                            )
                         } else {
                             emptyRingPlaceholder(diameter: 50, lineWidth: 4.8)
                         }
@@ -432,7 +452,12 @@ struct OmniBatteryWidgetEntryView: View {
                     VStack(spacing: 6) {
                         if let dev = slots[idx] {
                             let ringDiameter: CGFloat = entry.activeFilterBadge == nil ? 52 : 46
-                            AppleBatteryRingGauge(device: dev, diameter: ringDiameter, lineWidth: 4.8)
+                            AppleBatteryRingGauge(
+                                device: dev,
+                                diameter: ringDiameter,
+                                lineWidth: 4.8,
+                                language: entry.language
+                            )
 
                             Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
                                 .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -456,7 +481,7 @@ struct OmniBatteryWidgetEntryView: View {
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
 
-                            Text("空闲槽位")
+                            Text(OmniL10n.text(zh: "空闲槽位", en: "Empty Slot", language: entry.language))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
@@ -475,7 +500,10 @@ struct OmniBatteryWidgetEntryView: View {
     private var largeBentoDashboard: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Label("全生态电量", systemImage: "battery.100percent")
+                Label(
+                    OmniL10n.text(zh: "全生态电量", en: "Batteries", language: entry.language),
+                    systemImage: "battery.100percent"
+                )
                     .font(.system(size: 12.5, weight: .semibold))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
@@ -531,7 +559,12 @@ struct OmniBatteryWidgetEntryView: View {
         )
 
         return HStack(spacing: 9) {
-            AppleBatteryRingGauge(device: dev, diameter: 28, lineWidth: 3.0)
+            AppleBatteryRingGauge(
+                device: dev,
+                diameter: 28,
+                lineWidth: 3.0,
+                language: entry.language
+            )
 
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(alignment: .center, spacing: 5) {
@@ -541,14 +574,16 @@ struct OmniBatteryWidgetEntryView: View {
                         .truncationMode(.tail)
                         .layoutPriority(2)
 
-                    AppleMicroPill(AppleDesignTokens.transportBadgeTitle(for: dev.transport))
+                    AppleMicroPill(
+                        AppleDesignTokens.transportBadgeTitle(for: dev.transport, language: entry.language)
+                    )
 
                     if !dev.hasKnownReading {
                         AppleMicroPill(
-                            AppleDesignTokens.asleepPlaceholderStatusText,
+                            AppleDesignTokens.asleepPlaceholderStatusText(for: entry.language),
                             systemImage: "moon.zzz.fill"
                         )
-                    } else if let secondary = compactDetailBadge(for: dev) {
+                    } else if let secondary = compactDetailBadge(for: dev, language: entry.language) {
                         AppleMicroPill(secondary)
                     }
 
@@ -578,17 +613,27 @@ struct OmniBatteryWidgetEntryView: View {
 
     private var emptyStateMessage: String {
         if let badge = entry.activeFilterBadge {
-            return "「\(badge)」筛选条件下暂无设备，可右键小组件调整筛选模式。"
+            return OmniL10n.text(
+                zh: "「\(badge)」筛选条件下暂无设备，可右键小组件调整筛选模式。",
+                en: "No devices match “\(badge)”. Right-click the widget to change the filter.",
+                language: entry.language
+            )
         }
-        return "启动 OmniBattery 菜单栏主程序以同步 2.4G 与 Apple 设备电量"
+        return OmniL10n.text(
+            zh: "启动 OmniBattery 菜单栏主程序以同步 2.4G 与 Apple 设备电量",
+            en: "Open OmniBattery in the menu bar to sync 2.4G and Apple device batteries.",
+            language: entry.language
+        )
     }
 
-    private func compactDetailBadge(for dev: UnifiedDeviceSnapshot) -> String? {
+    private func compactDetailBadge(for dev: UnifiedDeviceSnapshot, language lang: ResolvedLanguage) -> String? {
         if let parts = dev.parts {
             var segments: [String] = []
             if let l = parts.left { segments.append("L\(l)") }
             if let r = parts.right { segments.append("R\(r)") }
-            if let c = parts.case { segments.append("盒\(c)") }
+            if let c = parts.case {
+                segments.append(OmniL10n.text(zh: "盒\(c)", en: "C\(c)", language: lang))
+            }
             if !segments.isEmpty {
                 return segments.joined(separator: "·")
             }
@@ -597,7 +642,7 @@ struct OmniBatteryWidgetEntryView: View {
             return "\(mv)mV"
         }
         if dev.presence == .asleep {
-            return "浅休眠"
+            return OmniL10n.text(zh: "浅休眠", en: "Asleep", language: lang)
         }
         return nil
     }
@@ -653,8 +698,8 @@ struct OmniBatteryWidget: Widget {
         ) { entry in
             OmniBatteryWidgetEntryView(entry: entry)
         }
-        .configurationDisplayName("OmniBattery 全设备电量")
-        .description("采用 Apple 原生圆环与控制中心毛玻璃风格，支持右键编辑小组件选择按最低电量排序、关注设备类别或手动勾选外设。")
+        .configurationDisplayName("OmniBattery 电量 / Batteries")
+        .description("原生控制中心风格全设备电量圆环与进度条，支持右键编辑小组件筛选类别或置顶外设。 Apple-style battery rings & bars with Edit Widget filtering.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -670,14 +715,15 @@ struct OmniBatteryWidget: Widget {
             schemaVersion: UnifiedSnapshot.currentSchemaVersion,
             generatedAtUnix: UInt64(Date().timeIntervalSince1970),
             hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices()
+            devices: AppleDesignTokens.showcaseDevices(language: .zhHans)
         ),
         configuration: OmniBatteryWidgetConfigurationIntent(),
-        activeFilterBadge: nil
+        activeFilterBadge: nil,
+        language: .zhHans
     )
 }
 
-#Preview("Medium — 4-Ring Strip", as: .systemMedium) {
+#Preview("Medium — 4-Ring Strip (EN)", as: .systemMedium) {
     OmniBatteryWidget()
 } timeline: {
     OmniBatteryTimelineEntry(
@@ -686,10 +732,11 @@ struct OmniBatteryWidget: Widget {
             schemaVersion: UnifiedSnapshot.currentSchemaVersion,
             generatedAtUnix: UInt64(Date().timeIntervalSince1970),
             hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices()
+            devices: AppleDesignTokens.showcaseDevices(language: .en)
         ),
         configuration: OmniBatteryWidgetConfigurationIntent(focusMode: .wireless24GOnly),
-        activeFilterBadge: "2.4G 外设"
+        activeFilterBadge: "2.4G",
+        language: .en
     )
 }
 
@@ -702,9 +749,10 @@ struct OmniBatteryWidget: Widget {
             schemaVersion: UnifiedSnapshot.currentSchemaVersion,
             generatedAtUnix: UInt64(Date().timeIntervalSince1970),
             hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices()
+            devices: AppleDesignTokens.showcaseDevices(language: .zhHans)
         ),
         configuration: OmniBatteryWidgetConfigurationIntent(),
-        activeFilterBadge: nil
+        activeFilterBadge: nil,
+        language: .zhHans
     )
 }

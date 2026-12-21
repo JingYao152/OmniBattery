@@ -16,6 +16,8 @@ struct MenuBarPopoverView: View {
     @Bindable var store: BatteryDashboardStore
     /// Observable user presentation preferences (pinned menu bar items, custom aliases, hidden devices).
     @Bindable var preferences: DevicePresentationPreferences
+    /// Observable bilingual localization controller enabling instant restart-free switching.
+    @Bindable var l10n: OmniL10n
 
     @State private var selectedFilter: DeviceFilterCategory = .all
     @State private var isHiddenSectionExpanded = false
@@ -29,12 +31,19 @@ struct MenuBarPopoverView: View {
     /// - Parameters:
     ///   - store: Reactive battery dashboard store.
     ///   - preferences: Presentation preference store (defaults to `.shared`).
+    ///   - l10n: Observable localization controller (defaults to `.shared`).
     init(
         store: BatteryDashboardStore,
-        preferences: DevicePresentationPreferences = .shared
+        preferences: DevicePresentationPreferences = .shared,
+        l10n: OmniL10n = .shared
     ) {
         self.store = store
         self.preferences = preferences
+        self.l10n = l10n
+    }
+
+    private var lang: ResolvedLanguage {
+        l10n.resolved
     }
 
     private var allDevices: [UnifiedDeviceSnapshot] {
@@ -118,16 +127,26 @@ struct MenuBarPopoverView: View {
             }
         }
         .sheet(isPresented: $showUnknownScanSheet) {
-            UnknownDeviceScanSheet(preferences: preferences)
+            UnknownDeviceScanSheet(
+                preferences: preferences,
+                l10n: l10n,
+                isShowcasePreview: store.useShowcasePreview
+            )
         }
         .sheet(item: $renamingDevice) { device in
             DeviceAliasEditorSheet(
                 device: device,
                 currentAlias: preferences.customAlias(for: device.id),
+                l10n: l10n,
                 onSave: { newAlias in
                     preferences.setAlias(newAlias, for: device.id)
                     let effective = preferences.resolvedName(for: device)
-                    showToast("已将设备名称更新为「\(effective)」")
+                    showToast(
+                        l10n.text(
+                            zh: "已将设备名称更新为「\(effective)」",
+                            en: "Renamed to “\(effective)”"
+                        )
+                    )
                 }
             )
         }
@@ -150,6 +169,12 @@ struct MenuBarPopoverView: View {
         .onChange(of: preferences.hiddenDeviceIDs) { _, _ in
             syncPinnedStatusBar()
         }
+        .onChange(of: l10n.language) { _, _ in
+            syncPinnedStatusBar()
+            if store.useShowcasePreview {
+                Task { await store.refreshNow(userInitiated: false) }
+            }
+        }
     }
 
     // MARK: - Control Center Top Header
@@ -158,18 +183,18 @@ struct MenuBarPopoverView: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("设备电量")
+                    Text(l10n.text(zh: "设备电量", en: "Batteries"))
                         .font(.system(size: 14, weight: .semibold))
                     if lowBatteryCount > 0 {
                         AppleMicroPill(
-                            "\(lowBatteryCount) 低电量",
+                            l10n.text(zh: "\(lowBatteryCount) 低电量", en: "\(lowBatteryCount) Low"),
                             tint: Color(nsColor: .systemOrange),
                             isTintedBackground: true
                         )
                     }
                     if activePinnedCount > 0 {
                         AppleMicroPill(
-                            "固定 \(activePinnedCount)",
+                            l10n.text(zh: "固定 \(activePinnedCount)", en: "Pinned \(activePinnedCount)"),
                             systemImage: "pin.fill",
                             tint: Color.accentColor,
                             isTintedBackground: true
@@ -187,7 +212,15 @@ struct MenuBarPopoverView: View {
             HeaderIconButton(
                 systemImage: store.useShowcasePreview ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
                 isActive: store.useShowcasePreview,
-                helpText: store.useShowcasePreview ? "退出 Apple HIG 预览数据并切回真机采集" : "预览 Apple HIG 全生态卡片视觉效果"
+                helpText: store.useShowcasePreview
+                    ? l10n.text(
+                        zh: "退出 Apple HIG 预览数据并切回真机采集",
+                        en: "Exit Apple HIG Preview and Return to Live Devices"
+                    )
+                    : l10n.text(
+                        zh: "预览 Apple HIG 全生态卡片视觉效果",
+                        en: "Preview Apple HIG Showcase Dataset"
+                    )
             ) {
                 store.useShowcasePreview.toggle()
             }
@@ -195,7 +228,10 @@ struct MenuBarPopoverView: View {
             HeaderIconButton(
                 systemImage: "sensor.tag.radiowaves.forward.fill",
                 isActive: showUnknownScanSheet,
-                helpText: "30 秒未知 2.4G 接收器特征扫描向导"
+                helpText: l10n.text(
+                    zh: "30 秒未知 2.4G 接收器特征扫描向导",
+                    en: "30-Second Unknown 2.4G Receiver Scanner"
+                )
             ) {
                 showUnknownScanSheet = true
             }
@@ -204,7 +240,7 @@ struct MenuBarPopoverView: View {
                 systemImage: "arrow.clockwise",
                 isActive: false,
                 isSpinning: store.isRefreshing && !reduceMotion,
-                helpText: "立即刷新全部通道"
+                helpText: l10n.text(zh: "立即刷新全部通道", en: "Refresh All Channels")
             ) {
                 Task { await store.refreshNow(userInitiated: true) }
             }
@@ -213,9 +249,15 @@ struct MenuBarPopoverView: View {
 
     private var subtitleText: String {
         if store.useShowcasePreview {
-            return "Apple HIG 设计预览 · \(visibleDevices.count) 台展示设备"
+            return l10n.text(
+                zh: "Apple HIG 设计预览 · \(visibleDevices.count) 台展示设备",
+                en: "Apple HIG Preview · \(visibleDevices.count) Showcase \(visibleDevices.count == 1 ? "Device" : "Devices")"
+            )
         }
-        return "\(store.snapshot.hostName) · \(visibleDevices.count) 台外设"
+        return l10n.text(
+            zh: "\(store.snapshot.hostName) · \(visibleDevices.count) 台外设",
+            en: "\(store.snapshot.hostName) · \(visibleDevices.count) \(visibleDevices.count == 1 ? "Device" : "Devices")"
+        )
     }
 
     // MARK: - Iconic Apple 4-Ring Bento Strip
@@ -231,7 +273,8 @@ struct MenuBarPopoverView: View {
                             device: dev,
                             diameter: 45,
                             lineWidth: 4.4,
-                            displayNameOverride: resolvedName
+                            displayNameOverride: resolvedName,
+                            language: lang
                         )
                         HStack(spacing: 2) {
                             if pinned {
@@ -273,7 +316,7 @@ struct MenuBarPopoverView: View {
                     let count = visibleDevices.filter { category.matches($0) }.count
                     let isSelected = selectedFilter == category
                     FilterCapsuleButton(
-                        title: category.title,
+                        title: category.title(for: lang),
                         systemImage: category.symbolName,
                         count: count,
                         isSelected: isSelected
@@ -304,9 +347,14 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 26, weight: .light))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
-                    Text("暂未检测到活动电量快照")
+                    Text(l10n.text(zh: "暂未检测到活动电量快照", en: "No Active Battery Readings"))
                         .font(.system(size: 12.5, weight: .medium))
-                    Text("移动 2.4G 鼠标唤醒接收器，或点击右上角星标按钮预览 Apple HIG 卡片布局。")
+                    Text(
+                        l10n.text(
+                            zh: "移动 2.4G 鼠标唤醒接收器，或点击右上角星标按钮预览 Apple HIG 卡片布局。",
+                            en: "Move your 2.4G mouse to wake its receiver, or click the preview button above to explore the Apple HIG layout."
+                        )
+                    )
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -322,9 +370,14 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 22, weight: .light))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
-                    Text("全部 \(hiddenDevices.count) 台设备已隐藏")
+                    Text(
+                        l10n.text(
+                            zh: "全部 \(hiddenDevices.count) 台设备已隐藏",
+                            en: "All \(hiddenDevices.count) Devices Hidden"
+                        )
+                    )
                         .font(.system(size: 12.5, weight: .medium))
-                    Button("恢复显示全部设备") {
+                    Button(l10n.text(zh: "恢复显示全部设备", en: "Show All Devices")) {
                         preferences.unhideAll()
                         selectedFilter = .all
                     }
@@ -342,14 +395,24 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("「\(selectedFilter.title)」分类暂无匹配设备")
+                        Text(
+                            l10n.text(
+                                zh: "「\(selectedFilter.title(for: lang))」分类暂无匹配设备",
+                                en: "No Devices in “\(selectedFilter.title(for: lang))”"
+                            )
+                        )
                             .font(.system(size: 12, weight: .medium))
-                        Text("切换其他筛选胶囊或查看全部设备。")
+                        Text(
+                            l10n.text(
+                                zh: "切换其他筛选胶囊或查看全部设备。",
+                                en: "Choose another filter or view all devices."
+                            )
+                        )
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("全部") {
+                    Button(l10n.text(zh: "全部", en: "All")) {
                         selectedFilter = .all
                     }
                     .buttonStyle(.bordered)
@@ -366,7 +429,8 @@ struct MenuBarPopoverView: View {
                             displayNameOverride: preferences.resolvedName(for: dev),
                             isPinned: preferences.isPinned(dev.id),
                             isHiddenDevice: false,
-                            actions: cardActions(for: dev, isHidden: false)
+                            actions: cardActions(for: dev, isHidden: false),
+                            language: lang
                         )
                     }
                 }
@@ -401,7 +465,7 @@ struct MenuBarPopoverView: View {
                             Image(systemName: "eye.slash")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            Text("已隐藏设备")
+                            Text(l10n.text(zh: "已隐藏设备", en: "Hidden Devices"))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                             AppleMicroPill("\(hiddenDevices.count)")
@@ -411,10 +475,10 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button("全部恢复") {
+                    Button(l10n.text(zh: "全部恢复", en: "Show All")) {
                         preferences.unhideAll()
                         isHiddenSectionExpanded = false
-                        showToast("已恢复显示全部隐藏设备")
+                        showToast(l10n.text(zh: "已恢复显示全部隐藏设备", en: "Restored all hidden devices"))
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10.5, weight: .medium))
@@ -430,7 +494,8 @@ struct MenuBarPopoverView: View {
                                     displayNameOverride: preferences.resolvedName(for: dev),
                                     isPinned: false,
                                     isHiddenDevice: true,
-                                    actions: cardActions(for: dev, isHidden: true)
+                                    actions: cardActions(for: dev, isHidden: true),
+                                    language: lang
                                 )
                             }
                         }
@@ -448,15 +513,16 @@ struct MenuBarPopoverView: View {
     private var footerBar: some View {
         HStack {
             SettingsLink {
-                Label("偏好设置…", systemImage: "gearshape")
+                Label(l10n.text(zh: "偏好设置…", en: "Settings…"), systemImage: "gearshape")
                     .font(.system(size: 11.5))
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .help(l10n.text(zh: "打开偏好设置 (⌘,)", en: "Open Settings (⌘,)"))
 
             Spacer()
 
-            Text("右键卡片可固定或重命名")
+            Text(l10n.text(zh: "右键卡片可固定或重命名", en: "Right-click to pin or rename"))
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
@@ -466,11 +532,12 @@ struct MenuBarPopoverView: View {
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {
-                Text("退出")
+                Text(l10n.text(zh: "退出", en: "Quit"))
                     .font(.system(size: 11.5))
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .help(l10n.text(zh: "退出 OmniBattery (⌘Q)", en: "Quit OmniBattery (⌘Q)"))
         }
         .padding(.top, 2)
     }
@@ -483,7 +550,11 @@ struct MenuBarPopoverView: View {
                 let wasPinned = preferences.isPinned(device.id)
                 preferences.togglePin(for: device.id)
                 let name = preferences.resolvedName(for: device)
-                showToast(wasPinned ? "已取消固定「\(name)」" : "已固定「\(name)」到菜单栏")
+                showToast(
+                    wasPinned
+                        ? l10n.text(zh: "已取消固定「\(name)」", en: "Unpinned “\(name)”")
+                        : l10n.text(zh: "已固定「\(name)」到菜单栏", en: "Pinned “\(name)” to Menu Bar")
+                )
             },
             onRename: {
                 renamingDevice = device
@@ -491,7 +562,11 @@ struct MenuBarPopoverView: View {
             onToggleHide: {
                 let name = preferences.resolvedName(for: device)
                 preferences.setHidden(!isHidden, for: device.id)
-                showToast(isHidden ? "已恢复显示「\(name)」" : "已隐藏「\(name)」")
+                showToast(
+                    isHidden
+                        ? l10n.text(zh: "已恢复显示「\(name)」", en: "Showing “\(name)”")
+                        : l10n.text(zh: "已隐藏「\(name)」", en: "Hidden “\(name)”")
+                )
             },
             onCopyDiagnostics: {
                 copyDiagnostics(for: device)
@@ -509,7 +584,9 @@ struct MenuBarPopoverView: View {
                 actions.onTogglePin()
             } label: {
                 Label(
-                    pinned ? "取消固定菜单栏" : "固定到菜单栏",
+                    pinned
+                        ? l10n.text(zh: "取消固定菜单栏", en: "Unpin from Menu Bar")
+                        : l10n.text(zh: "固定到菜单栏", en: "Pin to Menu Bar"),
                     systemImage: pinned ? "pin.slash" : "pin"
                 )
             }
@@ -518,14 +595,16 @@ struct MenuBarPopoverView: View {
         Button {
             actions.onRename()
         } label: {
-            Label("自定义设备别名…", systemImage: "pencil")
+            Label(l10n.text(zh: "自定义设备别名…", en: "Rename Device…"), systemImage: "pencil")
         }
 
         Button {
             actions.onToggleHide()
         } label: {
             Label(
-                isHidden ? "取消隐藏设备" : "隐藏此设备",
+                isHidden
+                    ? l10n.text(zh: "取消隐藏设备", en: "Show Device")
+                    : l10n.text(zh: "隐藏此设备", en: "Hide Device"),
                 systemImage: isHidden ? "eye" : "eye.slash"
             )
         }
@@ -535,17 +614,26 @@ struct MenuBarPopoverView: View {
         Button {
             actions.onCopyDiagnostics()
         } label: {
-            Label("复制单设备诊断信息", systemImage: "doc.on.doc")
+            Label(l10n.text(zh: "复制单设备诊断信息", en: "Copy Diagnostics"), systemImage: "doc.on.doc")
         }
     }
 
     private func copyDiagnostics(for device: UnifiedDeviceSnapshot) {
         let resolvedName = preferences.resolvedName(for: device)
-        let summary = AppleDesignTokens.diagnosticSummary(for: device, resolvedName: resolvedName)
+        let summary = AppleDesignTokens.diagnosticSummary(
+            for: device,
+            resolvedName: resolvedName,
+            language: lang
+        )
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(summary, forType: .string)
-        showToast("已复制「\(resolvedName)」诊断信息")
+        showToast(
+            l10n.text(
+                zh: "已复制「\(resolvedName)」诊断信息",
+                en: "Copied diagnostics for “\(resolvedName)”"
+            )
+        )
     }
 
     private func showToast(_ message: String) {
@@ -711,6 +799,8 @@ struct DeviceAliasEditorSheet: View {
 
     /// Target device snapshot being renamed.
     let device: UnifiedDeviceSnapshot
+    /// Observable localization controller.
+    @Bindable var l10n: OmniL10n
     /// Callback invoked with the new trimmed alias (or `nil` to restore hardware name).
     let onSave: @MainActor (String?) -> Void
 
@@ -721,13 +811,16 @@ struct DeviceAliasEditorSheet: View {
     /// - Parameters:
     ///   - device: Hardware device being customized.
     ///   - currentAlias: Existing custom alias string, or empty if unset.
+    ///   - l10n: Observable localization controller (defaults to `.shared`).
     ///   - onSave: `@MainActor` save handler.
     init(
         device: UnifiedDeviceSnapshot,
         currentAlias: String,
+        l10n: OmniL10n = .shared,
         onSave: @escaping @MainActor (String?) -> Void
     ) {
         self.device = device
+        self.l10n = l10n
         self.onSave = onSave
         self._draftAlias = State(initialValue: currentAlias)
     }
@@ -735,11 +828,16 @@ struct DeviceAliasEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 11) {
-                AppleBatteryRingGauge(device: device, diameter: 40, lineWidth: 3.8)
+                AppleBatteryRingGauge(
+                    device: device,
+                    diameter: 40,
+                    lineWidth: 3.8,
+                    language: l10n.resolved
+                )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("自定义设备别名")
+                    Text(l10n.text(zh: "自定义设备别名", en: "Rename Device"))
                         .font(.system(size: 14.5, weight: .semibold))
-                    Text("原始名称：\(device.displayName)")
+                    Text(l10n.text(zh: "原始名称：\(device.displayName)", en: "Hardware Name: \(device.displayName)"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -747,18 +845,29 @@ struct DeviceAliasEditorSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                TextField("输入自定义别名（留空则恢复默认名称）", text: $draftAlias)
+                TextField(
+                    l10n.text(
+                        zh: "输入自定义别名（留空则恢复默认名称）",
+                        en: "Custom alias (leave empty to reset)"
+                    ),
+                    text: $draftAlias
+                )
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
                         commitAndDismiss()
                     }
-                Text("别名将同步显示于菜单栏弹窗、菜单栏固定读数与桌面 WidgetKit 小组件。")
+                Text(
+                    l10n.text(
+                        zh: "别名将同步显示于菜单栏弹窗、菜单栏固定读数与桌面 WidgetKit 小组件。",
+                        en: "Aliases sync across the menu bar popover, pinned readouts, and desktop widgets."
+                    )
+                )
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
 
             HStack {
-                Button("恢复原名") {
+                Button(l10n.text(zh: "恢复原名", en: "Reset")) {
                     onSave(nil)
                     dismiss()
                 }
@@ -766,12 +875,12 @@ struct DeviceAliasEditorSheet: View {
 
                 Spacer()
 
-                Button("取消") {
+                Button(l10n.text(zh: "取消", en: "Cancel")) {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("保存") {
+                Button(l10n.text(zh: "保存", en: "Save")) {
                     commitAndDismiss()
                 }
                 .buttonStyle(.borderedProminent)

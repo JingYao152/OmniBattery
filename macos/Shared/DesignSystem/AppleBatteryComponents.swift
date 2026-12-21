@@ -121,6 +121,8 @@ public struct AppleBatteryRingGauge: View {
     public var lineWidth: CGFloat
     /// Optional resolved custom alias used for VoiceOver accessibility announcements.
     public var displayNameOverride: String?
+    /// Optional explicit resolved display language (defaults to `OmniL10n.shared.resolved`).
+    public var language: ResolvedLanguage?
 
     /// Creates a circular Apple HIG battery ring gauge.
     ///
@@ -129,16 +131,23 @@ public struct AppleBatteryRingGauge: View {
     ///   - diameter: Outer ring diameter in points (defaults to `46pt`).
     ///   - lineWidth: Circular stroke thickness in points (defaults to `4.5pt`).
     ///   - displayNameOverride: Optional user alias for VoiceOver accessibility text.
+    ///   - language: Optional resolved language override (useful for deterministic `WidgetKit` entries).
     public init(
         device: UnifiedDeviceSnapshot,
         diameter: CGFloat = 46,
         lineWidth: CGFloat = 4.5,
-        displayNameOverride: String? = nil
+        displayNameOverride: String? = nil,
+        language: ResolvedLanguage? = nil
     ) {
         self.device = device
         self.diameter = diameter
         self.lineWidth = lineWidth
         self.displayNameOverride = displayNameOverride
+        self.language = language
+    }
+
+    private var effectiveLanguage: ResolvedLanguage {
+        language ?? OmniL10n.shared.resolved
     }
 
     private var progress: CGFloat {
@@ -205,11 +214,18 @@ public struct AppleBatteryRingGauge: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(displayNameOverride ?? device.displayName)
-        .accessibilityValue(
-            device.hasKnownReading
-                ? "\(device.capacityPct)%，\(AppleDesignTokens.statusDescription(for: device))"
-                : AppleDesignTokens.statusDescription(for: device)
-        )
+        .accessibilityValue({
+            let lang = effectiveLanguage
+            let status = AppleDesignTokens.statusDescription(for: device, language: lang)
+            if device.hasKnownReading {
+                return OmniL10n.text(
+                    zh: "\(device.capacityPct)%，\(status)",
+                    en: "\(device.capacityPct)%, \(status)",
+                    language: lang
+                )
+            }
+            return status
+        }())
     }
 
     @ViewBuilder
@@ -437,6 +453,8 @@ public struct AppleGlassDeviceCard: View {
     public var isHiddenDevice: Bool
     /// Optional native `.contextMenu` actions; when `nil`, the card is non-interactive (e.g. static preview).
     public var actions: AppleDeviceCardActions?
+    /// Optional explicit resolved display language (defaults to `OmniL10n.shared.resolved`).
+    public var language: ResolvedLanguage?
 
     /// Creates an Apple HIG device battery card.
     ///
@@ -446,18 +464,25 @@ public struct AppleGlassDeviceCard: View {
     ///   - isPinned: Whether the device is pinned beside the macOS menu bar icon.
     ///   - isHiddenDevice: Whether the device is currently hidden from primary views.
     ///   - actions: Optional `@MainActor` context menu handlers.
+    ///   - language: Optional resolved language override.
     public init(
         device: UnifiedDeviceSnapshot,
         displayNameOverride: String? = nil,
         isPinned: Bool = false,
         isHiddenDevice: Bool = false,
-        actions: AppleDeviceCardActions? = nil
+        actions: AppleDeviceCardActions? = nil,
+        language: ResolvedLanguage? = nil
     ) {
         self.device = device
         self.displayNameOverride = displayNameOverride
         self.isPinned = isPinned
         self.isHiddenDevice = isHiddenDevice
         self.actions = actions
+        self.language = language
+    }
+
+    private var effectiveLanguage: ResolvedLanguage {
+        language ?? OmniL10n.shared.resolved
     }
 
     private var resolvedName: String {
@@ -496,12 +521,15 @@ public struct AppleGlassDeviceCard: View {
             }
             .contextMenu {
                 if let actions {
+                    let lang = effectiveLanguage
                     if !isHiddenDevice {
                         Button {
                             actions.onTogglePin()
                         } label: {
                             Label(
-                                isPinned ? "取消固定菜单栏" : "固定到菜单栏",
+                                isPinned
+                                    ? OmniL10n.text(zh: "取消固定菜单栏", en: "Unpin from Menu Bar", language: lang)
+                                    : OmniL10n.text(zh: "固定到菜单栏", en: "Pin to Menu Bar", language: lang),
                                 systemImage: isPinned ? "pin.slash" : "pin"
                             )
                         }
@@ -510,14 +538,19 @@ public struct AppleGlassDeviceCard: View {
                     Button {
                         actions.onRename()
                     } label: {
-                        Label("自定义设备别名…", systemImage: "pencil")
+                        Label(
+                            OmniL10n.text(zh: "自定义设备别名…", en: "Rename Device…", language: lang),
+                            systemImage: "pencil"
+                        )
                     }
 
                     Button {
                         actions.onToggleHide()
                     } label: {
                         Label(
-                            isHiddenDevice ? "取消隐藏设备" : "隐藏此设备",
+                            isHiddenDevice
+                                ? OmniL10n.text(zh: "取消隐藏设备", en: "Show Device", language: lang)
+                                : OmniL10n.text(zh: "隐藏此设备", en: "Hide Device", language: lang),
                             systemImage: isHiddenDevice ? "eye" : "eye.slash"
                         )
                     }
@@ -527,15 +560,27 @@ public struct AppleGlassDeviceCard: View {
                     Button {
                         actions.onCopyDiagnostics()
                     } label: {
-                        Label("复制单设备诊断信息", systemImage: "doc.on.doc")
+                        Label(
+                            OmniL10n.text(zh: "复制单设备诊断信息", en: "Copy Diagnostics", language: lang),
+                            systemImage: "doc.on.doc"
+                        )
                     }
                 }
             }
-            .accessibilityHint(actions == nil ? "" : "右键可固定到菜单栏、修改别名、隐藏或复制诊断信息")
+            .accessibilityHint(
+                actions == nil
+                    ? ""
+                    : OmniL10n.text(
+                        zh: "右键可固定到菜单栏、修改别名、隐藏或复制诊断信息",
+                        en: "Right-click to pin to the menu bar, rename, hide, or copy diagnostics",
+                        language: effectiveLanguage
+                    )
+            )
     }
 
     private var cardContent: some View {
-        AppleGlassSurface(
+        let lang = effectiveLanguage
+        return AppleGlassSurface(
             isHighlighted: isHovered,
             style: isHiddenDevice ? .recessed : .card
         ) {
@@ -544,11 +589,12 @@ public struct AppleGlassDeviceCard: View {
                     device: device,
                     diameter: 38,
                     lineWidth: 3.6,
-                    displayNameOverride: resolvedName
+                    displayNameOverride: resolvedName,
+                    language: lang
                 )
 
                 VStack(alignment: .leading, spacing: 5) {
-                    headerRow
+                    headerRow(language: lang)
 
                     AppleBatteryCapsuleBar(
                         percentage: device.hasKnownReading ? device.capacityPct : 0,
@@ -557,7 +603,7 @@ public struct AppleGlassDeviceCard: View {
                     )
 
                     if hasSecondaryMetadataRow {
-                        metadataRow
+                        metadataRow(language: lang)
                     }
                 }
             }
@@ -566,13 +612,13 @@ public struct AppleGlassDeviceCard: View {
         }
     }
 
-    private var headerRow: some View {
+    private func headerRow(language lang: ResolvedLanguage) -> some View {
         HStack(alignment: .center, spacing: 5) {
             if isPinned {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                    .help("已固定到菜单栏状态项旁")
+                    .help(OmniL10n.text(zh: "已固定到菜单栏状态项旁", en: "Pinned to Menu Bar", language: lang))
             }
 
             Text(resolvedName)
@@ -582,15 +628,18 @@ public struct AppleGlassDeviceCard: View {
                 .layoutPriority(1)
 
             AppleMicroPill(
-                AppleDesignTokens.transportBadgeTitle(for: device.transport),
+                AppleDesignTokens.transportBadgeTitle(for: device.transport, language: lang),
                 systemImage: device.transport == .usb24g ? "antenna.radiowaves.left.and.right" : nil
             )
 
             if device.hasKnownReading && device.presence == .asleep && !device.isStale {
-                AppleMicroPill("浅休眠", systemImage: "moon.zzz.fill")
+                AppleMicroPill(
+                    OmniL10n.text(zh: "浅休眠", en: "Asleep", language: lang),
+                    systemImage: "moon.zzz.fill"
+                )
             } else if device.hasKnownReading && device.presence != .offline && !device.isStale && device.chargingState == .charging {
                 AppleMicroPill(
-                    "充电",
+                    OmniL10n.text(zh: "充电", en: "Charging", language: lang),
                     systemImage: "bolt.fill",
                     tint: Color(nsColor: .systemGreen),
                     isTintedBackground: true
@@ -612,11 +661,11 @@ public struct AppleGlassDeviceCard: View {
         }
     }
 
-    private var metadataRow: some View {
+    private func metadataRow(language lang: ResolvedLanguage) -> some View {
         HStack(spacing: 5) {
             if !device.hasKnownReading {
                 AppleMicroPill(
-                    AppleDesignTokens.asleepPlaceholderStatusText,
+                    AppleDesignTokens.asleepPlaceholderStatusText(for: lang),
                     systemImage: "moon.zzz.fill"
                 )
             }
@@ -641,7 +690,7 @@ public struct AppleGlassDeviceCard: View {
                 if let casePct = parts.case {
                     let caseTint = AppleDesignTokens.partPillTint(for: casePct)
                     AppleMicroPill(
-                        "盒 \(casePct)%",
+                        OmniL10n.text(zh: "盒 \(casePct)%", en: "Case \(casePct)%", language: lang),
                         tint: caseTint,
                         isTintedBackground: casePct <= 20
                     )
@@ -653,14 +702,20 @@ public struct AppleGlassDeviceCard: View {
             }
 
             if device.presence == .offline {
-                AppleMicroPill("离线缓存", systemImage: "wifi.slash")
+                AppleMicroPill(
+                    OmniL10n.text(zh: "离线缓存", en: "Offline", language: lang),
+                    systemImage: "wifi.slash"
+                )
             } else if device.isStale {
-                AppleMicroPill("数据过期", systemImage: "clock.badge.exclamationmark")
+                AppleMicroPill(
+                    OmniL10n.text(zh: "数据过期", en: "Stale", language: lang),
+                    systemImage: "clock.badge.exclamationmark"
+                )
             }
 
             Spacer(minLength: 4)
 
-            Text(AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix))
+            Text(AppleDesignTokens.relativeUpdatedText(for: device.lastUpdatedUnix, language: lang))
                 .font(.system(size: 9.5, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.tertiary)

@@ -2,40 +2,81 @@ import SwiftUI
 
 /// Candidate battery byte telemetry entry discovered during the 30-second Vendor-Defined
 /// (`0xFF00..0xFFFF`) HID power-cycle scan.
-struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
+public struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
     /// Stable candidate identifier (`vidPid:usagePage:reportId:offset`).
-    let id: String
+    public let id: String
     /// Detected or inferred wireless peripheral name.
-    let deviceLabel: String
+    public let deviceLabel: String
     /// Formatted Vendor/Product ID string (e.g. `0x1A2C:0x7FFF`).
-    let vidPidHex: String
+    public let vidPidHex: String
     /// Vendor-Defined Usage Page (`0xFF00..0xFFFF`, zero Input Monitoring TCC).
-    let usagePageHex: String
+    public let usagePageHex: String
+    /// Optional HID Usage identifier in hexadecimal (e.g. `0x0002`).
+    public let usageHex: String?
     /// HID Report ID in hexadecimal.
-    let reportIdHex: String
+    public let reportIdHex: String
+    /// Optional HID report kind (`"input"` / `"feature"`).
+    public let reportKind: String?
+    /// Optional captured HID report read length in bytes.
+    public let readLength: Int?
     /// Zero-based byte offset inside the captured HID frame.
-    let byteOffset: Int
+    public let byteOffset: Int
     /// Interpreted battery percentage (`0...100`).
-    let interpretedPct: UInt8
+    public let interpretedPct: UInt8
     /// Optional paired millivolt reading if a 16-bit voltage field co-occurs.
-    let voltageMv: UInt32?
+    public let voltageMv: UInt32?
     /// Heuristic confidence score (`0.0...1.0`) based on stability and monotonic range.
-    let confidence: Double
+    public let confidence: Double
     /// Byte array rendered as a hex frame ribbon with `byteOffset` highlighted.
-    let frameBytes: [UInt8]
-    /// `true` when derived from live `AppGroupStore` snapshot telemetry; `false` for local sample frames.
-    let isLiveTelemetry: Bool
+    public let frameBytes: [UInt8]
+    /// `true` when derived from real Rust HID telemetry; `false` for Showcase Preview demo samples.
+    public let isLiveTelemetry: Bool
     /// Hardware category used to preview `AppleBatteryRingGauge`.
-    let category: DeviceCategory
+    public let category: DeviceCategory
+
+    /// Creates a candidate HID battery byte record.
+    public init(
+        id: String,
+        deviceLabel: String,
+        vidPidHex: String,
+        usagePageHex: String,
+        usageHex: String? = nil,
+        reportIdHex: String,
+        reportKind: String? = nil,
+        readLength: Int? = nil,
+        byteOffset: Int,
+        interpretedPct: UInt8,
+        voltageMv: UInt32?,
+        confidence: Double,
+        frameBytes: [UInt8],
+        isLiveTelemetry: Bool,
+        category: DeviceCategory
+    ) {
+        self.id = id
+        self.deviceLabel = deviceLabel
+        self.vidPidHex = vidPidHex
+        self.usagePageHex = usagePageHex
+        self.usageHex = usageHex
+        self.reportIdHex = reportIdHex
+        self.reportKind = reportKind
+        self.readLength = readLength
+        self.byteOffset = byteOffset
+        self.interpretedPct = interpretedPct
+        self.voltageMv = voltageMv
+        self.confidence = confidence
+        self.frameBytes = frameBytes
+        self.isLiveTelemetry = isLiveTelemetry
+        self.category = category
+    }
 
     /// Hexadecimal string of the candidate battery byte (e.g. `0x55`).
-    var rawByteHex: String {
-        let value = byteOffset < frameBytes.count ? frameBytes[byteOffset] : interpretedPct
+    public var rawByteHex: String {
+        let value = (byteOffset >= 0 && byteOffset < frameBytes.count) ? frameBytes[byteOffset] : interpretedPct
         return String(format: "0x%02X", value)
     }
 
     /// Synthesizes a preview `UnifiedDeviceSnapshot` for rendering `AppleBatteryRingGauge`.
-    func previewSnapshot() -> UnifiedDeviceSnapshot {
+    public func previewSnapshot() -> UnifiedDeviceSnapshot {
         UnifiedDeviceSnapshot(
             id: "candidate:\(id)",
             displayName: deviceLabel,
@@ -54,7 +95,7 @@ struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
     }
 
     /// Converts this candidate into a persisted `BoundUnknownHIDRule`.
-    func toBoundRule() -> BoundUnknownHIDRule {
+    public func toBoundRule() -> BoundUnknownHIDRule {
         BoundUnknownHIDRule(
             id: id,
             deviceLabel: deviceLabel,
@@ -67,11 +108,87 @@ struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Immutable, `Sendable` snapshot returned by `UnknownScanDriver` on `startScan` and `pollScan`.
+public struct UnknownScanPollResult: Equatable, Sendable {
+    /// Whether the underlying HID scan session is still actively listening.
+    public let isActive: Bool
+    /// Exact number of real Vendor-Defined (`0xFF00..0xFFFF`) HID frames captured so far.
+    public let capturedFrameCount: Int
+    /// Real candidate battery bytes scored by the scanner backend (never fabricated).
+    public let candidates: [CandidateBatteryByte]
+    /// Optional diagnostic status note surfaced by the scanner backend.
+    public let statusMessage: String?
+
+    /// Creates an immutable unknown-HID scan poll result.
+    public init(
+        isActive: Bool,
+        capturedFrameCount: Int,
+        candidates: [CandidateBatteryByte],
+        statusMessage: String? = nil
+    ) {
+        self.isActive = isActive
+        self.capturedFrameCount = capturedFrameCount
+        self.candidates = candidates
+        self.statusMessage = statusMessage
+    }
+
+    /// Honest empty poll result reporting zero captured frames and zero candidates.
+    public static let emptyListening = UnknownScanPollResult(
+        isActive: true,
+        capturedFrameCount: 0,
+        candidates: [],
+        statusMessage: nil
+    )
+}
+
+/// Decoupled `@MainActor` driver bridge injected into `UnknownDeviceScanSheet` so the UI lane
+/// compiles and runs cleanly without modifying `BatteryDashboardStore.swift`, while enabling
+/// 10-line injection of the real Rust FFI unknown-HID scanner during integration.
+@MainActor
+public struct UnknownScanDriver {
+    /// Starts a 30-second Vendor-Defined HID scan session and returns the initial status.
+    public let startScan: @MainActor () async -> UnknownScanPollResult
+    /// Polls the active scan session for real captured frame counts and discovered candidates.
+    public let pollScan: @MainActor () async -> UnknownScanPollResult
+    /// Stops any in-flight scan session cleanly.
+    public let stopScan: @MainActor () async -> Void
+    /// Persists a user-selected candidate rule to the scanner backend (`custom-profiles.v1.json`).
+    public let bindRule: @MainActor (CandidateBatteryByte) async -> Bool
+    /// Removes a previously bound rule from the scanner backend.
+    public let removeRule: @MainActor (BoundUnknownHIDRule) async -> Bool
+
+    /// Creates a custom `UnknownScanDriver` backed by explicit `@MainActor` async closures.
+    public init(
+        startScan: @escaping @MainActor () async -> UnknownScanPollResult,
+        pollScan: @escaping @MainActor () async -> UnknownScanPollResult,
+        stopScan: @escaping @MainActor () async -> Void,
+        bindRule: @escaping @MainActor (CandidateBatteryByte) async -> Bool,
+        removeRule: @escaping @MainActor (BoundUnknownHIDRule) async -> Bool
+    ) {
+        self.startScan = startScan
+        self.pollScan = pollScan
+        self.stopScan = stopScan
+        self.bindRule = bindRule
+        self.removeRule = removeRule
+    }
+
+    /// Safe read-only empty fallback used when no Rust FFI scanner driver is injected.
+    ///
+    /// Strictly never fabricates random frame counts or injects fake sample candidates.
+    public static let unavailableFallback = UnknownScanDriver(
+        startScan: { .emptyListening },
+        pollScan: { .emptyListening },
+        stopScan: {},
+        bindRule: { _ in true },
+        removeRule: { _ in true }
+    )
+}
+
 /// Apple Setup-Assistant-style sheet guiding the user through a 30-second power-cycle scan on
 /// Vendor-Defined HID Usage Pages (`0xFF00..0xFFFF`) for unrecognized 2.4GHz wireless receivers.
 ///
-/// Renders a smooth 30-second circular countdown ring, live candidate battery byte cards with
-/// highlighted hex payload ribbons, and local rule persistence via `DevicePresentationPreferences`.
+/// Never fabricates frame counts or inserts hardcoded sample candidates during real hardware scans;
+/// demo samples are strictly restricted to `isShowcasePreview == true`.
 struct UnknownDeviceScanSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -79,22 +196,47 @@ struct UnknownDeviceScanSheet: View {
 
     /// Observable preference store persisting locally bound unknown-HID byte rules.
     @Bindable var preferences: DevicePresentationPreferences
+    /// Observable bilingual localization controller.
+    @Bindable var l10n: OmniL10n
+    /// `true` only when the parent dashboard is in Apple HIG Showcase Preview mode.
+    let isShowcasePreview: Bool
+    /// Injected real or fallback scanner driver.
+    let driver: UnknownScanDriver
 
     private static let totalScanDuration: TimeInterval = 30.0
 
     @State private var isScanning = false
+    @State private var hasCompletedRealScan = false
     @State private var scanStartDate: Date?
     @State private var capturedFrameCount = 0
     @State private var candidates: [CandidateBatteryByte] = []
     @State private var selectedCandidateID: String?
     @State private var statusBannerText: String?
+    @State private var isStatusBannerError = false
     @State private var scanLoopTask: Task<Void, Never>?
+    @State private var stopScanTask: Task<Void, Never>?
 
     /// Creates the unknown 2.4GHz HID scanner sheet.
     ///
-    /// - Parameter preferences: Presentation preference store for persisting bound rules.
-    init(preferences: DevicePresentationPreferences = .shared) {
+    /// - Parameters:
+    ///   - preferences: Presentation preference store for persisting bound rules.
+    ///   - l10n: Observable localization controller (defaults to `.shared`).
+    ///   - isShowcasePreview: Enables manual demo sample loading only in Showcase Preview mode.
+    ///   - driver: Injected `UnknownScanDriver` (defaults to `.unavailableFallback`).
+    init(
+        preferences: DevicePresentationPreferences = .shared,
+        l10n: OmniL10n = .shared,
+        isShowcasePreview: Bool = false,
+        driver: UnknownScanDriver = .unavailableFallback
+    ) {
         self.preferences = preferences
+        self.l10n = l10n
+        self.isShowcasePreview = isShowcasePreview
+        self.driver = driver
+    }
+
+    private var lang: ResolvedLanguage {
+        l10n.resolved
     }
 
     private var selectedCandidate: CandidateBatteryByte? {
@@ -109,6 +251,8 @@ struct UnknownDeviceScanSheet: View {
 
             if !candidates.isEmpty {
                 candidatesSection
+            } else if hasCompletedRealScan && !isScanning {
+                honestEmptyScanResultCard
             }
 
             if !preferences.boundHIDRules.isEmpty {
@@ -117,9 +261,9 @@ struct UnknownDeviceScanSheet: View {
 
             if let statusBannerText {
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: isStatusBannerError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .systemGreen))
+                        .foregroundStyle(Color(nsColor: isStatusBannerError ? .systemOrange : .systemGreen))
                     Text(statusBannerText)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -129,7 +273,7 @@ struct UnknownDeviceScanSheet: View {
             footerActions
         }
         .padding(20)
-        .frame(width: 470)
+        .frame(width: 480)
         .onDisappear {
             stopScan()
         }
@@ -151,16 +295,21 @@ struct UnknownDeviceScanSheet: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("未知 2.4G 接收器特征扫描向导")
+                    Text(l10n.text(zh: "未知 2.4G 接收器特征扫描向导", en: "Unknown 2.4G Receiver Scanner"))
                         .font(.system(size: 15, weight: .semibold))
                     AppleMicroPill(
-                        "零 TCC",
+                        l10n.text(zh: "零 TCC", en: "Zero TCC"),
                         systemImage: "checkmark.shield",
                         tint: Color(nsColor: .systemGreen),
                         isTintedBackground: true
                     )
                 }
-                Text("仅监听 0xFF00–0xFFFF 厂商自定义集合 · 绝不触发输入监控权限")
+                Text(
+                    l10n.text(
+                        zh: "仅监听 0xFF00–0xFFFF 厂商自定义集合 · 绝不触发输入监控权限",
+                        en: "Listens only on 0xFF00–0xFFFF vendor pages · Never triggers Input Monitoring"
+                    )
+                )
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
@@ -181,18 +330,27 @@ struct UnknownDeviceScanSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     stepRow(
                         index: "1",
-                        title: "保持 2.4G 接收器连接 Mac",
-                        detail: "自动过滤 0xFF00–0xFFFF 厂商页（如 0x1A2C:0x7FFF）。"
+                        title: l10n.text(zh: "保持 2.4G 接收器连接 Mac", en: "Keep Your 2.4G Receiver Plugged In"),
+                        detail: l10n.text(
+                            zh: "自动过滤 0xFF00–0xFFFF 厂商自定义页，不读取按键或鼠标坐标。",
+                            en: "Filters 0xFF00–0xFFFF vendor pages automatically without reading input events."
+                        )
                     )
                     stepRow(
                         index: "2",
-                        title: "开始扫描后拨动外设电源开关",
-                        detail: "捕获上电握手瞬间广播的候选电量字节。"
+                        title: l10n.text(zh: "开始扫描后拨动外设电源开关", en: "Power-Cycle the Peripheral While Scanning"),
+                        detail: l10n.text(
+                            zh: "捕获外设上电握手瞬间广播的真实候选电量字节。",
+                            en: "Captures live battery telemetry bytes broadcast during wireless wake-up."
+                        )
                     )
                     stepRow(
                         index: "3",
-                        title: "点选下方候选字节卡片并绑定",
-                        detail: "本地持久化偏移规则，后续自动静默读取。"
+                        title: l10n.text(zh: "点选下方候选字节卡片并绑定", en: "Select a Candidate Byte and Bind"),
+                        detail: l10n.text(
+                            zh: "本地持久化偏移规则，后续自动静默读取电量。",
+                            en: "Saves the byte-offset rule locally for automatic future battery polling."
+                        )
                     )
                 }
             }
@@ -212,6 +370,18 @@ struct UnknownDeviceScanSheet: View {
         }()
 
         let wholeSeconds = Int(ceil(remaining))
+        let stateLabel: String = {
+            if isScanning {
+                return l10n.text(zh: "监听中", en: "Scanning")
+            }
+            if !candidates.isEmpty {
+                return l10n.text(zh: "已捕获", en: "Found")
+            }
+            if hasCompletedRealScan {
+                return l10n.text(zh: "已完成", en: "Finished")
+            }
+            return l10n.text(zh: "待机", en: "Ready")
+        }()
 
         return VStack(spacing: 6) {
             ZStack {
@@ -241,22 +411,76 @@ struct UnknownDeviceScanSheet: View {
                         .font(.system(size: 22, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(isScanning ? .primary : .secondary)
-                    Text(isScanning ? "监听中" : (candidates.isEmpty ? "待机" : "已捕获"))
+                    Text(stateLabel)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(isScanning ? ringTint : .secondary)
                 }
             }
             .frame(width: 86, height: 86)
 
-            Text(isScanning ? "已采 \(capturedFrameCount) 帧" : "30 秒窗口")
+            Text(
+                isScanning || hasCompletedRealScan
+                    ? l10n.text(
+                        zh: "已采 \(capturedFrameCount) 帧",
+                        en: "\(capturedFrameCount) \(capturedFrameCount == 1 ? "frame" : "frames")"
+                    )
+                    : l10n.text(zh: "30 秒窗口", en: "30s Window")
+            )
                 .font(.system(size: 10, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
         }
         .frame(width: 96)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("30 秒未知接收器扫描倒计时")
-        .accessibilityValue(isScanning ? "剩余 \(wholeSeconds) 秒，已捕获 \(capturedFrameCount) 帧" : "未在扫描")
+        .accessibilityLabel(
+            l10n.text(zh: "30 秒未知接收器扫描倒计时", en: "30-second unknown receiver scan countdown")
+        )
+        .accessibilityValue(
+            isScanning
+                ? l10n.text(
+                    zh: "剩余 \(wholeSeconds) 秒，已捕获 \(capturedFrameCount) 帧",
+                    en: "\(wholeSeconds) seconds remaining, \(capturedFrameCount) frames captured"
+                )
+                : l10n.text(zh: "未在扫描", en: "Not scanning")
+        )
+    }
+
+    // MARK: - Honest Real-Mode Empty State
+
+    private var honestEmptyScanResultCard: some View {
+        AppleGlassSurface(
+            cornerRadius: AppleDesignTokens.recessedCornerRadius,
+            style: .recessed
+        ) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "waveform.path.ecg.rectangle")
+                    .font(.system(size: 18, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        l10n.text(
+                            zh: "未捕获到电量特征帧",
+                            en: "No Battery Telemetry Frames Captured"
+                        )
+                    )
+                        .font(.system(size: 12.5, weight: .semibold))
+
+                    Text(
+                        l10n.text(
+                            zh: "本次扫描共采集 \(capturedFrameCount) 帧，未检测到外设发送电量特征字节，或该公版 2.4G 接收器固件不支持通过厂商 HID 页上报电量。可尝试重新拨动外设电源开关或切换充电线后再次扫描。",
+                            en: "Captured \(capturedFrameCount) frames during the scan without detecting any battery telemetry byte. The peripheral may not have broadcast battery status during the scan, or this generic 2.4G receiver firmware does not expose HID battery reporting."
+                        )
+                    )
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+        }
     }
 
     // MARK: - Candidate Battery Byte Interactive Cards
@@ -264,10 +488,17 @@ struct UnknownDeviceScanSheet: View {
     private var candidatesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("候选电量字节（点击选中绑定）")
+                Text(l10n.text(zh: "候选电量字节（点击选中绑定）", en: "Candidate Battery Bytes (Select to Bind)"))
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                AppleMicroPill("\(candidates.count) 项候选", tint: Color(nsColor: .systemBlue), isTintedBackground: true)
+                AppleMicroPill(
+                    l10n.text(
+                        zh: "\(candidates.count) 项候选",
+                        en: "\(candidates.count) \(candidates.count == 1 ? "Candidate" : "Candidates")"
+                    ),
+                    tint: Color(nsColor: .systemBlue),
+                    isTintedBackground: true
+                )
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -275,7 +506,8 @@ struct UnknownDeviceScanSheet: View {
                     ForEach(candidates) { candidate in
                         CandidateByteCard(
                             candidate: candidate,
-                            isSelected: candidate.id == selectedCandidateID
+                            isSelected: candidate.id == selectedCandidateID,
+                            language: lang
                         ) {
                             if reduceMotion {
                                 selectedCandidateID = candidate.id
@@ -301,7 +533,10 @@ struct UnknownDeviceScanSheet: View {
         ) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("已绑定本地 HID 规则", systemImage: "checkmark.seal.fill")
+                    Label(
+                        l10n.text(zh: "已绑定本地 HID 规则", en: "Bound Local HID Rules"),
+                        systemImage: "checkmark.seal.fill"
+                    )
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .systemGreen))
                     Spacer()
@@ -317,15 +552,22 @@ struct UnknownDeviceScanSheet: View {
                         AppleMicroPill("Offset #\(rule.byteOffset) · \(rule.confirmedPercentage)%")
                         Spacer()
                         Button {
-                            preferences.removeBoundHIDRule(id: rule.id)
-                            statusBannerText = "已移除「\(rule.deviceLabel)」的本地规则"
+                            Task {
+                                _ = await driver.removeRule(rule)
+                                preferences.removeBoundHIDRule(id: rule.id)
+                                isStatusBannerError = false
+                                statusBannerText = l10n.text(
+                                    zh: "已移除「\(rule.deviceLabel)」的本地规则",
+                                    en: "Removed local rule for “\(rule.deviceLabel)”"
+                                )
+                            }
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("移除此本地绑定规则")
+                        .help(l10n.text(zh: "移除此本地绑定规则", en: "Remove local binding rule"))
                     }
                 }
             }
@@ -338,21 +580,29 @@ struct UnknownDeviceScanSheet: View {
 
     private var footerActions: some View {
         HStack(spacing: 8) {
-            if !isScanning && candidates.isEmpty {
+            if isShowcasePreview && !isScanning && candidates.isEmpty {
                 Button {
-                    loadSampleCandidates()
+                    loadShowcaseDemoSamples()
                 } label: {
-                    Label("载入特征样本", systemImage: "waveform.path.ecg")
+                    Label(
+                        l10n.text(zh: "载入预览演示样本", en: "Load Preview Samples"),
+                        systemImage: "sparkles.rectangle.stack"
+                    )
                         .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("载入公版 0x1A2C:0x7FFF 候选电量字节帧用于验证绑定流程")
+                .help(
+                    l10n.text(
+                        zh: "仅在 Showcase 预览模式下可用：载入示例特征帧以预览绑定卡片",
+                        en: "Showcase Preview only: load sample frames to inspect the binding UI"
+                    )
+                )
             }
 
             Spacer()
 
-            Button("关闭") {
+            Button(l10n.text(zh: "关闭", en: "Close")) {
                 stopScan()
                 dismiss()
             }
@@ -360,17 +610,39 @@ struct UnknownDeviceScanSheet: View {
 
             if let selected = selectedCandidate {
                 Button {
-                    preferences.saveBoundHIDRule(selected.toBoundRule())
-                    stopScan()
-                    statusBannerText = "已保存「\(selected.deviceLabel)」Offset #\(selected.byteOffset) (\(selected.interpretedPct)%) 本地规则"
+                    Task {
+                        let bound = await driver.bindRule(selected)
+                        guard bound else {
+                            isStatusBannerError = true
+                            statusBannerText = l10n.text(
+                                zh: "保存「\(selected.deviceLabel)」规则失败，请重试",
+                                en: "Failed to save rule for “\(selected.deviceLabel)”. Please retry."
+                            )
+                            return
+                        }
+                        preferences.saveBoundHIDRule(selected.toBoundRule())
+                        stopScan()
+                        isStatusBannerError = false
+                        statusBannerText = l10n.text(
+                            zh: "已保存「\(selected.deviceLabel)」Offset #\(selected.byteOffset) (\(selected.interpretedPct)%) 本地规则",
+                            en: "Saved local rule for “\(selected.deviceLabel)” Offset #\(selected.byteOffset) (\(selected.interpretedPct)%)"
+                        )
+                    }
                 } label: {
-                    Label("绑定并保存规则", systemImage: "checkmark.circle.fill")
+                    Label(
+                        l10n.text(zh: "绑定并保存规则", en: "Bind & Save Rule"),
+                        systemImage: "checkmark.circle.fill"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(nsColor: .systemGreen))
             }
 
-            Button(isScanning ? "停止扫描" : "开始 30 秒扫描") {
+            Button(
+                isScanning
+                    ? l10n.text(zh: "停止扫描", en: "Stop Scan")
+                    : l10n.text(zh: "开始 30 秒扫描", en: "Start 30s Scan")
+            ) {
                 if isScanning {
                     stopScan()
                 } else {
@@ -400,7 +672,7 @@ struct UnknownDeviceScanSheet: View {
         }
     }
 
-    // MARK: - Scan Lifecycle & Candidate Discovery
+    // MARK: - Scan Lifecycle & Real Driver Polling
 
     private func remainingTime(at date: Date) -> TimeInterval {
         guard isScanning, let start = scanStartDate else {
@@ -412,91 +684,99 @@ struct UnknownDeviceScanSheet: View {
     private func startScan() {
         stopScan()
         statusBannerText = nil
+        isStatusBannerError = false
+        hasCompletedRealScan = false
         candidates = []
         selectedCandidateID = nil
         capturedFrameCount = 0
         scanStartDate = Date()
         isScanning = true
 
-        scanLoopTask = Task {
+        scanLoopTask = Task { @MainActor in
+            if let pendingStop = stopScanTask {
+                await pendingStop.value
+                stopScanTask = nil
+            }
+            guard !Task.isCancelled else { return }
+
+            let initial = await driver.startScan()
+            guard !Task.isCancelled else { return }
+            applyPollResult(initial)
+            if !initial.isActive {
+                isScanning = false
+                hasCompletedRealScan = true
+                return
+            }
+
             let start = Date()
-            var tick = 0
             while !Task.isCancelled {
                 let elapsed = Date().timeIntervalSince(start)
                 if elapsed >= Self.totalScanDuration {
+                    await driver.stopScan()
                     isScanning = false
-                    if candidates.isEmpty {
-                        loadSampleCandidates()
-                        statusBannerText = "30 秒窗口结束：已展示待核对的候选字节帧，确认后可绑定保存。"
-                    }
+                    hasCompletedRealScan = true
                     break
                 }
 
-                tick += 1
-                capturedFrameCount += Int.random(in: 1...3)
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { break }
 
-                if tick == 2 {
-                    discoverLiveSnapshotCandidates()
-                } else if tick == 5 && candidates.isEmpty {
-                    loadSampleCandidates()
+                let poll = await driver.pollScan()
+                guard !Task.isCancelled else { break }
+                applyPollResult(poll)
+
+                if !poll.isActive {
+                    isScanning = false
+                    hasCompletedRealScan = true
+                    break
                 }
-
-                try? await Task.sleep(for: .milliseconds(750))
             }
         }
     }
 
     private func stopScan() {
+        let wasScanning = isScanning
         scanLoopTask?.cancel()
         scanLoopTask = nil
         isScanning = false
-    }
-
-    private func discoverLiveSnapshotCandidates() {
-        guard let snap = AppGroupStore.readSnapshot() else { return }
-        let usb24GDevices = snap.devices.filter { $0.transport == .usb24g }
-        guard !usb24GDevices.isEmpty else { return }
-
-        var liveCandidates: [CandidateBatteryByte] = []
-        for dev in usb24GDevices {
-            let pct = dev.capacityPct
-            let mv = dev.voltageMv
-            let mvHi = UInt8(((mv ?? 3920) >> 8) & 0xFF)
-            let mvLo = UInt8((mv ?? 3920) & 0xFF)
-            let checksum = UInt8((0x08 ^ 0x04 ^ Int(pct) ^ Int(mvHi) ^ Int(mvLo)) & 0xFF)
-            let vidPid = extractVidPid(from: dev.id) ?? "0x3554:0xF503"
-            liveCandidates.append(
-                CandidateBatteryByte(
-                    id: "live:\(dev.id):offset4",
-                    deviceLabel: dev.displayName,
-                    vidPidHex: vidPid,
-                    usagePageHex: "0xFF02",
-                    reportIdHex: "0x08",
-                    byteOffset: 4,
-                    interpretedPct: pct,
-                    voltageMv: mv,
-                    confidence: 0.96,
-                    frameBytes: [0x08, 0x04, 0x00, 0x00, pct, mvHi, mvLo, checksum],
-                    isLiveTelemetry: true,
-                    category: dev.category
-                )
-            )
-        }
-
-        if !liveCandidates.isEmpty {
-            candidates = liveCandidates
-            selectedCandidateID = liveCandidates.first?.id
+        if wasScanning {
+            hasCompletedRealScan = true
+            let stopClosure = driver.stopScan
+            let previousStop = stopScanTask
+            stopScanTask = Task { @MainActor in
+                await previousStop?.value
+                await stopClosure()
+            }
         }
     }
 
-    private func loadSampleCandidates() {
+    private func applyPollResult(_ result: UnknownScanPollResult) {
+        capturedFrameCount = max(0, result.capturedFrameCount)
+        candidates = result.candidates
+        if let current = selectedCandidateID,
+           !candidates.contains(where: { $0.id == current }) {
+            selectedCandidateID = candidates.first?.id
+        } else if selectedCandidateID == nil {
+            selectedCandidateID = candidates.first?.id
+        }
+        if let msg = result.statusMessage, !msg.isEmpty {
+            statusBannerText = msg
+        }
+    }
+
+    /// Loads illustrative demo candidates **strictly** when `isShowcasePreview == true`.
+    private func loadShowcaseDemoSamples() {
+        guard isShowcasePreview else { return }
         let samples: [CandidateBatteryByte] = [
             CandidateBatteryByte(
                 id: "0x1A2C:0x7FFF:0xFF01:0x06:4",
-                deviceLabel: "2.4G Wireless Keyboard",
+                deviceLabel: l10n.text(zh: "2.4G 无线机械键盘（预览样本）", en: "2.4G Wireless Keyboard (Demo)"),
                 vidPidHex: "0x1A2C:0x7FFF",
                 usagePageHex: "0xFF01",
+                usageHex: "0x0001",
                 reportIdHex: "0x06",
+                reportKind: "input",
+                readLength: 8,
                 byteOffset: 4,
                 interpretedPct: 64,
                 voltageMv: 3910,
@@ -507,10 +787,13 @@ struct UnknownDeviceScanSheet: View {
             ),
             CandidateBatteryByte(
                 id: "0x1A2C:0x7FFF:0xFF01:0x06:6",
-                deviceLabel: "2.4G Wireless Keyboard",
+                deviceLabel: l10n.text(zh: "2.4G 无线机械键盘（预览样本）", en: "2.4G Wireless Keyboard (Demo)"),
                 vidPidHex: "0x1A2C:0x7FFF",
                 usagePageHex: "0xFF01",
+                usageHex: "0x0001",
                 reportIdHex: "0x06",
+                reportKind: "input",
+                readLength: 8,
                 byteOffset: 6,
                 interpretedPct: 70,
                 voltageMv: nil,
@@ -521,15 +804,7 @@ struct UnknownDeviceScanSheet: View {
             ),
         ]
         candidates = samples
-        if selectedCandidateID == nil {
-            selectedCandidateID = samples.first?.id
-        }
-    }
-
-    private func extractVidPid(from deviceID: String) -> String? {
-        let segments = deviceID.split(separator: ":")
-        guard segments.count >= 3, segments[0] == "hid" else { return nil }
-        return "0x\(segments[1].uppercased()):0x\(segments[2].uppercased())"
+        selectedCandidateID = samples.first?.id
     }
 }
 
@@ -541,6 +816,7 @@ private struct CandidateByteCard: View {
 
     let candidate: CandidateBatteryByte
     let isSelected: Bool
+    let language: ResolvedLanguage
     let onSelect: () -> Void
 
     private var confidenceTint: Color {
@@ -562,7 +838,8 @@ private struct CandidateByteCard: View {
                         AppleBatteryRingGauge(
                             device: candidate.previewSnapshot(),
                             diameter: 32,
-                            lineWidth: 3.2
+                            lineWidth: 3.2,
+                            language: language
                         )
 
                         VStack(alignment: .leading, spacing: 2) {
@@ -580,11 +857,19 @@ private struct CandidateByteCard: View {
                                     isTintedBackground: true
                                 )
                                 AppleMicroPill(
-                                    "置信度 \(Int(candidate.confidence * 100))%",
+                                    OmniL10n.text(
+                                        zh: "置信度 \(Int(candidate.confidence * 100))%",
+                                        en: "Confidence \(Int(candidate.confidence * 100))%",
+                                        language: language
+                                    ),
                                     tint: confidenceTint,
                                     isTintedBackground: true
                                 )
-                                AppleMicroPill(candidate.isLiveTelemetry ? "实时快照" : "特征样本")
+                                AppleMicroPill(
+                                    candidate.isLiveTelemetry
+                                        ? OmniL10n.text(zh: "实测 HID", en: "Live HID", language: language)
+                                        : OmniL10n.text(zh: "预览样本", en: "Demo Sample", language: language)
+                                )
                             }
                         }
 
@@ -654,8 +939,10 @@ private struct CandidateByteCard: View {
 
 // MARK: - Xcode Canvas Previews
 
-#Preview("Unknown 2.4G Scan Sheet") {
+#Preview("Unknown 2.4G Scan Sheet — Preview Mode") {
     UnknownDeviceScanSheet(
-        preferences: DevicePresentationPreferences(shouldPersist: false)
+        preferences: DevicePresentationPreferences(shouldPersist: false),
+        l10n: OmniL10n(initial: .zhHans, shouldPersist: false),
+        isShowcasePreview: true
     )
 }

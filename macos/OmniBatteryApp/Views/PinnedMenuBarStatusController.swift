@@ -47,19 +47,37 @@ final class PinnedMenuBarStatusController: NSObject {
             return
         }
 
+        let lang = OmniL10n.shared.resolved
         let item = ensureStatusItem()
         if let button = item.button {
-            button.attributedTitle = buildAttributedTitle(for: pinnedDevices, preferences: preferences)
+            button.attributedTitle = buildAttributedTitle(for: pinnedDevices, preferences: preferences, language: lang)
             let summary = pinnedDevices
                 .map { dev in
                     let readout = dev.hasKnownReading ? "\(dev.capacityPct)%" : "—"
                     return "\(preferences.resolvedName(for: dev)) \(readout)"
                 }
                 .joined(separator: " · ")
-            button.toolTip = "OmniBattery 已固定外设：\(summary)"
-            button.setAccessibilityLabel("已固定外设电量：\(summary)")
+            button.toolTip = OmniL10n.text(
+                zh: "OmniBattery 已固定外设：\(summary)",
+                en: "OmniBattery Pinned: \(summary)",
+                language: lang
+            )
+            button.setAccessibilityLabel(
+                OmniL10n.text(
+                    zh: "已固定外设电量：\(summary)",
+                    en: "Pinned device battery levels: \(summary)",
+                    language: lang
+                )
+            )
         }
-        item.menu = buildContextMenu(for: pinnedDevices, preferences: preferences)
+        item.menu = buildContextMenu(for: pinnedDevices, preferences: preferences, language: lang)
+    }
+
+    /// Re-renders the companion `NSStatusItem` tooltip, accessibility label, and context menu
+    /// immediately after an in-app language change even when the menu bar popover is closed.
+    func refreshForLanguageChange() {
+        guard let prefs = boundPreferences, statusItem != nil else { return }
+        sync(devices: lastDevices, preferences: prefs)
     }
 
     /// Removes the companion `NSStatusItem` if currently installed.
@@ -80,7 +98,8 @@ final class PinnedMenuBarStatusController: NSObject {
 
     private func buildAttributedTitle(
         for pinnedDevices: [UnifiedDeviceSnapshot],
-        preferences: DevicePresentationPreferences
+        preferences: DevicePresentationPreferences,
+        language lang: ResolvedLanguage
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
@@ -137,8 +156,10 @@ final class PinnedMenuBarStatusController: NSObject {
             result.append(NSAttributedString(string: pctText, attributes: textAttributes))
 
             if dev.hasKnownReading && dev.presence != .offline && !dev.isStale && dev.chargingState == .charging,
-               let bolt = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "充电中")?
-                .withSymbolConfiguration(boltConfig) {
+               let bolt = NSImage(
+                   systemSymbolName: "bolt.fill",
+                   accessibilityDescription: OmniL10n.text(zh: "充电中", en: "Charging", language: lang)
+               )?.withSymbolConfiguration(boltConfig) {
                 bolt.isTemplate = true
                 let boltAttachment = NSTextAttachment()
                 boltAttachment.image = bolt
@@ -157,25 +178,34 @@ final class PinnedMenuBarStatusController: NSObject {
 
     private func buildContextMenu(
         for pinnedDevices: [UnifiedDeviceSnapshot],
-        preferences: DevicePresentationPreferences
+        preferences: DevicePresentationPreferences,
+        language lang: ResolvedLanguage
     ) -> NSMenu {
-        let menu = NSMenu(title: "已固定外设")
+        let menu = NSMenu(title: OmniL10n.text(zh: "已固定外设", en: "Pinned Devices", language: lang))
 
-        let header = NSMenuItem(title: "已固定到菜单栏（最多 \(AppleDesignTokens.maxPinnedMenuBarDevices) 台）", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(
+            title: OmniL10n.text(
+                zh: "已固定到菜单栏（最多 \(AppleDesignTokens.maxPinnedMenuBarDevices) 台）",
+                en: "Pinned to Menu Bar (Up to \(AppleDesignTokens.maxPinnedMenuBarDevices))",
+                language: lang
+            ),
+            action: nil,
+            keyEquivalent: ""
+        )
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
 
         for dev in pinnedDevices {
             let name = preferences.resolvedName(for: dev)
-            let status = AppleDesignTokens.statusDescription(for: dev)
+            let status = AppleDesignTokens.statusDescription(for: dev, language: lang)
             let readout = dev.hasKnownReading ? "\(dev.capacityPct)%" : "—"
             let info = NSMenuItem(title: "\(name)  \(readout) · \(status)", action: nil, keyEquivalent: "")
             info.isEnabled = false
             menu.addItem(info)
 
             let unpinItem = NSMenuItem(
-                title: "取消固定「\(name)」",
+                title: OmniL10n.text(zh: "取消固定「\(name)」", en: "Unpin “\(name)”", language: lang),
                 action: #selector(handleUnpinSingle(_:)),
                 keyEquivalent: ""
             )
@@ -187,7 +217,7 @@ final class PinnedMenuBarStatusController: NSObject {
         if pinnedDevices.count > 1 {
             menu.addItem(.separator())
             let clearAll = NSMenuItem(
-                title: "取消全部固定",
+                title: OmniL10n.text(zh: "取消全部固定", en: "Unpin All", language: lang),
                 action: #selector(handleUnpinAll(_:)),
                 keyEquivalent: ""
             )
