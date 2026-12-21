@@ -1,5 +1,11 @@
 //! Cross-language normalized snapshot schema shared across Rust, C-FFI, Swift `MenuBarExtra`,
 //! and the sandboxed `WidgetKit` desktop widget extension.
+//!
+//! # Concurrency Model
+//! [`SnapshotAccumulator`] maintains disjoint partitions for the `hid-poller` thread and the
+//! `idevice-worker` runtime so independent refresh cycles never clobber one another's devices.
+
+use std::collections::BTreeMap;
 
 use hub_core_fork::Parts;
 use serde::{Deserialize, Serialize};
@@ -44,6 +50,7 @@ pub enum TransportKind {
     /// Direct internal SMBus / IOKit power bus.
     Internal,
     /// 2.4GHz proprietary USB HID wireless receiver.
+    #[serde(rename = "usb_2_4g")]
     Usb24g,
     /// Direct USB-C charging / data cable.
     UsbWired,
@@ -143,5 +150,122 @@ impl UnifiedSnapshot {
             host_name: host_name.into(),
             devices: Vec::new(),
         }
+    }
+}
+
+/// Partitioned multi-collector aggregator merging 2.4GHz HID and Apple `idevice` snapshots
+/// deterministically without cross-worker clobbering.
+#[derive(Debug, Clone)]
+pub struct SnapshotAccumulator {
+    host_name: String,
+    generated_at_unix: u64,
+    hid_devices: Vec<UnifiedDeviceSnapshot>,
+    idevice_devices: Vec<UnifiedDeviceSnapshot>,
+}
+
+impl SnapshotAccumulator {
+    /// Creates an empty [`SnapshotAccumulator`] initialized with `host_name` and `now_unix`.
+    pub fn new(host_name: impl Into<String>, now_unix: u64) -> Self {
+        Self {
+            host_name: host_name.into(),
+            generated_at_unix: now_unix,
+            hid_devices: Vec::new(),
+            idevice_devices: Vec::new(),
+        }
+    }
+
+    /// Replaces the 2.4GHz HID device partition and updates the snapshot timestamp.
+    pub fn update_hid_devices(&mut self, devices: Vec<UnifiedDeviceSnapshot>, now_unix: u64) {
+        self.hid_devices = devices;
+        self.generated_at_unix = self.generated_at_unix.max(now_unix);
+    }
+
+    /// Replaces the `idevice` (iPhone / iPad / Apple Watch) device partition and updates the timestamp.
+    pub fn update_idevice_devices(&mut self, devices: Vec<UnifiedDeviceSnapshot>, now_unix: u64) {
+        self.idevice_devices = devices;
+        self.generated_at_unix = self.generated_at_unix.max(now_unix);
+    }
+
+    /// Advances the snapshot's `generated_at_unix` timestamp without altering device partitions.
+    pub fn touch(&mut self, now_unix: u64) {
+        self.generated_at_unix = self.generated_at_unix.max(now_unix);
+    }
+
+    /// Materializes a deterministically ordered, deduplicated [`UnifiedSnapshot`] across all workers.
+    pub fn build_snapshot(&self) -> UnifiedSnapshot {
+        let mut by_id: BTreeMap<String, UnifiedDeviceSnapshot> = BTreeMap::new();
+        for dev in self
+            .hid_devices
+            .iter()
+            .chain(self.idevice_devices.iter())
+        {
+            by_id.insert(dev.id.clone(), dev.clone());
+        }
+        UnifiedSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            generated_at_unix: self.generated_at_unix,
+            host_name: self.host_name.clone(),
+            devices: by_id.into_values().collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_device(id: &str, transport: TransportKind, pct: u8) -> UnifiedDeviceSnapshot {
+        UnifiedDeviceSnapshot {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            category: DeviceCategory::Mouse,
+            transport,
+            source_driver: "test".to_string(),
+            capacity_pct: pct,
+            voltage_mv: None,
+            parts: None,
+            charging_state: ChargingState::Discharging,
+            charging_confirmed_at_unix: None,
+            presence: PresenceState::Online,
+            last_updated_unix: 1_000,
+            is_stale: false,
+        }
+    }
+
+    #[test]
+    fn usb_24g_serializes_matching_swift_transport_wire_name() {
+        let json = serde_json::to_string(&TransportKind::Usb24g).unwrap();
+        assert_eq!(json, "\"usb_2_4g\"");
+        let parsed: TransportKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, TransportKind::Usb24g);
+    }
+
+    #[test]
+    fn accumulator_merges_hid_and_idevice_partitions_independently() {
+        let mut acc = SnapshotAccumulator::new("Mac-mini-M4", 1_000);
+        acc.update_hid_devices(
+            vec![sample_device("hid:3554:f503", TransportKind::Usb24g, 84)],
+            1_010,
+        );
+        acc.update_idevice_devices(
+            vec![sample_device(
+                "idevice:ios:abc",
+                TransportKind::WifiLockdown,
+                91,
+            )],
+            1_020,
+        );
+
+        let snap = acc.build_snapshot();
+        assert_eq!(snap.generated_at_unix, 1_020);
+        assert_eq!(snap.devices.len(), 2);
+        assert_eq!(snap.devices[0].id, "hid:3554:f503");
+        assert_eq!(snap.devices[1].id, "idevice:ios:abc");
+
+        // Updating HID partition preserves iDevice entries intact.
+        acc.update_hid_devices(Vec::new(), 1_030);
+        let snap2 = acc.build_snapshot();
+        assert_eq!(snap2.devices.len(), 1);
+        assert_eq!(snap2.devices[0].id, "idevice:ios:abc");
     }
 }
