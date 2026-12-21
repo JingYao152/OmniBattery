@@ -5,7 +5,7 @@
 //! Drivers are evaluated in deterministic priority order via [`KNOWN`] or [`DriverRegistry`]; the
 //! first matching driver claims the device.
 
-use crate::poller::{classify_error, PollOutcome};
+use crate::poller::{diagnose_poll_result, PollOutcome, PollReport};
 use crate::{Hid, LogicalDevice, Profile, Reading, Res};
 
 /// Shared HID request/response exchange and voltage-scaling helpers.
@@ -239,6 +239,20 @@ impl DriverRegistry {
         profile: Option<&Profile>,
         ever_read: bool,
     ) -> Option<(&'static str, PollOutcome)> {
+        self.poll_device_with_diagnostics(hid, device, profile, ever_read)
+            .map(|(driver_id, report)| (driver_id, report.outcome))
+    }
+
+    /// Polls `device` via its matched built-in driver (or `profile` via [`generic::Generic`]) and
+    /// returns a full [`PollReport`] including read-only vendor driver conflict diagnostics when
+    /// the poll timed out or failed.
+    pub fn poll_device_with_diagnostics(
+        &self,
+        hid: &mut Hid,
+        device: &LogicalDevice,
+        profile: Option<&Profile>,
+        ever_read: bool,
+    ) -> Option<(&'static str, PollReport)> {
         let driver: &'static dyn Driver = if let Some(d) = self.detect(device) {
             d
         } else if profile.is_some() {
@@ -246,11 +260,13 @@ impl DriverRegistry {
         } else {
             return None;
         };
-        let outcome = match driver.read_battery(hid, device, profile) {
-            Ok(reading) => PollOutcome::Online(reading),
-            Err(err) => classify_error(&err, ever_read),
-        };
-        Some((driver.id(), outcome))
+        let report = diagnose_poll_result(
+            driver.read_battery(hid, device, profile),
+            ever_read,
+            device.vendor_id,
+            Some(driver.id()),
+        );
+        Some((driver.id(), report))
     }
 }
 

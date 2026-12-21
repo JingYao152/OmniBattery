@@ -317,6 +317,9 @@ pub fn run_steps<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, entry: &En
         }
     }
     let capacity = reading.capacity.ok_or_else(|| "waiting for device to report".to_string())?;
+    if capacity > 100 {
+        return Err(format!("invalid battery level ({capacity}%)"));
+    }
     Ok(Reading { capacity, charging: reading.charging, voltage_mv: reading.voltage_mv, parts: None })
 }
 
