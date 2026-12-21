@@ -32,19 +32,23 @@ ALLOWED = {
     "Unlicense",
 }
 
-def spdx_satisfied(expr: str) -> bool:
+FIRST_PARTY_ALLOWED = ALLOWED | {"LicenseRef-MITNC-1.0"}
+
+out = subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True)
+meta = json.loads(out)
+ws_members = set(meta.get("workspace_members", []))
+
+def spdx_satisfied_for(expr: str, allowed_set: set[str]) -> bool:
     expr = expr.strip()
     if not expr:
         return False
-    # Evaluate top-level AND clauses; each clause may be a parenthesized OR disjunction.
-    # Replace parenthesized (A OR B) groups iteratively from innermost outward.
     def eval_simple(s: str) -> bool:
         s = s.strip()
         if " AND " in s:
             return all(eval_simple(part) for part in s.split(" AND "))
         if " OR " in s:
-            return any(part.strip() in ALLOWED for part in s.split(" OR "))
-        return s in ALLOWED
+            return any(part.strip() in allowed_set for part in s.split(" OR "))
+        return s in allowed_set
 
     cur = expr
     while "(" in cur:
@@ -53,24 +57,23 @@ def spdx_satisfied(expr: str) -> bool:
             lambda m: "__OK__" if eval_simple(m.group(1)) else "__BAD__",
             cur,
         )
-    ALLOWED_EXT = ALLOWED | {"__OK__"}
+    allowed_ext = allowed_set | {"__OK__"}
     def eval_final(s: str) -> bool:
         s = s.strip()
         if " AND " in s:
             return all(eval_final(part) for part in s.split(" AND "))
         if " OR " in s:
-            return any(part.strip() in ALLOWED_EXT for part in s.split(" OR "))
-        return s in ALLOWED_EXT
+            return any(part.strip() in allowed_ext for part in s.split(" OR "))
+        return s in allowed_ext
 
     return eval_final(cur)
 
-out = subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True)
-meta = json.loads(out)
 bad_lic = []
 bad_http = []
 for pkg in meta["packages"]:
     lic = (pkg.get("license") or "")
-    if not spdx_satisfied(lic):
+    target_allowed = FIRST_PARTY_ALLOWED if pkg["id"] in ws_members else ALLOWED
+    if not spdx_satisfied_for(lic, target_allowed):
         bad_lic.append((pkg["name"], pkg["version"], lic))
     if pkg["name"] in {"reqwest", "ureq", "hyper", "curl"}:
         bad_http.append(pkg["name"])

@@ -4,7 +4,7 @@
 [![OmniBattery Release](https://github.com/JingYao152/OmniBattery/actions/workflows/release.yml/badge.svg)](https://github.com/JingYao152/OmniBattery/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%20Sonoma%2B-000000?logo=apple)
 ![Arch: Universal](https://img.shields.io/badge/arch-arm64%20%7C%20x86__64-success)
-![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20%2B%20No%20Claude)-red.svg)](LICENSE)
 
 面向 **macOS 14 Sonoma+** 的原生全生态设备电量监控中心，统一覆盖 **Apple 全家桶**（MacBook / UPS、iPhone、iPad、Apple Watch、AirPods / Beats、Magic 外设）、**双层蓝牙外设**（IORegistry / Classic BT + 按需 Continuity `0x004C` & BLE GATT `0x180F`）以及 **40+ 品牌 2.4GHz 无线接收器键鼠与头戴耳机**（内置 37 套厂商自定义页驱动 + 188 项声明式设备表 + 30 秒差分扫描向导）。
 
@@ -58,6 +58,6 @@ brew install --cask JingYao152/tap/omnibattery
 - OpenSpec 6 域主规格与已归档变更集：[`openspec/specs/`](openspec/specs/)、[`openspec/changes/archive/`](openspec/changes/archive/)
 - 多 Agent 并行手册与目录所有权：[`AGENTS.md`](AGENTS.md)、[`OWNERS.md`](OWNERS.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-## 开源许可证
+## 许可证（License）
 
-本项目基于 [MIT License](LICENSE) 开源；裁剪与引用的第三方宽松开源组件声明详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+本项目自研代码、架构设计与文档采用 **[MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)](LICENSE)** 授权（向除 Anthropic, PBC 及其关联方、爬虫、训练/评测管线与旗下模型/产品以外的所有个人与组织授予 MIT 同等自由权限）；裁剪与引用的第三方宽松开源组件保留其原始上游许可证，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

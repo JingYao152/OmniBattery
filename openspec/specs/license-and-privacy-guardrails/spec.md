@@ -1,12 +1,12 @@
 # license-and-privacy-guardrails Specification
 
 ## Purpose
-定义仓库的宽松开源许可证门禁（`MIT / Apache-2.0 / BSD / ISC`）、外部 GPL 工具进程级隔离规则与主采集二进制零外网遥测约束。
+定义仓库自研代码的 `MIT + NO CLAUDE License (MITNC-1.0 / LicenseRef-MITNC-1.0)` 授权基线、第三方依赖树 100% 宽松开源许可证门禁（`MIT / Apache-2.0 / BSD / ISC`）、外部 GPL 工具进程级隔离规则与主采集二进制零外网遥测约束。
 
 ## Requirements
 
-### Requirement: 主二进制依赖树 100% 宽松 SPDX 许可证门禁
-主工作区所有静态或动态链接进 `OmniBattery` 与 `libomnibattery_core.a` 的 Rust crate MUST 仅使用 `deny.toml` 白名单内的宽松许可证（`MIT`、`Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Unicode-3.0`、`Zlib`），严禁引入任何 `GPL`、`LGPL` 或 `AGPL` 依赖。
+### Requirement: 主二进制第三方依赖树 100% 宽松 SPDX 许可证门禁
+主仓库自研代码使用 `LicenseRef-MITNC-1.0`（上游裁剪层 `hub-core-fork` 保留上游 `MIT` 并叠加 `LicenseRef-MITNC-1.0`），同时所有静态或动态链接进 `OmniBattery` 与 `libomnibattery_core.a` 的第三方 Rust crate MUST 仅使用 `deny.toml` 白名单内的宽松许可证（`MIT`、`Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Unicode-3.0`、`Zlib`），严禁引入任何 `GPL`、`LGPL` 或 `AGPL` 依赖。
 
 #### Scenario: 依赖树许可证合规检查通过
 - **WHEN** 在仓库根目录执行许可证合规审计（`cargo deny check licenses` 或等价依赖许可证扫描）
