@@ -1,0 +1,71 @@
+name: OmniBattery
+options:
+  bundleIdPrefix: com.jingyao.omnibattery
+  developmentLanguage: zh-Hans
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    STRING_CATALOG_GENERATE_SYMBOLS: NO
+  configs:
+    Debug:
+      CODE_SIGN_IDENTITY: "-"
+      ENABLE_HARDENED_RUNTIME: NO
+    Release:
+      CODE_SIGN_IDENTITY: "-"
+      ENABLE_HARDENED_RUNTIME: YES
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+targets:
+  OmniBattery:
+    type: application
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: OmniBatteryApp
+        excludes:
+          - Info.plist
+          - OmniBatteryApp.entitlements
+    dependencies:
+      - target: OmniBatteryWidgetExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jingyao.omnibattery
+        INFOPLIST_FILE: OmniBatteryApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_ENTITLEMENTS: OmniBatteryApp/OmniBatteryApp.entitlements
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/../crates/omnibattery-core/include"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/build/rust-universal $(PROJECT_DIR)/../target/release $(PROJECT_DIR)/../target/debug"
+        OTHER_LDFLAGS: "-lomnibattery_core"
+
+  OmniBatteryWidgetExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: OmniBatteryWidget
+        excludes:
+          - Info.plist
+          - OmniBatteryWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jingyao.omnibattery.widget
+        INFOPLIST_FILE: OmniBatteryWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        ENABLE_APP_SANDBOX: YES
+        CODE_SIGN_ENTITLEMENTS: OmniBatteryWidget/OmniBatteryWidget.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"

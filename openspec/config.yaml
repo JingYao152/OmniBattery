@@ -1,0 +1,31 @@
+schema: spec-driven
+
+context: |
+  Language: Chinese
+  All artifacts must be written in Chinese.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  Project: OmniBattery — Google SWE spec-driven, multi-agent parallel macOS 14+ battery monitor using Apple Official HIG Design System.
+  Hard architectural invariants:
+  1. Zero Input Monitoring TCC prompts: HID enumeration MUST strictly filter UsagePage >= 0xFF00.
+  2. Zero outbound internet telemetry: core binary MUST NOT link external HTTP telemetry symbols.
+  3. Dual-process sandbox split: OmniBattery.app remains unsandboxed; OmniBatteryWidgetExtension runs under App Sandbox sharing JSON snapshots via App Group.
+  4. 100% permissive SPDX linkage: MIT/Apache-2.0/BSD/ISC only; GPL tools (headsetcontrol) MUST remain optional external user-installed CLI bridges.
+  5. Multi-Agent Parallel Lanes: Changes MUST declare their exclusive directory write-scope per OWNERS.md and AGENTS.md.
+
+rules:
+  proposal:
+    - Keep proposals concise and explicitly include a Non-goals note and the assigned parallel lane from OWNERS.md.
+  design:
+    - State thread-safety, Swift 6 concurrency isolation (@MainActor / actor / Sendable), and failure fallback behavior.
+  specs:
+    - Every requirement MUST contain at least one deterministic WHEN/THEN scenario testable via unit tests or presubmit checks.
+  tasks:
+    - Break tasks into atomic <= 2h subtasks, explicitly naming target file paths and closing with ./scripts/verify-all.sh.
+
+operations:
+  apply:
+    guidance:
+      - Work strictly inside an isolated git worktree (../OmniBattery-worktrees/<slug>), enforce #![deny(missing_docs)] and Apple DocC comments, and run ./scripts/verify-all.sh before requesting review.
+  archive:
+    guidance:
+      - Archive only after zero P0/P1 independent read-only review pass and ./scripts/verify-all.sh exit code 0.

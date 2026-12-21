@@ -1,0 +1,4 @@
+module OmniBatteryCoreFFI {
+    header "omnibattery_core.h"
+    export *
+}

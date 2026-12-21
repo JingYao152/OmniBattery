@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Xcode / Swift build artifacts
+macos/*.xcodeproj
+macos/*.xcworkspace
+macos/build/
+DerivedData/
+*.xcresult
+.build/
+.swiftpm/
+
+# macOS & Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

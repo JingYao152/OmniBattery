@@ -1,0 +1,22 @@
+[package]
+name = "omnibattery-core"
+description = "Unified C-FFI battery aggregation engine combining hub-core-fork (2.4G HID) and idevice (iOS/watchOS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["hw-hid"]
+hw-hid = ["hub-core-fork/hw-hid"]
+idevice-backend = ["dep:idevice", "dep:tokio"]
+
+[dependencies]
+hub-core-fork = { path = "../hub-core-fork", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+idevice = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

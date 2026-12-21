@@ -1,0 +1,31 @@
+# hid-24g-collector Specification
+
+## Purpose
+定义 2.4GHz 无线 USB 接收器电量采集引擎的 macOS 零 TCC 权限集合过滤规则、单线程 HID 句柄所有权模型、外设浅休眠缓存退避策略及 30 秒未知设备特征扫描机制。
+
+## Requirements
+
+### Requirement: 厂商自定义 HID 页硬性白名单过滤与零输入监控弹窗
+HID 枚举与打开层 MUST 严格过滤 `usage_page >= 0xFF00` 的厂商自定义集合，严禁打开通用桌面页（`0x0001`，如鼠标 `0x0002`、键盘 `0x0006`）或消费控制页（`0x000C`），确保在 macOS 上运行期间零“输入监控（Input Monitoring）”TCC 授权弹窗且不触发 `kIOReturnExclusiveAccess` 抢占错误。
+
+#### Scenario: 复合 2.4G 键鼠接收器仅保留厂商自定义集合
+- **WHEN** 系统检测到同时暴露 `0x0001:0x0002`（鼠标接口）与 `0xFF02:0x0002`（厂商命令接口，如 `0x3554:0xF503` Compx VGN 接收器）的复合 USB HID 设备
+- **THEN** `group_vendor_only` 过滤掉 `0x0001:0x0002` 接口，仅将 `0xFF02:0x0002` 等 `>= 0xFF00` 厂商集合归组供驱动打开查询
+
+#### Scenario: 仅暴露标准键鼠集合的无厂商页接收器不触发打开操作
+- **WHEN** 某 USB 接收器仅暴露 `0x0001:0x0006` 标准键盘集合而无任何 `>= 0xFF00` 集合
+- **THEN** 采集器将其排除在主动 HID 打开列表之外，不调用 `open_path`
+
+### Requirement: 单线程 HID 句柄隔离与有线超时保护
+所有长连接 `HidDevice` 句柄 MUST 由单一专属 `hid-poller` 线程独占创建、读写与销毁，严禁跨线程传递或关闭存在挂起读操作的句柄；独立 Control Pipe Output/Input Report 调用 MUST 运行在带超时上限（`<= 2000ms`）的受控边界内。
+
+#### Scenario: 接收器 Control Output Report 无响应时超时返回而不阻塞主轮询
+- **WHEN** 驱动向电池供电键盘接收器发送 `send_control_output_report` 且固件在 `2000ms` 内未完成传输
+- **THEN** 调用在超时阈值到达后立即返回超时错误，主轮询线程继续处理其余已连接外设
+
+### Requirement: 外设浅休眠最后有效电量保持与有线充电合并
+当 2.4G 无线鼠标或键盘进入浅休眠（如 Compx `CMD_STATUS` `0x08 0x03` 返回在线位 `0`）时，采集器 MUST 保留上一次有效电量与电压读数并将 `presence` 标记为 `asleep`，严禁高频发送唤醒帧干扰系统显示器休眠；当检测到配对的有线充电 USB PID 同时在线时，MUST 将其合并至同一逻辑设备卡片并更新为充电态。
+
+#### Scenario: VGN 无线鼠标静置进入浅休眠时保持最后有效电量
+- **WHEN** `0x3554:0xF503` 鼠标前一次在线读数为 `84%`（`4030 mV`），随后静置超过 10 秒使状态查询返回浅休眠
+- **THEN** 设备快照保持 `capacityPct = 84`、`voltageMv = 4030`，同时将 `presence` 更新为 `asleep`
