@@ -1,0 +1,6 @@
+# Tasks: `wired-charging-cable-merge`
+
+- [x] 1. Extend `crates/hub-core-fork/src/cable.rs` with verified Compx/VGN wired pairs (`0x3554:0xF506`, `0xF505`, `0xF58C`, etc.), `matching_dongle_pids`, and wired-vs-receiver role helpers (`is_wired_cable_device`, `is_wireless_receiver_device`) with unit tests.
+- [x] 2. Update `crates/omnibattery-core/src/{lib.rs,cable_merge.rs}` (`build_hid_snapshots_with_custom_rules` and `run_regular_hid_poll_cycle`) to fold paired wired companions into a single receiver-keyed `UsbWired` charging card, prefer live wired telemetry, guard against active two-mouse false merges, and sync post-charge readings into `hid-cache.v1.json`.
+- [x] 3. Add unit tests covering `0x3554:0xF503` + `0x3554:0xF506` live wired fold-in, post-unplug cache continuity, standalone `UsbWired` classification, and two-active-mice non-merge safety, plus update `docs/OmniBattery_Architecture_and_Pruning_Spec.md` with the lab-verified `0x1A2C:0x7FFF` (`AULA S99`) hardware boundary.
+- [x] 4. Pass `./scripts/verify-all.sh` (7/7 gates exit 0), pass independent read-only code review (0 P0/P1), merge to `main`, archive OpenSpec change, hot-install `~/Applications/OmniBattery.app`, and verify live `snapshot.v1.json` collapses `0x3554:0xF503` + `0x3554:0xF506` into 1 charging card.

@@ -26,6 +26,54 @@ pub const KNOWN_CABLE_PAIRS: &[CablePair] = &[
         dongle_pid: 0xF503,
         wired_pid: 0xF501,
     },
+    // Compx / VGN Dragonfly F1 PRO MAX (lab-verified: 1K receiver 0xF503 or 4K receiver 0xF505,
+    // USB-C charging cable PID 0xF506).
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF503,
+        wired_pid: 0xF506,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF505,
+        wired_pid: 0xF506,
+    },
+    // Compx / VXE Dragonfly R1 Pro Max, Pulsar X2 V2, LAMZU Atlantis/Thorn, Zaopin Z2, GravaStar, IO Aurora.
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF58A,
+        wired_pid: 0xF58C,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF508,
+        wired_pid: 0xF507,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF50D,
+        wired_pid: 0xF50F,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF510,
+        wired_pid: 0xF50F,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF527,
+        wired_pid: 0xF526,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xF54B,
+        wired_pid: 0xF549,
+    },
+    CablePair {
+        vendor_id: 0x3554,
+        dongle_pid: 0xFB08,
+        wired_pid: 0xFB09,
+    },
     CablePair {
         vendor_id: 0x3837,
         dongle_pid: 0x600A,
@@ -48,12 +96,85 @@ pub const KNOWN_CABLE_PAIRS: &[CablePair] = &[
     },
 ];
 
-/// Resolves the companion 2.4GHz `dongle_pid` for a connected `wired_pid`, if known.
+/// Resolves the first companion 2.4GHz `dongle_pid` for a connected `wired_pid`, if known.
 pub fn matching_dongle_pid(vendor_id: u16, wired_pid: u16) -> Option<u16> {
+    matching_dongle_pids(vendor_id, wired_pid).next()
+}
+
+/// Yields all candidate 2.4GHz `dongle_pid`s known to pair with `(vendor_id, wired_pid)`.
+///
+/// Some wired peripheral PIDs (such as `0x3554:0xF506` VGN F1 PRO MAX) can pair with either the
+/// stock 1K receiver (`0xF503`) or the optional 4K receiver (`0xF505`).
+pub fn matching_dongle_pids(vendor_id: u16, wired_pid: u16) -> impl Iterator<Item = u16> {
     KNOWN_CABLE_PAIRS
         .iter()
-        .find(|p| p.vendor_id == vendor_id && p.wired_pid == wired_pid)
+        .filter(move |p| p.vendor_id == vendor_id && p.wired_pid == wired_pid)
         .map(|p| p.dongle_pid)
+}
+
+/// Returns `true` when `product` carries an explicit wireless receiver / dongle descriptor token
+/// (e.g. `"VGN Mouse 2.4G Receiver"`, `"ATK 8K Dongle"`) without a wired suffix.
+pub fn is_wireless_receiver_name(product: &str) -> bool {
+    let lower = product.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("wired")
+        || lower.contains("(cable)")
+        || lower.contains("dual mode")
+    {
+        return false;
+    }
+    lower.contains("receiver")
+        || lower.contains("dongle")
+        || lower.contains("2.4g")
+        || lower.contains("transmitter")
+        || lower.contains("wireless adapter")
+}
+
+/// Returns `true` when `device` is deterministically a direct USB-C wired cable identity rather
+/// than a 2.4GHz wireless receiver.
+pub fn is_wired_cable_device(device: &LogicalDevice, driver_id: Option<&str>) -> bool {
+    let is_known_wired = KNOWN_CABLE_PAIRS
+        .iter()
+        .any(|p| p.vendor_id == device.vendor_id && p.wired_pid == device.product_id);
+    let is_known_dongle = KNOWN_CABLE_PAIRS
+        .iter()
+        .any(|p| p.vendor_id == device.vendor_id && p.dongle_pid == device.product_id);
+    if is_known_wired && !is_known_dongle {
+        return true;
+    }
+    if let Some(fam) = family_of_live(device, driver_id) {
+        if fam.companion {
+            return false;
+        }
+        if let Some(cable) = fam.cable {
+            return cable;
+        }
+    }
+    let lower = device.product.trim().to_ascii_lowercase();
+    lower.contains("wired") || lower.contains("(cable)")
+}
+
+/// Returns `true` when `device` represents a 2.4GHz wireless receiver / dongle endpoint eligible
+/// to absorb a companion wired charging identity.
+pub fn is_wireless_receiver_device(device: &LogicalDevice, driver_id: Option<&str>) -> bool {
+    if is_wired_cable_device(device, driver_id) {
+        return false;
+    }
+    let is_known_dongle = KNOWN_CABLE_PAIRS
+        .iter()
+        .any(|p| p.vendor_id == device.vendor_id && p.dongle_pid == device.product_id);
+    if is_known_dongle {
+        return true;
+    }
+    if let Some(fam) = family_of_live(device, driver_id) {
+        if fam.companion {
+            return false;
+        }
+        if fam.cable == Some(false) {
+            return true;
+        }
+    }
+    is_wireless_receiver_name(&device.product)
 }
 
 /// Product family grouping connecting a wireless receiver, its wired cable PID, and companion chips.
@@ -235,5 +356,29 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(lonely, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn vgn_f1_pro_max_wired_cable_pairs_with_1k_and_4k_receivers_and_classifies_roles() {
+        let pids: Vec<u16> = matching_dongle_pids(0x3554, 0xF506).collect();
+        assert_eq!(pids, vec![0xF503, 0xF505]);
+        assert_eq!(matching_dongle_pid(0x3554, 0xF506), Some(0xF503));
+
+        let dongle = crate::device::test_device(
+            0x3554,
+            0xF503,
+            "VGN Mouse 2.4G Receiver",
+            &[(0xFF02, 0x0002)],
+        );
+        let wired = crate::device::test_device(
+            0x3554,
+            0xF506,
+            "VGN F1 PRO MAX",
+            &[(0xFF02, 0x0002)],
+        );
+        assert!(is_wireless_receiver_device(&dongle, Some("kysona")));
+        assert!(!is_wired_cable_device(&dongle, Some("kysona")));
+        assert!(is_wired_cable_device(&wired, Some("kysona")));
+        assert!(!is_wireless_receiver_device(&wired, Some("kysona")));
     }
 }

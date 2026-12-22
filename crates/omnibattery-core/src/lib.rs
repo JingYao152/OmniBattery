@@ -11,6 +11,7 @@
 //! 3. **Panic-Free C ABI Boundary**: Every `extern "C"` entrypoint wraps its body in
 //!    `std::panic::catch_unwind` so Rust panics never unwind across FFI into Swift.
 
+mod cable_merge;
 pub mod custom_profiles;
 pub mod hid_cache;
 pub mod idevice_worker;
@@ -27,9 +28,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use custom_profiles::{CustomProfileRule, CustomProfilesStore};
+use custom_profiles::CustomProfilesStore;
 use hid_cache::{HidCacheStore, PersistedHidEntry};
-use hub_core_fork::cable::matching_dongle_pid;
+pub use cable_merge::{
+    build_hid_snapshots_from_cache, build_hid_snapshots_with_custom_rules,
+    build_hid_snapshots_with_timestamps,
+};
+use cable_merge::sync_wired_readings_into_dongle_cache;
 use hub_core_fork::device::{is_vendor_usage_page, Channel, LogicalDevice};
 use hub_core_fork::drivers::inspector::{ReportKind, UnknownDeviceInspector};
 use hub_core_fork::hid::Hid;
@@ -40,10 +45,7 @@ use idevice_worker::{
     IDEVICE_DEFAULT_POLL_INTERVAL_SECS, IDEVICE_PER_DEVICE_TIMEOUT_SECS,
 };
 use serde::Deserialize;
-use snapshot::{
-    ChargingState, DeviceCategory, PresenceState, SnapshotAccumulator, TransportKind,
-    UnifiedDeviceSnapshot,
-};
+use snapshot::{DeviceCategory, SnapshotAccumulator};
 use unknown_scan::{ScanByteCandidate, UnknownScanStateMachine, UnknownScanStatus};
 
 /// Minimum cooldown (`5` seconds) between consecutive manual refresh wakeups issued via
@@ -569,6 +571,15 @@ fn run_regular_hid_poll_cycle(
         }
     }
 
+    sync_wired_readings_into_dongle_cache(
+        &vendor_devices,
+        registry,
+        &custom_rules,
+        cache_store,
+        cached_readings,
+        reading_timestamps,
+    );
+
     let now_unix = unix_now();
     let snapshots = build_hid_snapshots_with_custom_rules(
         &vendor_devices,
@@ -746,172 +757,6 @@ fn spawn_hid_poller(
         shutdown_flag,
         join_handle: Some(join_handle),
     })
-}
-
-/// Converts populated [`CachedDeviceReading`] entries and cold-start light-sleep placeholders
-/// matching active vendor-page [`LogicalDevice`] handles into normalized [`UnifiedDeviceSnapshot`]
-/// records, merging companion wired charging PIDs via [`hub_core_fork::cable::matching_dongle_pid`].
-pub fn build_hid_snapshots_from_cache(
-    vendor_devices: &[LogicalDevice],
-    cached_readings: &BTreeMap<String, CachedDeviceReading>,
-    now_unix: u64,
-) -> Vec<UnifiedDeviceSnapshot> {
-    build_hid_snapshots_with_timestamps(vendor_devices, cached_readings, None, now_unix)
-}
-
-/// Variant of [`build_hid_snapshots_from_cache`] accepting optional per-device last-reading Unix
-/// timestamps so warm-started cached readings preserve their true observation age.
-pub fn build_hid_snapshots_with_timestamps(
-    vendor_devices: &[LogicalDevice],
-    cached_readings: &BTreeMap<String, CachedDeviceReading>,
-    reading_timestamps: Option<&BTreeMap<String, u64>>,
-    now_unix: u64,
-) -> Vec<UnifiedDeviceSnapshot> {
-    build_hid_snapshots_with_custom_rules(
-        vendor_devices,
-        cached_readings,
-        reading_timestamps,
-        None,
-        now_unix,
-    )
-}
-
-/// Variant of [`build_hid_snapshots_with_timestamps`] that also consults bound
-/// [`CustomProfileRule`] labels for `hub_core::generic` devices.
-pub fn build_hid_snapshots_with_custom_rules(
-    vendor_devices: &[LogicalDevice],
-    cached_readings: &BTreeMap<String, CachedDeviceReading>,
-    reading_timestamps: Option<&BTreeMap<String, u64>>,
-    custom_rules: Option<&BTreeMap<(u16, u16), CustomProfileRule>>,
-    now_unix: u64,
-) -> Vec<UnifiedDeviceSnapshot> {
-    let mut wired_dongle_keys: Vec<(u16, u16)> = Vec::new();
-    for dev in vendor_devices {
-        if let Some(dongle_pid) = matching_dongle_pid(dev.vendor_id, dev.product_id) {
-            wired_dongle_keys.push((dev.vendor_id, dongle_pid));
-        }
-    }
-
-    let mut out = Vec::new();
-    for dev in vendor_devices {
-        let key = hid_device_key(dev);
-        let Some(cached) = cached_readings.get(&key) else {
-            continue;
-        };
-
-        let is_wired_companion_present = wired_dongle_keys
-            .iter()
-            .any(|&(vid, pid)| vid == dev.vendor_id && pid == dev.product_id);
-
-        let transport = if is_wired_companion_present {
-            TransportKind::UsbWired
-        } else {
-            TransportKind::Usb24g
-        };
-
-        let (category, source_driver) = classify_hid_driver(dev);
-        let matched_driver = source_driver
-            .strip_prefix("hub_core::")
-            .filter(|d| *d != "generic");
-        let display_name = if matched_driver.is_none() {
-            custom_rules
-                .and_then(|map| map.get(&(dev.vendor_id, dev.product_id)))
-                .map(|r| r.device_label.trim())
-                .filter(|label| !label.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| resolve_hid_display_name(dev, None))
-        } else {
-            resolve_hid_display_name(dev, matched_driver)
-        };
-
-        match cached.last_reading {
-            Some(reading) => {
-                let presence = if !cached.is_online {
-                    PresenceState::Offline
-                } else if cached.is_asleep {
-                    PresenceState::Asleep
-                } else {
-                    PresenceState::Online
-                };
-
-                let capacity_pct = reading.capacity.min(100);
-                let charging_state =
-                    match (reading.charging, is_wired_companion_present, capacity_pct) {
-                        (_, true, 100..) | (Some(true), _, 100..) => ChargingState::Full,
-                        (_, true, _) | (Some(true), _, _) => ChargingState::Charging,
-                        (Some(false), false, _) => ChargingState::Discharging,
-                        (None, false, _) => ChargingState::Unknown,
-                    };
-
-                let last_updated_unix = reading_timestamps
-                    .and_then(|map| map.get(&key).copied())
-                    .filter(|&ts| ts > 0)
-                    .unwrap_or(now_unix);
-
-                out.push(UnifiedDeviceSnapshot {
-                    id: key,
-                    display_name,
-                    category,
-                    transport,
-                    source_driver,
-                    capacity_pct,
-                    voltage_mv: reading.voltage_mv,
-                    parts: reading.parts,
-                    charging_state,
-                    charging_confirmed_at_unix: matches!(
-                        charging_state,
-                        ChargingState::Charging | ChargingState::Full
-                    )
-                    .then_some(last_updated_unix),
-                    presence,
-                    last_updated_unix,
-                    is_stale: !cached.is_online,
-                    has_known_reading: true,
-                    conflict_process: cached.conflict_process.clone(),
-                });
-            }
-            None if cached.is_online && cached.is_asleep => {
-                out.push(UnifiedDeviceSnapshot {
-                    id: key,
-                    display_name,
-                    category,
-                    transport,
-                    source_driver,
-                    capacity_pct: 0,
-                    voltage_mv: None,
-                    parts: None,
-                    charging_state: ChargingState::Unknown,
-                    charging_confirmed_at_unix: None,
-                    presence: PresenceState::Asleep,
-                    last_updated_unix: now_unix,
-                    is_stale: false,
-                    has_known_reading: false,
-                    conflict_process: cached.conflict_process.clone(),
-                });
-            }
-            None if cached.conflict_process.is_some() => {
-                out.push(UnifiedDeviceSnapshot {
-                    id: key,
-                    display_name,
-                    category,
-                    transport,
-                    source_driver,
-                    capacity_pct: 0,
-                    voltage_mv: None,
-                    parts: None,
-                    charging_state: ChargingState::Unknown,
-                    charging_confirmed_at_unix: None,
-                    presence: PresenceState::Offline,
-                    last_updated_unix: now_unix,
-                    is_stale: true,
-                    has_known_reading: false,
-                    conflict_process: cached.conflict_process.clone(),
-                });
-            }
-            None => continue,
-        }
-    }
-    out
 }
 
 fn resolve_hid_display_name(dev: &LogicalDevice, matched_driver: Option<&str>) -> String {
@@ -1455,10 +1300,13 @@ pub unsafe extern "C" fn ob_engine_destroy(engine: *mut OmniBatteryEngine) {
 
 #[cfg(test)]
 mod tests {
+    use custom_profiles::CustomProfileRule;
     use hub_core_fork::device::{group_vendor_only, Profile, RawCollectionInfo};
     use hub_core_fork::poller::PollOutcome;
     use hub_core_fork::Reading;
-    use snapshot::UnifiedSnapshot;
+    use snapshot::{
+        ChargingState, PresenceState, TransportKind, UnifiedDeviceSnapshot, UnifiedSnapshot,
+    };
     use unknown_scan::{UnknownScanResponse, UnknownScanStatus};
 
     use super::*;
