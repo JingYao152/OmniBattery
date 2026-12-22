@@ -60,6 +60,16 @@ public struct MacBatteryDiagnostics: Sendable, Equatable {
 /// folds the internal Mac card and emits only attached USB HID UPS units (or an empty array when
 /// no UPS is present).
 public actor MacPowerCollector {
+    /// Complete list of Darwin `notify` channels broadcast by macOS `powerd` for Type-4 Accessory
+    /// Power Sources (`kIOPSAccNotifyAttach`, `kIOPSAccNotifyPowerSource`,
+    /// `kIOPSAccNotifyPercentChange`, and `kIOPSAccNotifyTimeRemaining`).
+    public nonisolated static let accessoryPowerNotificationChannels: [String] = [
+        "com.apple.system.accpowersources.attach",
+        "com.apple.system.accpowersources.source",
+        "com.apple.system.accpowersources.percent",
+        "com.apple.system.accpowersources.timeremaining",
+    ]
+
     /// Latest `AppleSmartBattery` diagnostics sampled from IORegistry (`nil` on battery-less desktop Macs).
     public private(set) var latestDiagnostics: MacBatteryDiagnostics?
 
@@ -482,10 +492,7 @@ private final class PowerNotificationSession: @unchecked Sendable {
         }
         lock.unlock()
 
-        let channels = [
-            "com.apple.system.accpowersources.source",
-            "com.apple.system.accpowersources.percent",
-        ]
+        let channels = MacPowerCollector.accessoryPowerNotificationChannels
         let callback = onChange
         var registered: [Int32] = []
 
