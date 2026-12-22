@@ -59,6 +59,7 @@ public final class BatteryDashboardStore {
     private var appliedEnableL1BLE: Bool = false
     private var appliedEnableHeadsetCLI: Bool = false
     private var pendingRefreshUserInitiated: Bool?
+    private var pendingDeferredPowerRefresh: Bool = false
     private var lastRefreshDate: Date = .distantPast
     private var lastSyncedRustPollIntervalSec: Int?
     private let lifecycleBag = LifecycleObserverBag()
@@ -556,6 +557,9 @@ public final class BatteryDashboardStore {
     }
 
     private nonisolated static func channelPriority(for sourceDriver: String) -> Int {
+        if sourceDriver == "macos::IOPowerSourcesAccessory" {
+            return 68
+        }
         if sourceDriver.hasPrefix("macos::AppleSmartBattery") || sourceDriver.hasPrefix("macos::IOPowerSources") {
             return 100
         }
@@ -668,6 +672,8 @@ public final class BatteryDashboardStore {
 
     private func handleSystemWillSleep() async {
         isSystemSleeping = true
+        pendingDeferredPowerRefresh = false
+        lifecycleBag.cancelDeferredPowerRefresh()
         lifecycleBag.cancelPollingTask()
         await continuityBLECollector.pauseForSleep()
     }
@@ -688,9 +694,28 @@ public final class BatteryDashboardStore {
 
     private func handlePassivePowerEvent() async {
         guard !isSystemSleeping else { return }
-        if Date().timeIntervalSince(lastRefreshDate) >= 2 {
+        let elapsed = Date().timeIntervalSince(lastRefreshDate)
+        if elapsed >= 2 {
+            pendingDeferredPowerRefresh = false
+            lifecycleBag.cancelDeferredPowerRefresh()
             await refreshNow(userInitiated: false)
+            return
         }
+        guard !pendingDeferredPowerRefresh else { return }
+        pendingDeferredPowerRefresh = true
+        let delay = max(0.25, 2.0 - elapsed)
+        let task = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delay))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingDeferredPowerRefresh = false
+            guard !self.isSystemSleeping else { return }
+            await self.refreshNow(userInitiated: false)
+        }
+        lifecycleBag.replaceDeferredPowerRefresh(task)
     }
 
     private func syncPreferencesFromDefaults() async {
@@ -798,6 +823,7 @@ private final class LifecycleObserverBag: @unchecked Sendable {
     private var workspaceTokens: [NSObjectProtocol] = []
     private var defaultTokens: [NSObjectProtocol] = []
     private var pollingTask: Task<Void, Never>?
+    private var deferredPowerRefreshTask: Task<Void, Never>?
 
     func addWorkspaceObservers(_ tokens: [NSObjectProtocol]) {
         lock.lock()
@@ -827,17 +853,36 @@ private final class LifecycleObserverBag: @unchecked Sendable {
         previous?.cancel()
     }
 
+    func replaceDeferredPowerRefresh(_ task: Task<Void, Never>) {
+        lock.lock()
+        let previous = deferredPowerRefreshTask
+        deferredPowerRefreshTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelDeferredPowerRefresh() {
+        lock.lock()
+        let previous = deferredPowerRefreshTask
+        deferredPowerRefreshTask = nil
+        lock.unlock()
+        previous?.cancel()
+    }
+
     deinit {
         lock.lock()
         let wsTokens = workspaceTokens
         let defTokens = defaultTokens
         let task = pollingTask
+        let deferredTask = deferredPowerRefreshTask
         workspaceTokens.removeAll()
         defaultTokens.removeAll()
         pollingTask = nil
+        deferredPowerRefreshTask = nil
         lock.unlock()
 
         task?.cancel()
+        deferredTask?.cancel()
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for token in wsTokens {
             workspaceCenter.removeObserver(token)

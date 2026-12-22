@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.ps
+import notify
 
 /// Detailed `AppleSmartBattery` telemetry extracted directly from the macOS IORegistry.
 ///
@@ -327,6 +328,7 @@ private final class PowerNotificationSession: @unchecked Sendable {
 
     private var iopsRunLoopSource: CFRunLoopSource?
     private var iopsRefcon: SendableRefcon?
+    private var accessoryNotifyTokens: [Int32] = []
     private var isStopped = false
 
     init(onChange: @escaping @Sendable () -> Void) {
@@ -336,6 +338,7 @@ private final class PowerNotificationSession: @unchecked Sendable {
     func start() {
         queue.async { [weak self] in
             self?.registerSmartBatteryInterest()
+            self?.registerAccessoryPowerNotifications()
         }
         DispatchQueue.main.async { [weak self] in
             self?.registerPowerSourcesRunLoop()
@@ -360,7 +363,13 @@ private final class PowerNotificationSession: @unchecked Sendable {
         iopsRunLoopSource = nil
         let iopsRef = iopsRefcon
         iopsRefcon = nil
+        let notifyTokens = accessoryNotifyTokens
+        accessoryNotifyTokens.removeAll()
         lock.unlock()
+
+        for token in notifyTokens {
+            notify_cancel(token)
+        }
 
         if notification != IO_OBJECT_NULL {
             IOObjectRelease(notification)
@@ -463,5 +472,43 @@ private final class PowerNotificationSession: @unchecked Sendable {
         lock.unlock()
 
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+    }
+
+    private func registerAccessoryPowerNotifications() {
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        let channels = [
+            "com.apple.system.accpowersources.source",
+            "com.apple.system.accpowersources.percent",
+        ]
+        let callback = onChange
+        var registered: [Int32] = []
+
+        for channel in channels {
+            var token: Int32 = 0
+            let status = notify_register_dispatch(channel, &token, queue) { _ in
+                callback()
+            }
+            if status == NOTIFY_STATUS_OK {
+                registered.append(token)
+            }
+        }
+
+        guard !registered.isEmpty else { return }
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            for token in registered {
+                notify_cancel(token)
+            }
+            return
+        }
+        accessoryNotifyTokens.append(contentsOf: registered)
+        lock.unlock()
     }
 }

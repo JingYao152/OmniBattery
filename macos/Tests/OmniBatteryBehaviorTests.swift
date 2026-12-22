@@ -63,6 +63,9 @@ private final class MockNotificationPoster: NotificationPosting, @unchecked Send
 /// 10. `DischargeSlopeEstimator` charging-event and `>= 2%` upward rebound segment resets.
 /// 11. `BatteryHistoryStore` light-sleep spans, cold-start placeholder filtering, and `< 3%` / `< 30m` / `< 3pts` suppression.
 /// 12. `BatteryHistoryStore` atomic `battery-history.v1.json` persistence (zero `.tmp` residue) and corrupt-JSON recovery.
+/// 13. Rust FFI `conflictProcess` JSON decoding, cross-channel merge preservation, and showcase sparkline wiring.
+/// 14. L0 `SystemBTCollector` BLE Accessory Power Sources (`IOPSCopyPowerSourcesByType(4)` & `pmset -g accps` fallback),
+///     composite-HID keyboard category correction via `SPBluetoothDataType`, and AirPods `parts` preservation.
 @MainActor
 private enum OmniBatteryBehaviorTests {
     private static func makeDevice(
@@ -1184,6 +1187,206 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testConflictProcessDecodeMergeAndStoreHistoryWiring")
     }
 
+    /// 14. Verifies L0 zero-TCC BLE Accessory Power Source parsing (`AULA-S99-5.2-1` real hardware fixture),
+    /// composite NKRO+MouseKeys category override (`SPBluetoothDataType.device_minorType` `"Keyboard"` beating
+    /// `powerd` `"Accessory Category": "Mouse"`), duplicate-name MAC ambiguity rejection, internal/UPS filtering,
+    /// AirPods `EarbudParts` preservation during L0 merge, and `pmset -g accps` fallback parsing.
+    private static func testBLEAccessoryPowerSourceAndCategoryCorrection() {
+        let now: UInt64 = 1_797_929_000
+        let profilerJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "AULA-S99-5.2-1": {
+                    "device_address": "DE:8B:59:5B:70:CF",
+                    "device_firmwareVersion": "0.0.1",
+                    "device_minorType": "Keyboard",
+                    "device_productID": "0x7FFF",
+                    "device_services": "0x400000 < BLE >",
+                    "device_vendorID": "0x1A2C"
+                  }
+                },
+                {
+                  "Dup-Controller": {
+                    "device_address": "AA:BB:CC:DD:EE:01",
+                    "device_minorType": "Gamepad"
+                  }
+                },
+                {
+                  "Dup-Controller": {
+                    "device_address": "AA:BB:CC:DD:EE:02",
+                    "device_minorType": "Gamepad"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+
+        // 14a. SPBluetoothDataType without device_batteryLevel* emits 0 profiler battery snapshots,
+        // while extractConnectedBluetoothMetadata captures unambiguous MAC + minorType and drops duplicates.
+        expect(
+            SystemBTCollector.parseSystemProfilerJSON(profilerJSON, nowUnix: now).isEmpty,
+            "BLE keyboard omitting device_batteryLevel* in SPBluetoothDataType must not emit a 0% phantom snapshot"
+        )
+        let metadata = SystemBTCollector.extractConnectedBluetoothMetadata(profilerJSON)
+        expect(
+            metadata["aula-s99-5.2-1"] == ConnectedBluetoothMetadata(address: "DE:8B:59:5B:70:CF", minorType: "Keyboard"),
+            "extractConnectedBluetoothMetadata must capture MAC and minorType for AULA-S99-5.2-1"
+        )
+        expect(
+            metadata["dup-controller"] == nil,
+            "Duplicate connected Bluetooth display names must be omitted to prevent cross-device MAC collisions"
+        )
+
+        // 14b. Exact IOPSCopyPowerSourcesByType(4) dictionary from live Mac mini M4 + AULA-S99-5.2-1 hardware:
+        // powerd tags composite keyboard+mouse BLE HID descriptors as "Accessory Category": "Mouse",
+        // which must be corrected to .keyboard via SPBluetoothDataType's device_minorType ("Keyboard").
+        let aulaAccessoryDesc: [String: Any] = [
+            "Power Source ID": 25_105_291,
+            "Power Source State": "Battery Power",
+            "Transport Type": "Bluetooth LE",
+            "Type": "Accessory Source",
+            "Vendor ID": 6700,
+            "Product ID": 32767,
+            "Name": "AULA-S99-5.2-1",
+            "Accessory Category": "Mouse",
+            "Low Warn Level": 20,
+            "Max Capacity": 100,
+            "Accessory Identifier": "E18767A6-BFD4-82A0-FE8B-46FF81A6D7B0",
+            "Vendor ID Source": 2,
+            "Current Capacity": 86,
+        ]
+        guard let aulaSnap = SystemBTCollector.parseAccessoryPowerSourceDescription(
+            aulaAccessoryDesc,
+            connectedMetadata: metadata,
+            nowUnix: now
+        ) else {
+            expect(false, "parseAccessoryPowerSourceDescription must decode AULA-S99-5.2-1 dictionary")
+            return
+        }
+        expect(
+            aulaSnap.id == "bt:de:8b:59:5b:70:cf"
+                && aulaSnap.displayName == "AULA-S99-5.2-1"
+                && aulaSnap.category == .keyboard
+                && aulaSnap.transport == .bluetoothLe
+                && aulaSnap.capacityPct == 86
+                && aulaSnap.chargingState == .discharging
+                && aulaSnap.presence == .online
+                && aulaSnap.hasKnownReading,
+            "AULA-S99-5.2-1 accessory snapshot mismatch: \(aulaSnap)"
+        )
+
+        // 14c. True BLE mouse without SPBluetoothDataType minorType still honors "Accessory Category": "Mouse",
+        // and internal / UPS power sources are strictly rejected from SystemBTCollector.
+        let unnamedMouseDesc: [String: Any] = [
+            "Power Source State": "AC Power",
+            "Is Charging": true,
+            "Transport Type": "Bluetooth LE",
+            "Type": "Accessory Source",
+            "Name": "M720 Triathlon",
+            "Accessory Category": "Mouse",
+            "Max Capacity": 100,
+            "Current Capacity": 64,
+            "Accessory Identifier": "1122-3344",
+        ]
+        let mouseSnap = SystemBTCollector.parseAccessoryPowerSourceDescription(
+            unnamedMouseDesc,
+            connectedMetadata: [:],
+            nowUnix: now
+        )
+        expect(
+            mouseSnap?.id == "bt:acc:1122-3344"
+                && mouseSnap?.category == .mouse
+                && mouseSnap?.chargingState == .charging
+                && mouseSnap?.capacityPct == 64,
+            "BLE mouse without SPBluetoothDataType entry must fall back to Accessory Category Mouse and charging state"
+        )
+
+        let internalDesc: [String: Any] = [
+            "Transport Type": "Internal",
+            "Type": "InternalBattery",
+            "Name": "InternalBattery-0",
+            "Max Capacity": 100,
+            "Current Capacity": 99,
+        ]
+        expect(
+            SystemBTCollector.parseAccessoryPowerSourceDescription(internalDesc, nowUnix: now) == nil,
+            "Internal MacBook battery dictionaries must never be emitted by SystemBTCollector"
+        )
+
+        // 14d. L0 merge preserves AirPods split EarbudParts & min(left, right) primary percentage
+        // while keeping newly discovered BLE keyboards.
+        let airPodsProfiler = UnifiedDeviceSnapshot(
+            id: "bt:11:22:33:44:55:66",
+            displayName: "AirPods Pro",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 78,
+            voltageMv: nil,
+            parts: EarbudParts(left: 78, right: 84, caseLevel: 92),
+            chargingState: .unknown,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let airPodsAccessoryDup = UnifiedDeviceSnapshot(
+            id: "bt:11:22:33:44:55:66",
+            displayName: "AirPods Pro",
+            category: .headset,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::IOPowerSourcesAccessory",
+            capacityPct: 92,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let mergedL0 = SystemBTCollector.mergeL0BluetoothSnapshots(
+            profilerDevices: [airPodsProfiler],
+            accessoryDevices: [aulaSnap, airPodsAccessoryDup],
+            ioregDevices: []
+        )
+        let mergedAirPods = mergedL0.first(where: { $0.id == "bt:11:22:33:44:55:66" })
+        expect(
+            mergedL0.count == 2
+                && mergedAirPods?.parts == EarbudParts(left: 78, right: 84, caseLevel: 92)
+                && mergedAirPods?.capacityPct == 78
+                && mergedAirPods?.category == .earbuds
+                && mergedAirPods?.chargingState == .discharging,
+            "mergeL0BluetoothSnapshots must preserve AirPods parts, category, and min-bud capacityPct"
+        )
+
+        // 14e. pmset -g accps fallback parses live macOS output verbatim.
+        let pmsetRaw = """
+        Now drawing from 'AC Power'
+         -AULA-S99-5.2-1 (id=25105291)\t86%; discharging
+        """
+        let pmsetSnaps = SystemBTCollector.parsePmsetAccessoryOutput(
+            pmsetRaw,
+            connectedMetadata: metadata,
+            nowUnix: now
+        )
+        expect(
+            pmsetSnaps.count == 1
+                && pmsetSnaps[0].id == "bt:de:8b:59:5b:70:cf"
+                && pmsetSnaps[0].category == .keyboard
+                && pmsetSnaps[0].capacityPct == 86
+                && pmsetSnaps[0].chargingState == .discharging,
+            "parsePmsetAccessoryOutput must parse tab-delimited pmset -g accps output with metadata enrichment"
+        )
+
+        print("[PASS] testBLEAccessoryPowerSourceAndCategoryCorrection")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -1199,11 +1402,12 @@ private enum OmniBatteryBehaviorTests {
             testHistoryLightSleepSpanAndMicroFluctuationSuppression()
             try testHistoryAtomicPersistenceAndCorruptRecovery()
             try testConflictProcessDecodeMergeAndStoreHistoryWiring()
+            testBLEAccessoryPowerSourceAndCategoryCorrection()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (13/13).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (14/14).")
     }
 }
 
