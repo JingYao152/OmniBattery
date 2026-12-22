@@ -199,6 +199,10 @@ public final class BatteryDashboardStore {
             }
         )
 
+        let btModelCatalog = await systemBTCollector.latestVIDPIDModelCatalog
+        if !btModelCatalog.isEmpty {
+            DevicePresentationPreferences.shared.mergeRecognizedHardwareNames(btModelCatalog)
+        }
         let combined = macDevices + rustDevices + headsetResult.devices + btResult.devices + bleDevices
         let liveDeduplicated = Self.mergeAndDeduplicate(combined)
         let withRetainedPeripherals = peripheralCacheStore.reconcile(

@@ -131,6 +131,9 @@ public actor SystemBTCollector {
     /// `IOPowerSourcesPrivate.h` `kIOPSSourceOnlyAccessories` selector (`4`).
     private static let iopsSourceOnlyAccessories: Int32 = 4
 
+    /// Latest unambiguous `"0xVID:0xPID" -> cleanModelName` catalog extracted from `SPBluetoothDataType -json`
+    /// for cross-transport 2.4GHz USB receiver model recognition.
+    public private(set) var latestVIDPIDModelCatalog: [String: String] = [:]
     /// Last valid Bluetooth inventory retained across transient `system_profiler` timeouts so
     /// active `IOPowerSources` peripherals never suffer canonical ID or category flip-flops.
     private var lastKnownInventory: BluetoothInventorySnapshot?
@@ -308,6 +311,12 @@ public actor SystemBTCollector {
             return ([], fallback)
         }
         let snapshots = Self.parseSystemProfilerJSON(result.stdout, nowUnix: nowUnix)
+        let vidPidCatalog = DeviceNameRecognizer.extractBluetoothVIDPIDCatalog(from: result.stdout)
+        if !vidPidCatalog.isEmpty {
+            for (k, v) in vidPidCatalog {
+                latestVIDPIDModelCatalog[k] = v
+            }
+        }
         let inventory = Self.extractBluetoothInventory(result.stdout)
         if inventory.isAuthoritativeProfilerRead {
             lastKnownInventory = inventory

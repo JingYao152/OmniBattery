@@ -15,9 +15,10 @@ use hub_core_fork::poller::CachedDeviceReading;
 use hub_core_fork::DriverRegistry;
 
 use crate::custom_profiles::CustomProfileRule;
+use crate::device_naming::{extract_model_hints_from_cache, resolve_hid_model_name};
 use crate::hid_cache::{HidCacheStore, PersistedHidEntry};
 use crate::snapshot::{ChargingState, PresenceState, TransportKind, UnifiedDeviceSnapshot};
-use crate::{classify_hid_driver, hid_device_key, resolve_hid_display_name, unix_now};
+use crate::{classify_hid_driver, hid_device_key, unix_now};
 
 /// Resolves `wired_index -> dongle_index` pairings across currently connected `vendor_devices`.
 ///
@@ -270,14 +271,22 @@ pub(crate) fn sync_wired_readings_into_dongle_cache(
         if d_builtin.is_none() && d_custom.is_none() {
             continue;
         }
+        let cached_hints = extract_model_hints_from_cache(cache_store);
         let driver_id = d_builtin.unwrap_or("generic");
         let product_name = if driver_id == "generic" {
             d_custom
                 .map(|r| r.device_label.clone())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| resolve_hid_display_name(d_dev, Some(driver_id)))
+                .unwrap_or_else(|| {
+                    resolve_hid_model_name(
+                        d_dev,
+                        Some(driver_id),
+                        Some(w_dev),
+                        Some(&cached_hints),
+                    )
+                })
         } else {
-            resolve_hid_display_name(d_dev, Some(driver_id))
+            resolve_hid_model_name(d_dev, Some(driver_id), Some(w_dev), Some(&cached_hints))
         };
 
         cache_store.record_reading(
@@ -331,6 +340,27 @@ pub fn build_hid_snapshots_with_custom_rules(
     custom_rules: Option<&BTreeMap<(u16, u16), CustomProfileRule>>,
     now_unix: u64,
 ) -> Vec<UnifiedDeviceSnapshot> {
+    build_hid_snapshots_with_custom_rules_and_hints(
+        vendor_devices,
+        cached_readings,
+        reading_timestamps,
+        custom_rules,
+        None,
+        now_unix,
+    )
+}
+
+/// Variant of [`build_hid_snapshots_with_custom_rules`] that additionally consults persisted
+/// `(vendor_id, product_id) -> model_name` hints from [`HidCacheStore`] so 2.4GHz receivers
+/// retain their paired wired companion's concrete model name after cable unplugging.
+pub fn build_hid_snapshots_with_custom_rules_and_hints(
+    vendor_devices: &[LogicalDevice],
+    cached_readings: &BTreeMap<String, CachedDeviceReading>,
+    reading_timestamps: Option<&BTreeMap<String, u64>>,
+    custom_rules: Option<&BTreeMap<(u16, u16), CustomProfileRule>>,
+    cached_model_hints: Option<&BTreeMap<(u16, u16), String>>,
+    now_unix: u64,
+) -> Vec<UnifiedDeviceSnapshot> {
     let wired_to_dongle = resolve_wired_to_dongle_pairs(vendor_devices, cached_readings);
     let mut dongle_to_wired: BTreeMap<usize, usize> = BTreeMap::new();
     for (&w_idx, &d_idx) in &wired_to_dongle {
@@ -365,9 +395,11 @@ pub fn build_hid_snapshots_with_custom_rules(
                 .map(|r| r.device_label.trim())
                 .filter(|label| !label.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| resolve_hid_display_name(dev, None))
+                .unwrap_or_else(|| {
+                    resolve_hid_model_name(dev, None, paired_wired_dev, cached_model_hints)
+                })
         } else {
-            resolve_hid_display_name(dev, matched_driver)
+            resolve_hid_model_name(dev, matched_driver, paired_wired_dev, cached_model_hints)
         };
 
         let live_wired_reading = paired_wired_cached
@@ -610,6 +642,7 @@ mod tests {
         );
         let merged = &snapshots[0];
         assert_eq!(merged.id, "hid:3554:f503");
+        assert_eq!(merged.display_name, "VGN F1 PRO MAX");
         assert_eq!(merged.capacity_pct, 50);
         assert_eq!(merged.voltage_mv, Some(3867));
         assert_eq!(merged.presence, PresenceState::Online);
@@ -618,16 +651,20 @@ mod tests {
         assert_eq!(merged.last_updated_unix, 1_797_926_750);
 
         // Simulate unplugging USB-C cable while mouse remains asleep on 2.4G.
+        let post_hints = extract_model_hints_from_cache(&cache_store);
         let dongle_only = vec![both_connected[0].clone()];
-        let after_unplug = build_hid_snapshots_with_timestamps(
+        let after_unplug = build_hid_snapshots_with_custom_rules_and_hints(
             &dongle_only,
             &cached,
             Some(&timestamps),
+            None,
+            Some(&post_hints),
             1_797_926_780,
         );
         assert_eq!(after_unplug.len(), 1);
         let unplugged = &after_unplug[0];
         assert_eq!(unplugged.id, "hid:3554:f503");
+        assert_eq!(unplugged.display_name, "VGN F1 PRO MAX");
         assert_eq!(unplugged.capacity_pct, 50);
         assert_eq!(unplugged.voltage_mv, Some(3867));
         assert_eq!(unplugged.presence, PresenceState::Asleep);

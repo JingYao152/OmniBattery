@@ -13,6 +13,7 @@
 
 mod cable_merge;
 pub mod custom_profiles;
+pub mod device_naming;
 pub mod hid_cache;
 pub mod idevice_worker;
 pub mod snapshot;
@@ -519,6 +520,8 @@ fn run_regular_hid_poll_cycle(
         .unwrap_or_else(|e| e.into_inner())
         .snapshot_map();
 
+    let initial_model_hints = device_naming::extract_model_hints_from_cache(cache_store);
+
     for dev in &vendor_devices {
         if shutdown_flag.load(Ordering::SeqCst) {
             break;
@@ -552,9 +555,21 @@ fn run_regular_hid_poll_cycle(
                     custom_rule
                         .map(|r| r.device_label.clone())
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| resolve_hid_display_name(dev, Some(driver_id)))
+                        .unwrap_or_else(|| {
+                            device_naming::resolve_hid_model_name(
+                                dev,
+                                Some(driver_id),
+                                None,
+                                Some(&initial_model_hints),
+                            )
+                        })
                 } else {
-                    resolve_hid_display_name(dev, Some(driver_id))
+                    device_naming::resolve_hid_model_name(
+                        dev,
+                        Some(driver_id),
+                        None,
+                        Some(&initial_model_hints),
+                    )
                 };
                 cache_store.record_reading(
                     key,
@@ -580,12 +595,14 @@ fn run_regular_hid_poll_cycle(
         reading_timestamps,
     );
 
+    let model_hints = device_naming::extract_model_hints_from_cache(cache_store);
     let now_unix = unix_now();
-    let snapshots = build_hid_snapshots_with_custom_rules(
+    let snapshots = cable_merge::build_hid_snapshots_with_custom_rules_and_hints(
         &vendor_devices,
         &cached_readings,
         Some(reading_timestamps),
         Some(&custom_rules),
+        Some(&model_hints),
         now_unix,
     );
 
@@ -757,28 +774,6 @@ fn spawn_hid_poller(
         shutdown_flag,
         join_handle: Some(join_handle),
     })
-}
-
-fn resolve_hid_display_name(dev: &LogicalDevice, matched_driver: Option<&str>) -> String {
-    let product = dev.product.trim();
-    let manufacturer = dev.manufacturer.trim();
-    if !product.is_empty() {
-        if !manufacturer.is_empty()
-            && !product
-                .to_ascii_lowercase()
-                .contains(&manufacturer.to_ascii_lowercase())
-        {
-            return format!("{manufacturer} {product}");
-        }
-        return product.to_string();
-    }
-    if !manufacturer.is_empty() {
-        return format!("{manufacturer} 2.4G Receiver");
-    }
-    if let Some(driver) = matched_driver {
-        return format!("{driver} ({:04X}:{:04X})", dev.vendor_id, dev.product_id);
-    }
-    format!("2.4G Device {:04X}:{:04X}", dev.vendor_id, dev.product_id)
 }
 
 /// Produces the stable deduplication key for a Vendor-Defined HID [`LogicalDevice`].
@@ -1655,7 +1650,7 @@ mod tests {
         assert_eq!(snapshots.len(), 1);
         let mouse = &snapshots[0];
         assert_eq!(mouse.id, "hid:3554:f503");
-        assert_eq!(mouse.display_name, "Compx VGN Mouse 2.4G Receiver");
+        assert_eq!(mouse.display_name, "VGN Mouse");
         assert_eq!(mouse.category, DeviceCategory::Mouse);
         assert_eq!(mouse.transport, TransportKind::Usb24g);
         assert_eq!(mouse.source_driver, "hub_core::kysona");
