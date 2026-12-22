@@ -2083,6 +2083,569 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror")
     }
 
+    /// 19. Verifies zero-TCC `AppleEcosystemDiscovery` deterministic parsing of `devicectl` JSON
+    /// and `SPBluetoothDataType` (including `Apple\u{00A0}Watch` NBSP and `Apple Pencil`
+    /// `0x004C:0x014C` with `device_minorType = "Keyboard"`), non-Apple filtering, direct
+    /// `devicectl` executable resolution, and four-state onboarding reconciliation.
+    private static func testAppleEcosystemDiscoveryAndReconciliation() {
+        let now: UInt64 = 1_797_931_000
+        let devicectlJSON = Data(#"""
+        {
+          "result": {
+            "devices": [
+              {
+                "connectionProperties": { "pairingState": "paired", "transportType": "localNetwork" },
+                "deviceProperties": { "name": "鏡妖的iPhone", "osVersionNumber": "18.4" },
+                "hardwareProperties": { "udid": "00008110-001A2B3C4D5E", "productType": "iPhone14,3", "deviceType": "iPhone" }
+              },
+              {
+                "connectionProperties": { "pairingState": "paired", "transportType": "wired" },
+                "deviceProperties": { "name": "鏡妖的iPad Air", "osVersionNumber": "18.4" },
+                "hardwareProperties": { "udid": "00008103-009F8E7D6C5B", "productType": "iPad13,16", "deviceType": "iPad" }
+              },
+              {
+                "connectionProperties": { "pairingState": "unpaired" },
+                "deviceProperties": { "name": "Unpaired Guest iPhone", "osVersionNumber": "18.0" },
+                "hardwareProperties": { "udid": "00008110-UNPAIRED", "productType": "iPhone16,1", "deviceType": "iPhone" }
+              }
+            ]
+          }
+        }
+        """#.utf8)
+
+        let coreRecords = AppleEcosystemDiscovery.parseDevicectlJSON(devicectlJSON)
+        expect(
+            coreRecords.count == 2
+                && coreRecords[0].displayName == "鏡妖的iPhone"
+                && coreRecords[0].modelDisplayName == "iPhone 13 Pro Max"
+                && coreRecords[0].category == .phone
+                && coreRecords[0].osVersion == "18.4"
+                && coreRecords[1].displayName == "鏡妖的iPad Air"
+                && coreRecords[1].modelDisplayName == "iPad Air"
+                && coreRecords[1].category == .tablet,
+            "parseDevicectlJSON must decode paired iPhone/iPad with human-readable models and skip unpaired devices: \(coreRecords)"
+        )
+        expect(
+            AppleEcosystemDiscovery.parseDevicectlJSON(Data("not-json".utf8)).isEmpty,
+            "Malformed devicectl JSON must silently degrade to empty array"
+        )
+
+        let btJSON = Data("""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "鏡妖的AirPods Pro": {
+                    "device_address": "AA:BB:CC:11:22:33",
+                    "device_vendorID": "0x004C",
+                    "device_productID": "0x200E",
+                    "device_minorType": "Headphones"
+                  }
+                },
+                {
+                  "AULA-S99-5.2-1": {
+                    "device_address": "DE:8B:59:5B:70:CF",
+                    "device_vendorID": "0x1A2C",
+                    "device_productID": "0x7FFF",
+                    "device_minorType": "Keyboard"
+                  }
+                }
+              ],
+              "device_not_connected": [
+                {
+                  "鏡妖的Apple\u{00A0}Watch": {
+                    "device_address": "AA:BB:CC:44:55:66",
+                    "device_vendorID": "0x004C",
+                    "device_minorType": "Watch"
+                  }
+                },
+                {
+                  "Apple Pencil": {
+                    "device_address": "AA:BB:CC:77:88:99",
+                    "device_vendorID": "0x004C",
+                    "device_productID": "0x014C",
+                    "device_minorType": "Keyboard"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """.utf8)
+
+        let btRecords = AppleEcosystemDiscovery.parseSPBluetoothAppleDevices(btJSON)
+        expect(
+            btRecords.count == 3,
+            "parseSPBluetoothAppleDevices must include only the 3 Apple ecosystem devices and exclude AULA keyboard: \(btRecords)"
+        )
+        let watchRec = btRecords.first(where: { $0.category == .watch })
+        let pencilRec = btRecords.first(where: { $0.displayName == "Apple Pencil" })
+        expect(
+            watchRec?.displayName == "鏡妖的Apple Watch",
+            "NBSP \\u{00A0} in Apple Watch name must normalize cleanly: \(String(describing: watchRec))"
+        )
+        expect(
+            pencilRec?.category == .other,
+            "Apple Pencil with device_minorType=Keyboard must resolve to .other, got \(String(describing: pencilRec?.category))"
+        )
+
+        let initialInventory = AppleEcosystemDiscovery.reconcileAppleInventory(
+            activeDevices: [],
+            ideviceStatus: nil,
+            coreDevices: coreRecords,
+            bluetoothDevices: btRecords
+        )
+        let initialIPhone = initialInventory.first(where: { $0.udid == "00008110-001A2B3C4D5E" })
+        let initialIPad = initialInventory.first(where: { $0.udid == "00008103-009F8E7D6C5B" })
+        let initialWatch = initialInventory.first(where: { $0.category == .watch })
+        let initialPencil = initialInventory.first(where: { $0.displayName == "Apple Pencil" })
+        expect(
+            initialIPhone?.onboardingState == .needsFirstUSBWiFiActivation
+                && initialIPad?.onboardingState == .needsFirstUSBWiFiActivation
+                && initialWatch?.onboardingState == .needsFirstUSBWiFiActivation
+                && initialPencil?.onboardingState == .bluetoothStandby
+                && initialPencil?.symbolName == "applepencil",
+            "Initial inventory must classify unactivated iPhone/iPad/Watch as .needsFirstUSBWiFiActivation and Pencil as .bluetoothStandby: \(initialInventory)"
+        )
+
+        let liveIPhoneSnap = UnifiedDeviceSnapshot(
+            id: "idevice:ios:00008110-001A2B3C4D5E",
+            displayName: "鏡妖的iPhone",
+            category: .phone,
+            transport: .wifiLockdown,
+            sourceDriver: "idevice::diagnostics_relay",
+            capacityPct: 88,
+            voltageMv: 4180,
+            parts: nil,
+            chargingState: .charging,
+            chargingConfirmedAtUnix: now,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let asleepWatchSnap = UnifiedDeviceSnapshot(
+            id: "idevice:watch:watch-udid-01",
+            displayName: "鏡妖的Apple Watch",
+            category: .watch,
+            transport: .wifiCompanion,
+            sourceDriver: "idevice::companion_proxy",
+            capacityPct: 64,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .asleep,
+            lastUpdatedUnix: now - 300,
+            isStale: false
+        )
+        let liveAirPodsSnap = UnifiedDeviceSnapshot(
+            id: "bt:aa:bb:cc:11:22:33",
+            displayName: "鏡妖的AirPods Pro",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 91,
+            voltageMv: nil,
+            parts: EarbudParts(left: 93, right: 91, caseLevel: 70),
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+
+        let reconciled = AppleEcosystemDiscovery.reconcileAppleInventory(
+            activeDevices: [liveIPhoneSnap, asleepWatchSnap, liveAirPodsSnap],
+            ideviceStatus: nil,
+            coreDevices: coreRecords,
+            bluetoothDevices: btRecords
+        )
+        expect(reconciled.count == 5, "Reconciled Apple inventory must deduplicate cleanly to 5 devices, got \(reconciled.count): \(reconciled)")
+        let recIPhone = reconciled.first(where: { $0.udid == "00008110-001A2B3C4D5E" })
+        let recAirPods = reconciled.first(where: { $0.category == .earbuds })
+        let recWatch = reconciled.first(where: { $0.category == .watch })
+        let recIPad = reconciled.first(where: { $0.udid == "00008103-009F8E7D6C5B" })
+        let recPencil = reconciled.first(where: { $0.displayName == "Apple Pencil" })
+        expect(
+            recIPhone?.onboardingState == .activeLive && recIPhone?.capacityPct == 88
+                && recAirPods?.onboardingState == .activeLive && recAirPods?.capacityPct == 91
+                && recWatch?.onboardingState == .sleepingCached && recWatch?.capacityPct == 64
+                && recIPad?.onboardingState == .needsFirstUSBWiFiActivation
+                && recPencil?.onboardingState == .bluetoothStandby,
+            "Four-state Apple ecosystem reconciliation mismatch: \(reconciled)"
+        )
+
+        expect(
+            AppleEcosystemDiscovery.resolveDevicectlURL(
+                developerDirEnv: nil,
+                xcodeSelectOutput: nil,
+                isExecutable: { _ in false }
+            ) == nil,
+            "resolveDevicectlURL must return nil silently when neither Xcode nor CLT is installed"
+        )
+        let resolvedFromXcodeSelect = AppleEcosystemDiscovery.resolveDevicectlURL(
+            developerDirEnv: nil,
+            xcodeSelectOutput: "/Applications/Xcode.app/Contents/Developer\n",
+            isExecutable: { $0 == "/Applications/Xcode.app/Contents/Developer/usr/bin/devicectl" }
+        )
+        expect(
+            resolvedFromXcodeSelect?.path == "/Applications/Xcode.app/Contents/Developer/usr/bin/devicectl",
+            "resolveDevicectlURL must resolve direct devicectl path from xcode-select output: \(String(describing: resolvedFromXcodeSelect))"
+        )
+
+        let customNamedBTJSON = Data("""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "Desk Mouse": {
+                    "device_address": "11:22:33:44:55:AA",
+                    "device_vendorID": "0x004C",
+                    "device_productID": "0x0269",
+                    "device_minorType": "Mouse"
+                  }
+                }
+              ],
+              "device_not_connected": [
+                {
+                  "妙控板": {
+                    "device_address": "11:22:33:44:55:BB",
+                    "device_vendorID": "0x004C"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """.utf8)
+        let customBTRecords = AppleEcosystemDiscovery.parseSPBluetoothAppleDevices(customNamedBTJSON)
+        let deskMouseSnap = UnifiedDeviceSnapshot(
+            id: "bt:11:22:33:44:55:aa",
+            displayName: "Desk Mouse",
+            category: .mouse,
+            transport: .bluetoothClassic,
+            sourceDriver: "macos::IORegistryHID",
+            capacityPct: 76,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let customReconciled = AppleEcosystemDiscovery.reconcileAppleInventory(
+            activeDevices: [deskMouseSnap],
+            ideviceStatus: nil,
+            coreDevices: [],
+            bluetoothDevices: customBTRecords
+        )
+        let recDeskMouse = customReconciled.first(where: { $0.bluetoothAddress == "11:22:33:44:55:aa" })
+        let recTrackpad = customReconciled.first(where: { $0.bluetoothAddress == "11:22:33:44:55:bb" })
+        expect(
+            recDeskMouse?.onboardingState == .activeLive && recDeskMouse?.capacityPct == 76,
+            "Custom-renamed 0x004C Bluetooth peripheral must reconcile to .activeLive via MAC: \(customReconciled)"
+        )
+        expect(
+            recTrackpad?.category == .trackpad && recTrackpad?.onboardingState == .bluetoothStandby,
+            "Chinese 妙控板 without minorType must resolve to .trackpad: \(String(describing: recTrackpad))"
+        )
+
+        print("[PASS] testAppleEcosystemDiscoveryAndReconciliation")
+    }
+
+    /// 20. Verifies `SystemBTCollector` prevents `Apple Pencil` (`device_minorType = "Keyboard"`)
+    /// from being misclassified as `.keyboard`, and verifies `BatteryDashboardStore.mergeAndDeduplicate`
+    /// folds `.earbuds` and `.headset` (AirPods Max / Beats) L0+L1 `ContinuityBLE` pairs into one card
+    /// with complementary `parts.case` inheritance while never falsely collapsing distinct models.
+    private static func testApplePencilCategoryFixAndAudioL0L1ComplementaryMerge() {
+        let now: UInt64 = 1_797_931_100
+
+        let pencilProfilerJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "Apple Pencil": {
+                    "device_address": "12:34:56:78:9A:BC",
+                    "device_vendorID": "0x004C",
+                    "device_productID": "0x014C",
+                    "device_minorType": "Keyboard",
+                    "device_batteryLevelMain": "84%"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let pencilProfilerSnaps = SystemBTCollector.parseSystemProfilerJSON(pencilProfilerJSON, nowUnix: now)
+        expect(
+            pencilProfilerSnaps.count == 1 && pencilProfilerSnaps[0].category == .other,
+            "SystemBTCollector.parseSystemProfilerJSON must classify Apple Pencil (minorType=Keyboard) as .other: \(pencilProfilerSnaps)"
+        )
+
+        let pencilMeta = SystemBTCollector.extractConnectedBluetoothMetadata(pencilProfilerJSON)
+        let pencilAccessoryDesc: [String: Any] = [
+            "Power Source State": "Battery Power",
+            "Transport Type": "Bluetooth LE",
+            "Type": "Accessory Source",
+            "Vendor ID": 0x004C,
+            "Product ID": 0x014C,
+            "Name": "Apple Pencil",
+            "Accessory Category": "Keyboard",
+            "Max Capacity": 100,
+            "Current Capacity": 84,
+        ]
+        let pencilAccessorySnap = SystemBTCollector.parseAccessoryPowerSourceDescription(
+            pencilAccessoryDesc,
+            connectedMetadata: pencilMeta,
+            nowUnix: now
+        )
+        expect(
+            pencilAccessorySnap?.category == .other && pencilAccessorySnap?.capacityPct == 84,
+            "SystemBTCollector.parseAccessoryPowerSourceDescription must classify Apple Pencil as .other: \(String(describing: pencilAccessorySnap))"
+        )
+
+        let airPodsL0 = UnifiedDeviceSnapshot(
+            id: "bt:aa:bb:cc:11:22:33",
+            displayName: "鏡妖的AirPods Pro",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 91,
+            voltageMv: nil,
+            parts: EarbudParts(left: 93, right: 91, caseLevel: nil),
+            chargingState: .unknown,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let airPodsL1 = UnifiedDeviceSnapshot(
+            id: "ble:continuity:1420:11111111-2222-3333-4444-555555555555",
+            displayName: "AirPods Pro (2nd Gen)",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::ContinuityBLE",
+            capacityPct: 90,
+            voltageMv: nil,
+            parts: EarbudParts(left: 90, right: 90, caseLevel: 70),
+            chargingState: .charging,
+            chargingConfirmedAtUnix: now,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        for pair in [[airPodsL0, airPodsL1], [airPodsL1, airPodsL0]] {
+            let merged = BatteryDashboardStore.mergeAndDeduplicate(pair)
+            expect(
+                merged.count == 1
+                    && merged[0].displayName == "鏡妖的AirPods Pro"
+                    && merged[0].capacityPct == 91
+                    && merged[0].parts == EarbudParts(left: 93, right: 91, caseLevel: 70)
+                    && merged[0].chargingState == .charging,
+                "AirPods Pro L0+L1 complementary merge mismatch: \(merged)"
+            )
+        }
+
+        let airPodsMaxL0 = UnifiedDeviceSnapshot(
+            id: "bt:11:22:33:aa:bb:cc",
+            displayName: "JingYao 的 AirPods Max",
+            category: .headset,
+            transport: .bluetoothClassic,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 84,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .unknown,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let airPodsMaxL1 = UnifiedDeviceSnapshot(
+            id: "ble:continuity:1f20:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            displayName: "AirPods Max (USB-C)",
+            category: .headset,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::ContinuityBLE",
+            capacityPct: 80,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .charging,
+            chargingConfirmedAtUnix: now,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let mergedMax = BatteryDashboardStore.mergeAndDeduplicate([airPodsMaxL0, airPodsMaxL1])
+        expect(
+            mergedMax.count == 1
+                && mergedMax[0].displayName == "JingYao 的 AirPods Max"
+                && mergedMax[0].capacityPct == 84
+                && mergedMax[0].chargingState == .charging,
+            "AirPods Max (.headset) L0+L1 folding mismatch: \(mergedMax)"
+        )
+
+        let beatsL0 = UnifiedDeviceSnapshot(
+            id: "bt:44:55:66:aa:bb:cc",
+            displayName: "我的 Beats Studio Pro",
+            category: .headset,
+            transport: .bluetoothClassic,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 77,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let beatsL1 = UnifiedDeviceSnapshot(
+            id: "ble:continuity:1720:bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+            displayName: "Beats Studio Pro",
+            category: .headset,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::ContinuityBLE",
+            capacityPct: 80,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let mergedBeats = BatteryDashboardStore.mergeAndDeduplicate([beatsL0, beatsL1])
+        expect(
+            mergedBeats.count == 1 && mergedBeats[0].displayName == "我的 Beats Studio Pro" && mergedBeats[0].capacityPct == 77,
+            "Beats Studio Pro (.headset) L0+L1 folding mismatch: \(mergedBeats)"
+        )
+
+        let plainAirPods = UnifiedDeviceSnapshot(
+            id: "bt:99:88:77:66:55:44",
+            displayName: "AirPods (3rd Gen)",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 60,
+            voltageMv: nil,
+            parts: EarbudParts(left: 60, right: 62, caseLevel: 80),
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let nonCollapsed = BatteryDashboardStore.mergeAndDeduplicate([plainAirPods, airPodsL1])
+        expect(
+            nonCollapsed.count == 2,
+            "Distinct AirPods vs AirPods Pro models must remain separate cards, got \(nonCollapsed.count)"
+        )
+
+        print("[PASS] testApplePencilCategoryFixAndAudioL0L1ComplementaryMerge")
+    }
+
+    /// 21. Verifies `IDeviceBridgeStatus` wire decoding against the Lane 1 schema, live C-FFI
+    /// `"idevice_status"` / `"set_idevice_wifi_auto_enable"` roundtrip, and
+    /// `BatteryDashboardStore.setAutoEnableIOSWiFiSync` persistence across fresh store instances.
+    private static func testIDeviceWiFiAutoSyncBridgeAndStoreState() throws {
+        let wireJSON = Data(#"""
+        {
+          "status": "ok",
+          "autoEnableIosWifiSync": true,
+          "devices": [
+            {
+              "udid": "00008110-001A2B3C4D5E",
+              "displayName": "鏡妖的iPhone",
+              "productType": "iPhone14,3",
+              "category": "phone",
+              "lastTransport": "usb_wired",
+              "wifiSyncEnabled": true,
+              "pairedWatchCount": 1,
+              "lastSeenUnix": 1797930000,
+              "presence": "online"
+            }
+          ]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(IDeviceBridgeStatus.self, from: wireJSON)
+        expect(
+            decoded.isSupported
+                && decoded.autoEnableIosWifiSync
+                && decoded.devices.count == 1
+                && decoded.devices[0].udid == "00008110-001A2B3C4D5E"
+                && decoded.devices[0].lastTransport == .usbWired
+                && decoded.devices[0].wifiSyncEnabled == true
+                && decoded.devices[0].pairedWatchCount == 1
+                && decoded.devices[0].presence == .online,
+            "IDeviceBridgeStatus JSON decode mismatch: \(decoded)"
+        )
+
+        let (defaults, suiteName) = makeIsolatedDefaults("idevice-wifi-sync")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let bridge = RustCoreBridge(
+            hostName: "TestMac",
+            cachePath: nil,
+            customProfilesPath: nil,
+            ideviceCachePath: nil,
+            autoEnableIosWifiSync: true,
+            startWorkers: false
+        )
+        let store = BatteryDashboardStore(
+            defaults: defaults,
+            rustBridge: bridge,
+            alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+            startBackgroundTasks: false
+        )
+        expect(
+            store.autoEnableIOSWiFiSync == true,
+            "autoEnableIOSWiFiSync must default to true on fresh UserDefaults"
+        )
+
+        let initialBridgeStatus = bridge.queryIDeviceStatus()
+        expect(
+            initialBridgeStatus.isSupported && initialBridgeStatus.autoEnableIosWifiSync == true,
+            "Integrated Rust FFI idevice_status must report status == ok and autoEnableIosWifiSync == true: \(initialBridgeStatus)"
+        )
+
+        store.setAutoEnableIOSWiFiSync(false)
+        expect(
+            store.autoEnableIOSWiFiSync == false
+                && defaults.object(forKey: RustCoreBridge.autoEnableIOSWiFiSyncDefaultsKey) != nil
+                && defaults.bool(forKey: RustCoreBridge.autoEnableIOSWiFiSyncDefaultsKey) == false
+                && store.ideviceBridgeStatus?.autoEnableIosWifiSync == false,
+            "setAutoEnableIOSWiFiSync(false) must persist to UserDefaults and update bridge status"
+        )
+
+        let bridge2 = RustCoreBridge(
+            hostName: "TestMac",
+            cachePath: nil,
+            customProfilesPath: nil,
+            ideviceCachePath: nil,
+            autoEnableIosWifiSync: RustCoreBridge.defaultAutoEnableIOSWiFiSync(from: defaults),
+            startWorkers: false
+        )
+        let store2 = BatteryDashboardStore(
+            defaults: defaults,
+            rustBridge: bridge2,
+            alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+            startBackgroundTasks: false
+        )
+        expect(
+            store2.autoEnableIOSWiFiSync == false,
+            "Fresh BatteryDashboardStore must restore persisted autoEnableIosWifiSync == false"
+        )
+
+        print("[PASS] testIDeviceWiFiAutoSyncBridgeAndStoreState")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -2103,11 +2666,14 @@ private enum OmniBatteryBehaviorTests {
             try testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle()
             try testAutomaticDeviceNameRecognitionAndScannerAutoFill()
             testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror()
+            testAppleEcosystemDiscoveryAndReconciliation()
+            testApplePencilCategoryFixAndAudioL0L1ComplementaryMerge()
+            try testIDeviceWiFiAutoSyncBridgeAndStoreState()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (18/18).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (21/21).")
     }
 }
 

@@ -475,7 +475,8 @@ public actor SystemBTCollector {
         let nameLookupMap = connectedMetadata.isEmpty
             ? (inventory?.connectedByName ?? [:])
             : connectedMetadata
-        let metaByName = nameLookupMap[effectiveName.lowercased()]
+        let metaByName = nameLookupMap[normalizedBluetoothLookupKey(effectiveName)]
+            ?? nameLookupMap[effectiveName.lowercased()]
         let resolvedAddress = identityByMAC?.address ?? metaByName?.address
         let resolvedMinorType = identityByMAC?.minorType ?? metaByName?.minorType
 
@@ -504,10 +505,14 @@ public actor SystemBTCollector {
 
         let accessoryCategory = (desc["Accessory Category"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let vendorID = integerValue(desc["Vendor ID"])
+        let productID = integerValue(desc["Product ID"])
         let category = resolveAccessoryCategory(
             name: effectiveName,
             bluetoothMinorType: resolvedMinorType,
-            accessoryCategory: accessoryCategory
+            accessoryCategory: accessoryCategory,
+            vendorID: vendorID,
+            productID: productID
         )
 
         let isCharging = (desc[kIOPSIsChargingKey as String] as? Bool) ?? false
@@ -596,7 +601,7 @@ public actor SystemBTCollector {
                 chargingState = .discharging
             }
 
-            let meta = connectedMetadata[namePart.lowercased()]
+            let meta = connectedMetadata[normalizedBluetoothLookupKey(namePart)]
             let id: String
             if let addr = meta?.address?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
                 id = canonicalBluetoothID(from: addr, fallbackName: namePart)
@@ -608,7 +613,9 @@ public actor SystemBTCollector {
             let category = resolveAccessoryCategory(
                 name: namePart,
                 bluetoothMinorType: meta?.minorType,
-                accessoryCategory: nil
+                accessoryCategory: nil,
+                vendorID: nil,
+                productID: nil
             )
 
             results.append(
@@ -673,7 +680,7 @@ public actor SystemBTCollector {
                 for entry in connectedList {
                     for (rawName, attrs) in entry {
                         let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let key = trimmedName.lowercased()
+                        let key = normalizedBluetoothLookupKey(trimmedName)
                         let rawAddr = (attrs["device_address"] as? String)?
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let minor = (attrs["device_minorType"] as? String)?
@@ -777,7 +784,16 @@ public actor SystemBTCollector {
         }
 
         let primaryUsage = integerValue(props["PrimaryUsage"])
-        let category = inferCategory(name: name, minorType: nil, primaryUsage: primaryUsage, hasParts: false)
+        let vendorID = integerValue(props["VendorID"])
+        let productID = integerValue(props["ProductID"])
+        let category = inferCategory(
+            name: name,
+            minorType: nil,
+            primaryUsage: primaryUsage,
+            hasParts: false,
+            vendorID: vendorID,
+            productID: productID
+        )
 
         let chargingState: ChargingState
         if let flags = integerValue(props["BatteryStatusFlags"]), (flags & 0x01) != 0 {
@@ -857,11 +873,15 @@ public actor SystemBTCollector {
                         : nil
                     let addr = (attrs["device_address"] as? String) ?? name
                     let minorType = attrs["device_minorType"] as? String
+                    let vendorID = parseHexOrInteger(attrs["device_vendorID"])
+                    let productID = parseHexOrInteger(attrs["device_productID"])
                     let category = inferCategory(
                         name: name,
                         minorType: minorType,
                         primaryUsage: nil,
-                        hasParts: parts != nil
+                        hasParts: parts != nil,
+                        vendorID: vendorID,
+                        productID: productID
                     )
 
                     snapshots.append(
@@ -906,23 +926,79 @@ public actor SystemBTCollector {
         return "bt:\(fallback)"
     }
 
+    private nonisolated static func normalizedBluetoothLookupKey(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private nonisolated static func isStylusOrApplePencil(
+        name: String,
+        minorType: String?,
+        vendorID: Int?,
+        productID: Int?
+    ) -> Bool {
+        if vendorID == 0x004C && productID == 0x014C {
+            return true
+        }
+        let combined = normalizedBluetoothLookupKey("\(name) \(minorType ?? "")")
+        return combined.contains("pencil")
+            || combined.contains("stylus")
+            || combined.contains("手写笔")
+            || combined.contains("触控笔")
+    }
+
     private nonisolated static func resolveAccessoryCategory(
         name: String,
         bluetoothMinorType: String?,
-        accessoryCategory: String?
+        accessoryCategory: String?,
+        vendorID: Int? = nil,
+        productID: Int? = nil
     ) -> DeviceCategory {
-        let fromName = inferCategory(name: name, minorType: nil, primaryUsage: nil, hasParts: false)
+        // Apple Pencil (0x004C:0x014C) reports `device_minorType = "Keyboard"` in macOS Bluetooth;
+        // short-circuit to `.other` before inspecting `bluetoothMinorType` or `accessoryCategory`.
+        if isStylusOrApplePencil(
+            name: name,
+            minorType: accessoryCategory,
+            vendorID: vendorID,
+            productID: productID
+        ) {
+            return .other
+        }
+        let fromName = inferCategory(
+            name: name,
+            minorType: nil,
+            primaryUsage: nil,
+            hasParts: false,
+            vendorID: vendorID,
+            productID: productID
+        )
         if fromName != .other {
             return fromName
         }
         if let minor = bluetoothMinorType, !minor.isEmpty {
-            let fromMinor = inferCategory(name: "", minorType: minor, primaryUsage: nil, hasParts: false)
+            let fromMinor = inferCategory(
+                name: "",
+                minorType: minor,
+                primaryUsage: nil,
+                hasParts: false,
+                vendorID: nil,
+                productID: nil
+            )
             if fromMinor != .other {
                 return fromMinor
             }
         }
         if let acc = accessoryCategory, !acc.isEmpty {
-            let fromAcc = inferCategory(name: "", minorType: acc, primaryUsage: nil, hasParts: false)
+            let fromAcc = inferCategory(
+                name: "",
+                minorType: acc,
+                primaryUsage: nil,
+                hasParts: false,
+                vendorID: nil,
+                productID: nil
+            )
             if fromAcc != .other {
                 return fromAcc
             }
@@ -934,19 +1010,29 @@ public actor SystemBTCollector {
         name: String,
         minorType: String?,
         primaryUsage: Int?,
-        hasParts: Bool
+        hasParts: Bool,
+        vendorID: Int? = nil,
+        productID: Int? = nil
     ) -> DeviceCategory {
         if hasParts {
             return .earbuds
         }
-        let combined = "\(name) \(minorType ?? "")".lowercased()
+        if isStylusOrApplePencil(
+            name: name,
+            minorType: minorType,
+            vendorID: vendorID,
+            productID: productID
+        ) {
+            return .other
+        }
+        let combined = normalizedBluetoothLookupKey("\(name) \(minorType ?? "")")
         if combined.contains("airpods max") {
             return .headset
         }
         if combined.contains("airpods") || combined.contains("earbud") || combined.contains("buds") || combined.contains("beats fit") {
             return .earbuds
         }
-        if combined.contains("trackpad") || combined.contains("触控板") {
+        if combined.contains("trackpad") || combined.contains("触控板") || combined.contains("妙控板") {
             return .trackpad
         }
         if combined.contains("keyboard") || combined.contains("键盘") || combined.contains("kbd") || primaryUsage == 6 {
@@ -965,6 +1051,18 @@ public actor SystemBTCollector {
             return .controller
         }
         return .other
+    }
+
+    private nonisolated static func parseHexOrInteger(_ raw: Any?) -> Int? {
+        if let intVal = integerValue(raw) {
+            return intVal
+        }
+        guard let text = raw as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+            return Int(trimmed.dropFirst(2), radix: 16)
+        }
+        return Int(trimmed, radix: 10)
     }
 
     private nonisolated static func integerValue(_ raw: Any?) -> Int? {

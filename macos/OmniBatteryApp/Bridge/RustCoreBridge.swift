@@ -296,6 +296,148 @@ public struct UnknownScanStepResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Diagnostic summary for a single iOS, iPadOS, or paired Apple Watch record tracked by the
+/// Rust `idevice-worker` (`usbmuxd` Lockdown + `idevice-cache.v1.json`).
+public struct IDeviceBridgeDeviceStatus: Codable, Equatable, Identifiable, Sendable {
+    /// Unique Apple hardware UDID.
+    public let udid: String
+    /// Localized user-facing device name reported by Lockdown.
+    public let displayName: String
+    /// Optional Apple hardware product identifier (e.g. `"iPhone14,3"`, `"iPad13,16"`).
+    public let productType: String?
+    /// Normalized hardware category (`.phone`, `.tablet`, or `.watch`).
+    public let category: DeviceCategory
+    /// Most recently observed transport bus (`.usbWired`, `.wifiLockdown`, `.wifiCompanion`), if known.
+    public let lastTransport: TransportKind?
+    /// Whether `com.apple.mobile.wireless_lockdown` `EnableWifiConnections` was observed enabled.
+    public let wifiSyncEnabled: Bool?
+    /// Count of paired Apple Watch companions observed via `companion_proxy`.
+    public let pairedWatchCount: Int
+    /// Unix timestamp (seconds) of the last successful poll or cache update.
+    public let lastSeenUnix: UInt64
+    /// Latest reachability state reported by `idevice-worker` (`.online`, `.asleep`, or `.offline`).
+    public let presence: PresenceState
+
+    /// Stable `Identifiable` key backed by `udid`.
+    public var id: String { udid }
+
+    /// Creates an `IDeviceBridgeDeviceStatus` record directly (for tests and previews).
+    public init(
+        udid: String,
+        displayName: String,
+        productType: String? = nil,
+        category: DeviceCategory = .phone,
+        lastTransport: TransportKind? = nil,
+        wifiSyncEnabled: Bool? = nil,
+        pairedWatchCount: Int = 0,
+        lastSeenUnix: UInt64 = 0,
+        presence: PresenceState = .offline
+    ) {
+        self.udid = udid
+        self.displayName = displayName
+        self.productType = productType
+        self.category = category
+        self.lastTransport = lastTransport
+        self.wifiSyncEnabled = wifiSyncEnabled
+        self.pairedWatchCount = pairedWatchCount
+        self.lastSeenUnix = lastSeenUnix
+        self.presence = presence
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case udid
+        case displayName
+        case productType
+        case category
+        case lastTransport
+        case wifiSyncEnabled
+        case pairedWatchCount
+        case lastSeenUnix
+        case presence
+    }
+
+    /// Decodes an `IDeviceBridgeDeviceStatus` with forward-compatible defaults for optional fields.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.udid = try c.decode(String.self, forKey: .udid)
+        self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        self.productType = try c.decodeIfPresent(String.self, forKey: .productType)
+        if let rawCat = try c.decodeIfPresent(String.self, forKey: .category),
+           let parsedCat = DeviceCategory(rawValue: rawCat) {
+            self.category = parsedCat
+        } else {
+            self.category = .phone
+        }
+        if let rawTransport = try c.decodeIfPresent(String.self, forKey: .lastTransport) {
+            self.lastTransport = TransportKind(rawValue: rawTransport)
+        } else {
+            self.lastTransport = nil
+        }
+        self.wifiSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .wifiSyncEnabled)
+        self.pairedWatchCount = try c.decodeIfPresent(Int.self, forKey: .pairedWatchCount) ?? 0
+        self.lastSeenUnix = try c.decodeIfPresent(UInt64.self, forKey: .lastSeenUnix) ?? 0
+        if let rawPresence = try c.decodeIfPresent(String.self, forKey: .presence),
+           let parsedPresence = PresenceState(rawValue: rawPresence) {
+            self.presence = parsedPresence
+        } else {
+            self.presence = .offline
+        }
+    }
+}
+
+/// Forward-compatible diagnostic response returned by `ob_engine_unknown_scan_step_json` for
+/// `"idevice_status"` and `"set_idevice_wifi_auto_enable"` control actions.
+public struct IDeviceBridgeStatus: Codable, Equatable, Sendable {
+    /// Bridge status tag (`"ok"` when supported by Rust; `"unsupported"` on graceful fallback).
+    public let status: String
+    /// Effective auto-enable Wi-Fi Sync flag applied on trusted USB iPhone/iPad sessions.
+    public let autoEnableIosWifiSync: Bool
+    /// Cached and live iOS / iPadOS / watchOS entries currently tracked by `idevice-worker`.
+    public let devices: [IDeviceBridgeDeviceStatus]
+
+    /// `true` when the linked Rust static library natively handled `"idevice_status"`.
+    public var isSupported: Bool {
+        status == "ok"
+    }
+
+    /// Creates an `IDeviceBridgeStatus` snapshot directly.
+    public init(
+        status: String = "ok",
+        autoEnableIosWifiSync: Bool = true,
+        devices: [IDeviceBridgeDeviceStatus] = []
+    ) {
+        self.status = status
+        self.autoEnableIosWifiSync = autoEnableIosWifiSync
+        self.devices = devices
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status
+        case autoEnableIosWifiSync
+        case devices
+    }
+
+    /// Decodes an `IDeviceBridgeStatus` payload with safe defaults for optional keys.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unsupported"
+        self.autoEnableIosWifiSync = try c.decodeIfPresent(Bool.self, forKey: .autoEnableIosWifiSync) ?? true
+        self.devices = try c.decodeIfPresent([IDeviceBridgeDeviceStatus].self, forKey: .devices) ?? []
+    }
+
+    /// Graceful fallback returned when the linked Rust core does not yet expose `idevice_status`.
+    ///
+    /// - Parameter autoEnableIosWifiSync: Desired Swift-side toggle value to preserve honestly.
+    /// - Returns: Non-failing `IDeviceBridgeStatus` with `status == "unsupported"` and empty `devices`.
+    public static func unsupportedFallback(autoEnableIosWifiSync: Bool = true) -> IDeviceBridgeStatus {
+        IDeviceBridgeStatus(
+            status: "unsupported",
+            autoEnableIosWifiSync: autoEnableIosWifiSync,
+            devices: []
+        )
+    }
+}
+
 /// Swift 6 RAII wrapper around the opaque C-FFI `OmniBatteryEngine` handle exported by
 /// `libomnibattery_core.a`.
 ///
@@ -304,13 +446,19 @@ public struct UnknownScanStepResponse: Codable, Equatable, Sendable {
 ///   Internal handle lifetime is synchronized via `NSLock` so concurrent reads and teardown
 ///   remain data-race-free under Swift 6 Strict Concurrency.
 public final class RustCoreBridge: @unchecked Sendable {
+    /// Shared `UserDefaults` preference key controlling automatic USB -> Wi-Fi Sync activation.
+    public static let autoEnableIOSWiFiSyncDefaultsKey = "autoEnableIosWifiSync"
+
     private let lock = NSLock()
     private var enginePtr: OpaquePointer?
+    private var fallbackAutoEnableIOSWiFiSync: Bool
 
     private struct EngineInitConfig: Encodable {
         let hostName: String
         let cachePath: String?
         let customProfilesPath: String?
+        let ideviceCachePath: String?
+        let autoEnableIosWifiSync: Bool
         let startWorkers: Bool
     }
 
@@ -325,6 +473,22 @@ public final class RustCoreBridge: @unchecked Sendable {
         let intervalSec: Int?
     }
 
+    private struct IDeviceControlCommand: Encodable {
+        let action: String
+        let enabled: Bool?
+    }
+
+    /// Reads the persisted `autoEnableIosWifiSync` preference, defaulting to `true` when unset.
+    ///
+    /// - Parameter defaults: `UserDefaults` domain to inspect (defaults to `.standard`).
+    /// - Returns: Stored boolean preference, or `true` if never explicitly written.
+    public static func defaultAutoEnableIOSWiFiSync(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: autoEnableIOSWiFiSyncDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: autoEnableIOSWiFiSyncDefaultsKey)
+    }
+
     /// Creates and starts the native Rust background polling engine.
     ///
     /// - Parameters:
@@ -333,6 +497,10 @@ public final class RustCoreBridge: @unchecked Sendable {
     ///     battery readings across restarts. Defaults to the shared App Group container path.
     ///   - customProfilesPath: Optional local JSON path (`custom-profiles.v1.json`) for persisting
     ///     user-bound `Generic` HID rules. Defaults to the shared App Group container path.
+    ///   - ideviceCachePath: Optional local JSON path (`idevice-cache.v1.json`) for persisting
+    ///     iOS/watchOS sleep-resilient battery caches. Defaults to the shared App Group container path.
+    ///   - autoEnableIosWifiSync: Whether trusted USB iOS/iPadOS sessions should automatically
+    ///     enable `com.apple.mobile.wireless_lockdown` Wi-Fi Sync. Defaults to persisted preference (`true`).
     ///   - startWorkers: Set to `false` in offline unit tests to skip spawning live hardware threads.
     public init(
         hostName: String = Host.current().localizedName ?? "Mac",
@@ -342,17 +510,26 @@ public final class RustCoreBridge: @unchecked Sendable {
         customProfilesPath: String? = AppGroupStore.containerURL()
             .appendingPathComponent("custom-profiles.v1.json", isDirectory: false)
             .path,
+        ideviceCachePath: String? = AppGroupStore.containerURL()
+            .appendingPathComponent("idevice-cache.v1.json", isDirectory: false)
+            .path,
+        autoEnableIosWifiSync: Bool = RustCoreBridge.defaultAutoEnableIOSWiFiSync(),
         startWorkers: Bool = true
     ) {
+        self.fallbackAutoEnableIOSWiFiSync = autoEnableIosWifiSync
         let normalizedCache = cachePath?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedProfiles = customProfilesPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIDeviceCache = ideviceCachePath?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let payload = EngineInitConfig(
             hostName: hostName,
             cachePath: (normalizedCache?.isEmpty == false) ? normalizedCache : nil,
             customProfilesPath: (normalizedProfiles?.isEmpty == false) ? normalizedProfiles : nil,
+            ideviceCachePath: (normalizedIDeviceCache?.isEmpty == false) ? normalizedIDeviceCache : nil,
+            autoEnableIosWifiSync: autoEnableIosWifiSync,
             startWorkers: startWorkers
         )
         let cfgJSON: String
@@ -622,6 +799,74 @@ public final class RustCoreBridge: @unchecked Sendable {
             )
         )
         return response?.pollIntervalSec.map(Int.init)
+    }
+
+    /// Queries the Rust `idevice-worker` diagnostic status (`{"action":"idevice_status"}`), returning
+    /// a safe `.unsupportedFallback` when the linked Rust core does not yet implement this action.
+    ///
+    /// - Returns: Decoded `IDeviceBridgeStatus` or graceful fallback preserving the last known toggle.
+    public func queryIDeviceStatus() -> IDeviceBridgeStatus {
+        let fallback = currentFallbackAutoEnableIOSWiFiSync()
+        guard let data = sendRawControlCommand(IDeviceControlCommand(action: "idevice_status", enabled: nil)),
+              let decoded = try? JSONDecoder().decode(IDeviceBridgeStatus.self, from: data),
+              decoded.isSupported
+        else {
+            return .unsupportedFallback(autoEnableIosWifiSync: fallback)
+        }
+        setFallbackAutoEnableIOSWiFiSync(decoded.autoEnableIosWifiSync)
+        return decoded
+    }
+
+    /// Updates whether trusted USB iOS/iPadOS sessions automatically enable `com.apple.mobile.wireless_lockdown`
+    /// Wi-Fi Sync (`{"action":"set_idevice_wifi_auto_enable","enabled":...}`), falling back safely
+    /// when the linked Rust core does not yet support this action.
+    ///
+    /// - Parameter enabled: Desired automatic Wi-Fi Sync activation state.
+    /// - Returns: Latest `IDeviceBridgeStatus` or graceful fallback reflecting `enabled`.
+    @discardableResult
+    public func setAutoEnableIOSWiFiSync(_ enabled: Bool) -> IDeviceBridgeStatus {
+        setFallbackAutoEnableIOSWiFiSync(enabled)
+        guard let data = sendRawControlCommand(
+            IDeviceControlCommand(action: "set_idevice_wifi_auto_enable", enabled: enabled)
+        ),
+              let decoded = try? JSONDecoder().decode(IDeviceBridgeStatus.self, from: data),
+              decoded.isSupported
+        else {
+            return .unsupportedFallback(autoEnableIosWifiSync: enabled)
+        }
+        setFallbackAutoEnableIOSWiFiSync(decoded.autoEnableIosWifiSync)
+        return decoded
+    }
+
+    private func currentFallbackAutoEnableIOSWiFiSync() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return fallbackAutoEnableIOSWiFiSync
+    }
+
+    private func setFallbackAutoEnableIOSWiFiSync(_ value: Bool) {
+        lock.lock()
+        fallbackAutoEnableIOSWiFiSync = value
+        lock.unlock()
+    }
+
+    private func sendRawControlCommand<T: Encodable>(_ command: T) -> Data? {
+        guard let encoded = try? JSONEncoder().encode(command),
+              let json = String(data: encoded, encoding: .utf8)
+        else {
+            return nil
+        }
+
+        lock.lock()
+        let ptr = enginePtr
+        lock.unlock()
+        guard let ptr else { return nil }
+
+        guard let raw = json.withCString({ ob_engine_unknown_scan_step_json(ptr, $0) }) else {
+            return nil
+        }
+        defer { ob_string_free(raw) }
+        return Data(String(cString: raw).utf8)
     }
 
     private func sendScanCommand(_ command: ScanActionCommand) -> UnknownScanStepResponse? {

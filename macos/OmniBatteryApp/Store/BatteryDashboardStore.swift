@@ -37,6 +37,14 @@ public final class BatteryDashboardStore {
     public private(set) var unknownScanResponse: UnknownScanStepResponse?
     /// Currently persisted custom `Generic` HID rules loaded from `custom-profiles.v1.json`.
     public private(set) var customHIDRules: [CustomHIDRule] = []
+    /// Reconciled local Apple ecosystem paired devices surfaced inside `AppleEcosystemSettingsSection`.
+    public private(set) var discoveredAppleDevices: [DiscoveredAppleDevice] = []
+    /// Indicates whether a zero-TCC local Apple ecosystem discovery pass is currently executing.
+    public private(set) var isDiscoveringAppleDevices: Bool = false
+    /// Whether trusted USB iOS/iPadOS sessions automatically enable Wi-Fi Sync (persisted; default `true`).
+    public private(set) var autoEnableIOSWiFiSync: Bool = true
+    /// Latest diagnostic status returned by `RustCoreBridge.queryIDeviceStatus()`.
+    public private(set) var ideviceBridgeStatus: IDeviceBridgeStatus?
     /// Local ring-buffer battery history store powering 24–72h sparklines and discharge estimates.
     public let historyStore: BatteryHistoryStore
     /// Persistent cache retaining last known battery readings for wireless Bluetooth & 2.4G headsets.
@@ -45,7 +53,17 @@ public final class BatteryDashboardStore {
     /// Enables the Apple HIG visual showcase dataset when previewing UI without live peripherals.
     public var useShowcasePreview: Bool = false {
         didSet {
-            Task { await refreshNow(userInitiated: true) }
+            if !useShowcasePreview && discoveredAppleDevices.contains(where: { $0.id.hasPrefix("showcase:") }) {
+                discoveredAppleDevices = []
+            }
+            Task {
+                await refreshNow(userInitiated: true)
+                if useShowcasePreview {
+                    discoveredAppleDevices = AppleEcosystemDiscovery.showcaseDevices(
+                        language: OmniL10n.shared.resolved
+                    )
+                }
+            }
         }
     }
 
@@ -55,6 +73,7 @@ public final class BatteryDashboardStore {
     private let systemBTCollector = SystemBTCollector()
     private let continuityBLECollector = ContinuityBLECollector()
     private let headsetCLIBridge = HeadsetCLIBridge()
+    private let appleEcosystemDiscovery = AppleEcosystemDiscovery()
     private let defaults: UserDefaults
     private let backgroundTasksEnabled: Bool
 
@@ -90,17 +109,35 @@ public final class BatteryDashboardStore {
         self.backgroundTasksEnabled = startBackgroundTasks
         self.rustBridge = rustBridge
         self.alertNotifier = alertNotifier ?? BatteryAlertNotifier(defaults: defaults)
-        self.historyStore = historyStore ?? BatteryHistoryStore(autoPersist: startBackgroundTasks)
-        self.peripheralCacheStore = peripheralCacheStore ?? PeripheralBatteryCacheStore(autoPersist: startBackgroundTasks)
+        if let historyStore {
+            self.historyStore = historyStore
+        } else if startBackgroundTasks {
+            self.historyStore = BatteryHistoryStore(autoPersist: true)
+        } else {
+            let ephemeralHistoryURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("omnibattery-test-history-\(UUID().uuidString).json", isDirectory: false)
+            self.historyStore = BatteryHistoryStore(fileURL: ephemeralHistoryURL, autoPersist: false)
+        }
+        if let peripheralCacheStore {
+            self.peripheralCacheStore = peripheralCacheStore
+        } else if startBackgroundTasks {
+            self.peripheralCacheStore = PeripheralBatteryCacheStore(autoPersist: true)
+        } else {
+            let ephemeralCacheURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("omnibattery-test-peripherals-\(UUID().uuidString).json", isDirectory: false)
+            self.peripheralCacheStore = PeripheralBatteryCacheStore(fileURL: ephemeralCacheURL, autoPersist: false)
+        }
         self.pollIntervalSeconds = Self.readClampedPollInterval(from: defaults)
         self.appliedEnableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
         self.appliedEnableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
+        self.autoEnableIOSWiFiSync = Self.readAutoEnableIOSWiFiSync(from: defaults)
 
         self.customHIDRules = rustBridge.listCustomHIDRules()
         if let applied = rustBridge.setPollInterval(seconds: self.pollIntervalSeconds) {
             self.rustAppliedPollIntervalSeconds = applied
             self.lastSyncedRustPollIntervalSec = applied
         }
+        self.ideviceBridgeStatus = rustBridge.setAutoEnableIOSWiFiSync(self.autoEnableIOSWiFiSync)
 
         guard startBackgroundTasks else { return }
 
@@ -345,6 +382,44 @@ public final class BatteryDashboardStore {
         }
     }
 
+    /// Persists and pushes the `autoEnableIosWifiSync` setting to `RustCoreBridge`.
+    ///
+    /// When the linked Rust core does not yet implement `"set_idevice_wifi_auto_enable"`,
+    /// the preference still persists locally and `ideviceBridgeStatus` degrades gracefully.
+    ///
+    /// - Parameter enabled: `true` to auto-enable iOS/iPadOS Wi-Fi Sync on trusted USB sessions.
+    public func setAutoEnableIOSWiFiSync(_ enabled: Bool) {
+        autoEnableIOSWiFiSync = enabled
+        defaults.set(enabled, forKey: PreferenceKey.autoEnableIosWifiSync)
+        ideviceBridgeStatus = rustBridge.setAutoEnableIOSWiFiSync(enabled)
+    }
+
+    /// Runs a zero-TCC local Apple ecosystem discovery pass (`devicectl` + `SPBluetoothDataType`)
+    /// and reconciles results against the current `snapshot` and `RustCoreBridge.queryIDeviceStatus()`.
+    ///
+    /// In Showcase Preview mode (`useShowcasePreview == true`), emits deterministic showcase devices
+    /// immediately without spawning subprocesses.
+    public func refreshAppleEcosystemDiscovery() async {
+        if useShowcasePreview {
+            discoveredAppleDevices = AppleEcosystemDiscovery.showcaseDevices(
+                language: OmniL10n.shared.resolved
+            )
+            return
+        }
+        guard !isDiscoveringAppleDevices else { return }
+        isDiscoveringAppleDevices = true
+        defer { isDiscoveringAppleDevices = false }
+
+        let bridgeStatus = rustBridge.queryIDeviceStatus()
+        ideviceBridgeStatus = bridgeStatus
+        let currentSnapshot = snapshot
+        let discovered = await appleEcosystemDiscovery.discover(
+            activeSnapshot: currentSnapshot,
+            ideviceStatus: bridgeStatus
+        )
+        discoveredAppleDevices = discovered
+    }
+
     // MARK: - Unknown 2.4GHz HID Scanner & Custom Generic Rule Controls
 
     /// Starts a live 30-second Vendor-Defined (`>= 0xFF00`) unknown 2.4GHz receiver scan via Rust.
@@ -531,23 +606,29 @@ public final class BatteryDashboardStore {
             return nameMatch
         }
 
-        // Continuity 0x07 broadcasts carry Apple's generic model name (e.g. "AirPods Pro (2nd Gen)")
-        // whereas L0 SPBluetoothDataType carries the user's custom name (e.g. "JingYao 的 AirPods Pro").
-        // Collapse when there is an unambiguous single connected AirPods/Beats earbud match.
-        if candidate.sourceDriver == "macos::ContinuityBLE" && candidate.category == .earbuds {
-            let familyToken = airPodsFamilyToken(for: candidateNameKey)
-            let matches = existing.indices.filter { idx in
-                let other = existing[idx]
-                guard other.sourceDriver != candidate.sourceDriver,
-                      other.category == .earbuds
-                else {
-                    return false
+        // Continuity 0x07 broadcasts carry Apple's generic model name (e.g. "AirPods Pro (2nd Gen)",
+        // "AirPods Max (USB-C)", "Beats Studio Pro") whereas L0 SPBluetoothDataType carries the
+        // user's custom name (e.g. "鏡妖的AirPods Pro", "JingYao 的 AirPods Max").
+        // Collapse symmetrically when there is an unambiguous single Apple audio (.earbuds or .headset) match.
+        let isAudioCategory = candidate.category == .earbuds || candidate.category == .headset
+        if isAudioCategory {
+            let candidateFamily = airPodsFamilyToken(for: candidateNameKey)
+            if !candidateFamily.isEmpty {
+                let candidateIsContinuity = candidate.sourceDriver == "macos::ContinuityBLE"
+                let matches = existing.indices.filter { idx in
+                    let other = existing[idx]
+                    guard other.sourceDriver != candidate.sourceDriver,
+                          other.category == candidate.category,
+                          candidateIsContinuity != (other.sourceDriver == "macos::ContinuityBLE")
+                    else {
+                        return false
+                    }
+                    let otherFamily = airPodsFamilyToken(for: normalizedMatchName(other.displayName))
+                    return otherFamily == candidateFamily
                 }
-                let otherName = normalizedMatchName(other.displayName)
-                return !familyToken.isEmpty && otherName.contains(familyToken)
-            }
-            if matches.count == 1 {
-                return matches[0]
+                if matches.count == 1 {
+                    return matches[0]
+                }
             }
         }
         return nil
@@ -563,8 +644,21 @@ public final class BatteryDashboardStore {
         if merged.voltageMv == nil, let mv = loser.voltageMv {
             merged.voltageMv = mv
         }
-        if merged.parts == nil, let parts = loser.parts {
-            merged.parts = parts
+        if let loserParts = loser.parts {
+            if var winnerParts = merged.parts {
+                if winnerParts.left == nil {
+                    winnerParts.left = loserParts.left
+                }
+                if winnerParts.right == nil {
+                    winnerParts.right = loserParts.right
+                }
+                if winnerParts.case == nil {
+                    winnerParts.case = loserParts.case
+                }
+                merged.parts = winnerParts
+            } else {
+                merged.parts = loserParts
+            }
         }
         if merged.chargingState == .unknown && loser.chargingState != .unknown {
             merged.chargingState = loser.chargingState
@@ -669,6 +763,9 @@ public final class BatteryDashboardStore {
         if normalizedName.contains("airpodsmax") { return "airpodsmax" }
         if normalizedName.contains("airpods") { return "airpods" }
         if normalizedName.contains("powerbeats") { return "powerbeats" }
+        if normalizedName.contains("beatsstudio") { return "beatsstudio" }
+        if normalizedName.contains("beatssolo") { return "beatssolo" }
+        if normalizedName.contains("beatsfit") { return "beatsfit" }
         if normalizedName.contains("beats") { return "beats" }
         return ""
     }
@@ -780,7 +877,13 @@ public final class BatteryDashboardStore {
 
         let nextL1 = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
         let nextHeadset = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
+        let nextAutoWiFi = Self.readAutoEnableIOSWiFiSync(from: defaults)
         var shouldRefresh = false
+
+        if nextAutoWiFi != autoEnableIOSWiFiSync {
+            autoEnableIOSWiFiSync = nextAutoWiFi
+            ideviceBridgeStatus = rustBridge.setAutoEnableIOSWiFiSync(nextAutoWiFi)
+        }
 
         if nextL1 != appliedEnableL1BLE {
             appliedEnableL1BLE = nextL1
@@ -853,6 +956,11 @@ public final class BatteryDashboardStore {
         static let enableExternalHeadsetCLI = "enableExternalHeadsetCLI"
         static let pollIntervalSec = "pollIntervalSec"
         static let lowBatteryThresholdPct = "lowBatteryThresholdPct"
+        static let autoEnableIosWifiSync = RustCoreBridge.autoEnableIOSWiFiSyncDefaultsKey
+    }
+
+    private static func readAutoEnableIOSWiFiSync(from defaults: UserDefaults) -> Bool {
+        RustCoreBridge.defaultAutoEnableIOSWiFiSync(from: defaults)
     }
 
     private static func readClampedPollInterval(from defaults: UserDefaults) -> Int {
