@@ -84,12 +84,7 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
         case .audio:
             return device.category == .earbuds || device.category == .headset
         case .appleEcosystem:
-            switch device.category {
-            case .mac, .phone, .tablet, .watch:
-                return true
-            default:
-                return false
-            }
+            return AppleDesignTokens.isAppleEcosystemDevice(device)
         case .lowBattery:
             return device.hasKnownReading
                 && device.presence != .offline

@@ -8,10 +8,10 @@ import SwiftUI
 /// safety guards are deterministically unit-tested under Swift 6 strict concurrency without spawning
 /// interactive GUI sessions.
 public enum SettingsWindowPresentationPolicy: Sendable {
-    /// Standard content width (`500pt`) matching `SettingsView`.
-    public static let defaultContentWidth: CGFloat = 500
-    /// Standard content height (`510pt`) matching `SettingsView`.
-    public static let defaultContentHeight: CGFloat = 510
+    /// Standard content width (`630pt`) matching the Liquid Glass sidebar `SettingsView`.
+    public static let defaultContentWidth: CGFloat = 630
+    /// Standard content height (`520pt`) matching the Liquid Glass sidebar `SettingsView`.
+    public static let defaultContentHeight: CGFloat = 520
 
     /// Standard AppKit window style mask for a fixed-size macOS Settings window.
     public static var styleMask: NSWindow.StyleMask {
@@ -71,7 +71,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// Shared main-actor singleton managing the single reusable Preferences window.
     public static let shared = SettingsWindowController()
 
-    private static let autosaveFrameName = "OmniBatterySettingsWindow"
+    private static let autosaveFrameName = "OmniBatterySettingsWindowV2"
 
     private var window: NSWindow?
     private var hostingController: NSHostingController<AnyView>?

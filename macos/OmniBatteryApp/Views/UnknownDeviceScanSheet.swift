@@ -1217,13 +1217,22 @@ private struct ReceiverCandidateRow: View {
 
                 Spacer(minLength: 8)
 
-                Text("\(candidate.interpretedPct)%")
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
+                VStack(alignment: .trailing, spacing: 2.5) {
+                    Text("\(candidate.interpretedPct)%")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+
+                    AppleBatteryCapsuleBar(
+                        percentage: candidate.interpretedPct,
+                        tint: Color(nsColor: .systemGreen),
+                        height: 4
+                    )
+                    .frame(width: 44)
+                }
 
                 Button(l10n.text(zh: "绑定", en: "Bind"), action: commitBind)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(isBinding)
             }

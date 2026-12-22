@@ -62,40 +62,94 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// Stateless, `Sendable` persistence bridge synchronizing the `"appLanguage"` preference across
-/// `UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)` and `UserDefaults.standard`.
+/// `UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)`, an atomic JSON mirror file
+/// (`ui-language.v1.json` inside `AppGroupStore.containerURL()` for unsigned sandboxed widgets),
+/// and `UserDefaults.standard`.
 ///
 /// Safe to call from both `@MainActor` SwiftUI views and non-isolated `WidgetKit` timeline providers.
 public enum OmniL10nStore: Sendable {
     /// Shared `UserDefaults` preference key (`"appLanguage"`).
     public static let defaultsKey = AppLanguage.defaultsKey
+    /// Shared container JSON mirror filename enabling read-only sandbox language sync without `cfprefsd`.
+    public static let languageMirrorFileName = "ui-language.v1.json"
 
-    /// Reads the persisted `AppLanguage`, checking the shared App Group suite before `.standard`.
+    /// Wire payload stored in `ui-language.v1.json`.
+    private struct LanguageMirrorPayload: Codable, Sendable {
+        let schemaVersion: Int
+        let appLanguage: String
+    }
+
+    /// Whether the current process runs inside an `.app` or `.appex` bundle (skipping implicit
+    /// `~/Library/Group Containers` file probes in unbundled CLI test binaries to avoid macOS 15 TCC modals).
+    private static var runsInsideAppOrExtensionBundle: Bool {
+        let path = Bundle.main.bundlePath
+        return path.hasSuffix(".app") || path.hasSuffix(".appex")
+    }
+
+    /// Resolves the shared JSON language mirror URL inside `AppGroupStore.containerURL()`.
+    public static func languageMirrorURL() -> URL {
+        AppGroupStore.containerURL().appendingPathComponent(languageMirrorFileName, isDirectory: false)
+    }
+
+    /// Reads the persisted `AppLanguage`, checking the shared App Group suite first, then the atomic
+    /// `ui-language.v1.json` container mirror, and finally `.standard`.
     ///
+    /// - Parameters:
+    ///   - groupDefaults: Optional App Group `UserDefaults` override for isolated unit testing.
+    ///   - standardDefaults: Fallback process `UserDefaults` (defaults to `.standard`).
+    ///   - mirrorURL: Optional `ui-language.v1.json` URL override for isolated unit testing.
     /// - Returns: Stored `AppLanguage`, or `.system` when unset or unrecognized.
-    public static func loadLanguage() -> AppLanguage {
-        if let raw = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)?.string(forKey: defaultsKey),
+    public static func loadLanguage(
+        groupDefaults: UserDefaults? = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier),
+        standardDefaults: UserDefaults = .standard,
+        mirrorURL: URL? = nil
+    ) -> AppLanguage {
+        if let raw = groupDefaults?.string(forKey: defaultsKey),
            let parsed = AppLanguage(rawValue: raw) {
             return parsed
         }
-        if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+        if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil),
+           let data = try? Data(contentsOf: targetURL),
+           let payload = try? JSONDecoder().decode(LanguageMirrorPayload.self, from: data),
+           payload.schemaVersion == 1,
+           let parsed = AppLanguage(rawValue: payload.appLanguage) {
+            return parsed
+        }
+        if let raw = standardDefaults.string(forKey: defaultsKey),
            let parsed = AppLanguage(rawValue: raw) {
             return parsed
         }
         return .system
     }
 
-    /// Persists `language` to both App Group `UserDefaults` and `UserDefaults.standard`,
-    /// optionally triggering an immediate `WidgetCenter.shared.reloadAllTimelines()`.
+    /// Persists `language` to App Group `UserDefaults`, the atomic `ui-language.v1.json` container
+    /// mirror, and `UserDefaults.standard`, optionally triggering `WidgetCenter.shared.reloadAllTimelines()`.
     ///
     /// - Parameters:
     ///   - language: New interface language selection.
     ///   - reloadWidgets: When `true` (and not inside Xcode Canvas previews), immediately reloads
     ///     all `OmniBatteryWidget` timelines so desktop widgets reflect the new language.
-    public static func saveLanguage(_ language: AppLanguage, reloadWidgets: Bool = true) {
-        if let groupDefaults = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier) {
-            groupDefaults.set(language.rawValue, forKey: defaultsKey)
+    ///   - groupDefaults: Optional App Group `UserDefaults` override for isolated unit testing.
+    ///   - standardDefaults: Process `UserDefaults` (defaults to `.standard`).
+    ///   - mirrorURL: Optional `ui-language.v1.json` URL override for isolated unit testing.
+    public static func saveLanguage(
+        _ language: AppLanguage,
+        reloadWidgets: Bool = true,
+        groupDefaults: UserDefaults? = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier),
+        standardDefaults: UserDefaults = .standard,
+        mirrorURL: URL? = nil
+    ) {
+        groupDefaults?.set(language.rawValue, forKey: defaultsKey)
+        standardDefaults.set(language.rawValue, forKey: defaultsKey)
+
+        if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil) {
+            let payload = LanguageMirrorPayload(schemaVersion: 1, appLanguage: language.rawValue)
+            if let encoded = try? JSONEncoder().encode(payload) {
+                let parent = targetURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                try? encoded.write(to: targetURL, options: .atomic)
+            }
         }
-        UserDefaults.standard.set(language.rawValue, forKey: defaultsKey)
 
         if reloadWidgets,
            ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {

@@ -418,6 +418,10 @@ private enum OmniBatteryBehaviorTests {
     /// 6. Verifies `BatteryDashboardStore.updatePollInterval(seconds:)` clamps and synchronizes
     /// the polling interval to `RustCoreBridge`.
     private static func testDynamicPollIntervalSyncToRust() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-swift-poll-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let (defaults, suiteName) = makeIsolatedDefaults("poll-sync")
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -431,6 +435,8 @@ private enum OmniBatteryBehaviorTests {
             defaults: defaults,
             rustBridge: bridge,
             alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+            historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+            peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
             startBackgroundTasks: false
         )
         expect(store.pollIntervalSeconds == 60 && store.rustAppliedPollIntervalSeconds == 60,
@@ -475,6 +481,8 @@ private enum OmniBatteryBehaviorTests {
                 defaults: defaults,
                 rustBridge: bridge,
                 alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+                historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+                peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
                 startBackgroundTasks: false
             )
 
@@ -537,6 +545,8 @@ private enum OmniBatteryBehaviorTests {
                 defaults: defaults,
                 rustBridge: bridge2,
                 alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+                historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+                peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
                 startBackgroundTasks: false
             )
             let reloaded = store2.reloadCustomHIDRules()
@@ -1939,6 +1949,140 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testAutomaticDeviceNameRecognitionAndScannerAutoFill")
     }
 
+    /// 18. Verifies Liquid Glass design system enhancements: `OmniL10nStore` atomic `ui-language.v1.json`
+    /// fallback for unsigned sandboxed widgets, full-catalog `AppleDesignTokens.isAppleEcosystemDevice`
+    /// (`DeviceFilterCategory.appleEcosystem`), device-specific SF Symbols (`Apple Pencil`, `Mac mini`),
+    /// and compact ring label trimming.
+    private static func testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-l10n-mirror-\(UUID().uuidString)", isDirectory: true)
+        let mirrorURL = tempDir.appendingPathComponent(OmniL10nStore.languageMirrorFileName)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let (writerDefaults, writerSuite) = makeIsolatedDefaults("l10n-writer")
+        let (emptyStandard, emptySuite) = makeIsolatedDefaults("l10n-empty-std")
+        defer {
+            writerDefaults.removePersistentDomain(forName: writerSuite)
+            emptyStandard.removePersistentDomain(forName: emptySuite)
+        }
+
+        OmniL10nStore.saveLanguage(
+            .en,
+            reloadWidgets: false,
+            groupDefaults: writerDefaults,
+            standardDefaults: writerDefaults,
+            mirrorURL: mirrorURL
+        )
+        expect(FileManager.default.fileExists(atPath: mirrorURL.path), "ui-language.v1.json must be written atomically")
+        let sandboxLoadedEn = OmniL10nStore.loadLanguage(
+            groupDefaults: nil,
+            standardDefaults: emptyStandard,
+            mirrorURL: mirrorURL
+        )
+        expect(sandboxLoadedEn == .en, "Sandboxed reader with nil groupDefaults must resolve .en from ui-language.v1.json")
+
+        OmniL10nStore.saveLanguage(
+            .zhHans,
+            reloadWidgets: false,
+            groupDefaults: writerDefaults,
+            standardDefaults: writerDefaults,
+            mirrorURL: mirrorURL
+        )
+        let sandboxLoadedZh = OmniL10nStore.loadLanguage(
+            groupDefaults: nil,
+            standardDefaults: emptyStandard,
+            mirrorURL: mirrorURL
+        )
+        expect(sandboxLoadedZh == .zhHans, "Sandboxed reader must observe live switch to .zhHans via ui-language.v1.json")
+
+        let now: UInt64 = 1_797_930_000
+        let pencil = UnifiedDeviceSnapshot(
+            id: "bt:apple-pencil",
+            displayName: "Apple\u{00A0}Pencil",
+            category: .other,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::IOPowerSourcesAccessory",
+            capacityPct: 100,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .full,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let macMini = UnifiedDeviceSnapshot(
+            id: "mac:mini",
+            displayName: "鏡妖的Mac mini",
+            category: .mac,
+            transport: .internal,
+            sourceDriver: "macos::AppleSmartBattery",
+            capacityPct: 100,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .full,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let magicTrackpad = UnifiedDeviceSnapshot(
+            id: "bt:trackpad",
+            displayName: "妙控板",
+            category: .trackpad,
+            transport: .bluetoothClassic,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 74,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let airPods = UnifiedDeviceSnapshot(
+            id: "bt:airpods",
+            displayName: "AirPods Pro",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 89,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let vgnMouse = makeDevice(
+            id: "hid:3554:f503",
+            displayName: "Compx VGN Mouse 2.4G Receiver",
+            capacityPct: 95,
+            chargingState: .discharging,
+            presence: .online,
+            lastUpdatedUnix: now,
+            hasKnownReading: true
+        )
+
+        expect(AppleDesignTokens.isAppleEcosystemDevice(pencil), "Apple Pencil (with NBSP) must match Apple ecosystem")
+        expect(AppleDesignTokens.isAppleEcosystemDevice(macMini), "Mac mini must match Apple ecosystem")
+        expect(AppleDesignTokens.isAppleEcosystemDevice(magicTrackpad), "妙控板 must match Apple ecosystem")
+        expect(DeviceFilterCategory.appleEcosystem.matches(airPods), "AirPods Pro must match .appleEcosystem filter")
+        expect(!DeviceFilterCategory.appleEcosystem.matches(vgnMouse), "Third-party VGN 2.4G mouse must not match .appleEcosystem")
+
+        expect(AppleDesignTokens.symbolName(for: pencil) == "pencil.and.outline", "Apple Pencil must map to pencil.and.outline")
+        expect(AppleDesignTokens.symbolName(for: macMini) == "macmini.fill", "Mac mini must map to macmini.fill")
+        expect(AppleDesignTokens.symbolName(for: vgnMouse) == "computermouse.fill", "VGN Mouse must map to computermouse.fill")
+        expect(
+            AppleDesignTokens.compactRingLabel(for: "Compx VGN Mouse 2.4G Receiver") == "VGN Mouse",
+            "compactRingLabel must trim Compx prefix and 2.4G Receiver suffix"
+        )
+
+        print("[PASS] testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -1958,11 +2102,12 @@ private enum OmniBatteryBehaviorTests {
             testSettingsWindowPresentationPolicyAndFourChannelPowerNotifications()
             try testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle()
             try testAutomaticDeviceNameRecognitionAndScannerAutoFill()
+            testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (17/17).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (18/18).")
     }
 }
 
