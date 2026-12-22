@@ -45,27 +45,29 @@ public struct AppleMacDiagnosticsSummary: Sendable, Equatable {
     )
 }
 
-/// Single-source-of-truth Apple Human Interface Guidelines (HIG) design tokens shared across
-/// `OmniBattery.app` (`MenuBarExtra` Control Center popover) and `OmniBatteryWidgetExtension`.
+/// Single-source-of-truth Apple Human Interface Guidelines (HIG) Liquid Glass design tokens shared
+/// across `OmniBattery.app` (`MenuBarExtra` Control Center popover & sidebar settings) and
+/// `OmniBatteryWidgetExtension`.
 ///
-/// Uses 100% first-party macOS dynamic semantic colors, vibrancy materials, continuous squircle
-/// geometry, and SF Pro Rounded tabular digits. All members are immutable or pure functions and
-/// therefore safe to invoke from any concurrency domain (`Sendable`).
+/// Combines macOS native dynamic semantic colors, translucent Liquid Glass refraction gradients,
+/// prismatic specular inner rims, continuous squircle geometry, and SF Pro Rounded tabular digits.
+/// All members are immutable or pure functions and therefore safe to invoke from any concurrency
+/// domain (`Sendable`).
 public enum AppleDesignTokens: Sendable {
-    // MARK: - Layout & Geometry (Apple 4pt Spatial Grid)
+    // MARK: - Layout & Compact Liquid Glass Geometry
 
     /// Standard Control Center menu bar popover width (`340pt`).
     public static let popoverWidth: CGFloat = 340
-    /// Outer padding matching macOS Control Center modules (`14pt`).
-    public static let modulePadding: CGFloat = 14
-    /// Continuous corner radius for Control Center module cards (`14pt`).
-    public static let cardCornerRadius: CGFloat = 14
-    /// Continuous corner radius for nested recessed surfaces (`11pt`).
-    public static let recessedCornerRadius: CGFloat = 11
-    /// Continuous corner radius for transport and earbud micro-pills (`7pt`).
-    public static let pillCornerRadius: CGFloat = 7
-    /// Specular inner hairline stroke width (`0.5pt`).
-    public static let hairlineWidth: CGFloat = 0.5
+    /// Crisp outer padding calibrated for high-density Control Center modules (`12pt`).
+    public static let modulePadding: CGFloat = 12
+    /// Continuous squircle radius for primary Liquid Glass cards (`13pt`).
+    public static let cardCornerRadius: CGFloat = 13
+    /// Continuous squircle radius for nested recessed telemetry wells and filter rails (`10pt`).
+    public static let recessedCornerRadius: CGFloat = 10
+    /// Continuous corner radius for transport and earbud micro-pills (`6.5pt`).
+    public static let pillCornerRadius: CGFloat = 6.5
+    /// Prismatic inner hairline stroke width (`0.55pt`).
+    public static let hairlineWidth: CGFloat = 0.55
     /// Maximum number of peripherals that can be pinned beside the macOS menu bar icon.
     public static let maxPinnedMenuBarDevices: Int = 2
     /// Localized status label shown for connected 2.4GHz receivers awaiting first peripheral wake.
@@ -85,15 +87,15 @@ public enum AppleDesignTokens: Sendable {
         )
     }
 
-    // MARK: - Control Center Material & Specular Border Tokens
+    // MARK: - Liquid Glass Optical Refraction, Specular Rim & Liquid Fill Tokens
 
-    /// Computes the subtle color-scheme-calibrated glass tint layered atop `.ultraThinMaterial`.
+    /// Computes the base translucent tint wash layered atop `.ultraThinMaterial` / `.thinMaterial`.
     ///
     /// - Parameters:
     ///   - colorScheme: Current macOS Light or Dark appearance.
     ///   - isHighlighted: Whether hover or selection elevation is active.
-    ///   - isRecessed: Whether the surface is a nested tray inside a primary module.
-    /// - Returns: Translucent wash `Color` preserving Apple Control Center vibrancy.
+    ///   - isRecessed: Whether the surface is a nested recessed tray inside a primary module.
+    /// - Returns: Translucent base `Color` preserving Apple Control Center vibrancy.
     public static func glassOverlayTint(
         for colorScheme: ColorScheme,
         isHighlighted: Bool,
@@ -102,48 +104,149 @@ public enum AppleDesignTokens: Sendable {
         switch colorScheme {
         case .dark:
             if isRecessed {
-                return Color.black.opacity(isHighlighted ? 0.16 : 0.22)
+                return Color.black.opacity(isHighlighted ? 0.20 : 0.27)
             }
-            return Color.white.opacity(isHighlighted ? 0.09 : 0.04)
+            return Color.white.opacity(isHighlighted ? 0.085 : 0.038)
         case .light:
             if isRecessed {
-                return Color.black.opacity(isHighlighted ? 0.045 : 0.03)
+                return Color.black.opacity(isHighlighted ? 0.052 : 0.036)
             }
-            return Color.white.opacity(isHighlighted ? 0.56 : 0.36)
+            return Color.white.opacity(isHighlighted ? 0.64 : 0.44)
         @unknown default:
             return Color.primary.opacity(isHighlighted ? 0.07 : 0.03)
         }
     }
 
-    /// Computes the top-lit `0.5pt` specular inner rim gradient mimicking macOS Control Center cards.
+    /// Computes the diagonal top-leading to bottom-trailing Liquid Glass refraction sheen layered
+    /// over translucent card surfaces.
+    ///
+    /// - Parameters:
+    ///   - colorScheme: Current macOS Light or Dark appearance.
+    ///   - isHighlighted: Whether hover or active expansion is present.
+    ///   - isRecessed: Whether the surface is a recessed inner tray.
+    /// - Returns: Subtle diagonal `LinearGradient` creating weightless optical depth.
+    public static func liquidGlassSheenGradient(
+        for colorScheme: ColorScheme,
+        isHighlighted: Bool,
+        isRecessed: Bool = false
+    ) -> LinearGradient {
+        if isRecessed {
+            let top = colorScheme == .dark
+                ? Color.black.opacity(0.14)
+                : Color.black.opacity(0.025)
+            let bottom = colorScheme == .dark
+                ? Color.white.opacity(0.02)
+                : Color.white.opacity(0.18)
+            return LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+
+        switch colorScheme {
+        case .dark:
+            let topLeading = Color.white.opacity(isHighlighted ? 0.115 : 0.065)
+            let mid = Color.white.opacity(isHighlighted ? 0.03 : 0.012)
+            let bottomTrailing = Color.black.opacity(isHighlighted ? 0.05 : 0.10)
+            return LinearGradient(
+                colors: [topLeading, mid, bottomTrailing],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .light:
+            let topLeading = Color.white.opacity(isHighlighted ? 0.68 : 0.50)
+            let mid = Color.white.opacity(isHighlighted ? 0.24 : 0.14)
+            let bottomTrailing = Color.black.opacity(0.02)
+            return LinearGradient(
+                colors: [topLeading, mid, bottomTrailing],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        @unknown default:
+            return LinearGradient(colors: [.clear, .clear], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+
+    /// Computes the prismatic top-leading specular inner rim gradient for Liquid Glass surfaces.
     ///
     /// - Parameters:
     ///   - colorScheme: Current macOS Light or Dark appearance.
     ///   - isHighlighted: Whether hover or active selection highlight is present.
     ///   - isHighContrast: Whether macOS `Increase Contrast` accessibility is enabled.
-    /// - Returns: Vertical `LinearGradient` suitable for `.strokeBorder(...)`.
+    ///   - accentTint: Optional semantic accent blended subtly into highlighted rims.
+    /// - Returns: Diagonal `LinearGradient` suitable for `.strokeBorder(...)`.
+    public static func liquidGlassRimGradient(
+        for colorScheme: ColorScheme,
+        isHighlighted: Bool,
+        isHighContrast: Bool,
+        accentTint: Color? = nil
+    ) -> LinearGradient {
+        if isHighContrast {
+            let stroke = (accentTint ?? Color.primary).opacity(isHighlighted ? 0.52 : 0.34)
+            return LinearGradient(colors: [stroke, stroke], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        switch colorScheme {
+        case .dark:
+            let topLead = isHighlighted
+                ? (accentTint?.opacity(0.45) ?? Color.white.opacity(0.32))
+                : Color.white.opacity(0.20)
+            let mid = Color.white.opacity(isHighlighted ? 0.13 : 0.075)
+            let bottomTrail = Color.white.opacity(isHighlighted ? 0.09 : 0.04)
+            return LinearGradient(
+                colors: [topLead, mid, bottomTrail],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .light:
+            let topLead = isHighlighted
+                ? (accentTint?.opacity(0.42) ?? Color.white.opacity(0.92))
+                : Color.white.opacity(0.80)
+            let mid = Color.primary.opacity(isHighlighted ? 0.10 : 0.06)
+            let bottomTrail = Color.black.opacity(isHighlighted ? 0.13 : 0.07)
+            return LinearGradient(
+                colors: [topLead, mid, bottomTrail],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        @unknown default:
+            let fallback = Color.primary.opacity(isHighlighted ? 0.16 : 0.09)
+            return LinearGradient(colors: [fallback, fallback], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    /// Backward-compatible wrapper forwarding to `liquidGlassRimGradient`.
+    ///
+    /// - Parameters:
+    ///   - colorScheme: Current macOS Light or Dark appearance.
+    ///   - isHighlighted: Whether hover or active selection highlight is present.
+    ///   - isHighContrast: Whether macOS `Increase Contrast` accessibility is enabled.
+    /// - Returns: Specular rim `LinearGradient`.
     public static func glassBorderGradient(
         for colorScheme: ColorScheme,
         isHighlighted: Bool,
         isHighContrast: Bool
     ) -> LinearGradient {
-        if isHighContrast {
-            let stroke = Color.primary.opacity(isHighlighted ? 0.45 : 0.32)
-            return LinearGradient(colors: [stroke, stroke], startPoint: .top, endPoint: .bottom)
-        }
-        switch colorScheme {
-        case .dark:
-            let top = Color.white.opacity(isHighlighted ? 0.28 : 0.19)
-            let bottom = Color.white.opacity(isHighlighted ? 0.11 : 0.06)
-            return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
-        case .light:
-            let top = Color.white.opacity(isHighlighted ? 0.85 : 0.72)
-            let bottom = Color.black.opacity(isHighlighted ? 0.14 : 0.08)
-            return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
-        @unknown default:
-            let fallback = Color.primary.opacity(isHighlighted ? 0.16 : 0.09)
-            return LinearGradient(colors: [fallback, fallback], startPoint: .top, endPoint: .bottom)
-        }
+        liquidGlassRimGradient(
+            for: colorScheme,
+            isHighlighted: isHighlighted,
+            isHighContrast: isHighContrast
+        )
+    }
+
+    /// Computes a luminous horizontal liquid-fill gradient for battery capsule bars.
+    ///
+    /// - Parameters:
+    ///   - baseTint: Semantic battery color from `batteryTint(...)`.
+    ///   - colorScheme: Active macOS Light or Dark appearance.
+    /// - Returns: Horizontal `LinearGradient` with subtle leading depth and trailing glow.
+    public static func liquidBatteryGradient(
+        for baseTint: Color,
+        colorScheme: ColorScheme
+    ) -> LinearGradient {
+        let leading = baseTint.opacity(colorScheme == .dark ? 0.84 : 0.88)
+        let trailing = baseTint
+        return LinearGradient(
+            colors: [leading, trailing],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
     }
 
     /// Computes circular ring background track opacity calibrated for Light, Dark, and High Contrast.
@@ -157,9 +260,9 @@ public enum AppleDesignTokens: Sendable {
         isHighContrast: Bool
     ) -> Double {
         if isHighContrast {
-            return 0.24
+            return 0.25
         }
-        return colorScheme == .dark ? 0.15 : 0.10
+        return colorScheme == .dark ? 0.14 : 0.095
     }
 
     // MARK: - Semantic Battery Color Mapping
@@ -212,7 +315,74 @@ public enum AppleDesignTokens: Sendable {
         }
     }
 
-    // MARK: - SF Symbols 6 Glyph & Localized Label Mapping
+    // MARK: - Apple Ecosystem Classification & SF Symbols 6 Mapping
+
+    /// Evaluates whether `device` belongs to the first-party Apple hardware ecosystem (including
+    /// Mac, iPhone, iPad, Apple Watch, AirPods, Beats, Magic Mouse/Keyboard/Trackpad, Apple Pencil,
+    /// and HomePod).
+    ///
+    /// - Parameter device: Normalized device snapshot to inspect.
+    /// - Returns: `true` for Apple first-party devices and Continuity/iDevice telemetry sources.
+    public static func isAppleEcosystemDevice(_ device: UnifiedDeviceSnapshot) -> Bool {
+        switch device.category {
+        case .mac, .phone, .tablet, .watch:
+            return true
+        default:
+            break
+        }
+
+        if device.sourceDriver == "macos::ContinuityBLE"
+            || device.sourceDriver.hasPrefix("idevice::")
+        {
+            return true
+        }
+
+        let normalized = device.displayName
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .lowercased()
+        let appleTokens = [
+            "airpods",
+            "beats",
+            "powerbeats",
+            "magic mouse",
+            "magic keyboard",
+            "magic trackpad",
+            "妙控",
+            "apple pencil",
+            "homepod",
+        ]
+        return appleTokens.contains { normalized.contains($0) }
+    }
+
+    /// Maps a specific `UnifiedDeviceSnapshot` to its most accurate SF Symbols 6 hierarchical glyph,
+    /// refining generic `.mac` or `.other` categories for `Mac mini`, `Mac Studio`, `iMac`, and
+    /// `Apple Pencil` while falling back to `symbolName(for: device.category)`.
+    ///
+    /// - Parameter device: Normalized hardware snapshot.
+    /// - Returns: SF Symbol identifier available on macOS 14.0+.
+    public static func symbolName(for device: UnifiedDeviceSnapshot) -> String {
+        let normalized = device.displayName
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .lowercased()
+        if normalized.contains("pencil") || normalized.contains("stylus") || normalized.contains("手写笔") {
+            return "pencil.and.outline"
+        }
+        if device.category == .mac {
+            if normalized.contains("mac mini") {
+                return "macmini.fill"
+            }
+            if normalized.contains("mac studio") {
+                return "macstudio.fill"
+            }
+            if normalized.contains("imac") {
+                return "desktopcomputer"
+            }
+            if normalized.contains("mac pro") {
+                return "macpro.gen3.fill"
+            }
+        }
+        return symbolName(for: device.category)
+    }
 
     /// Maps a `DeviceCategory` to its canonical SF Symbols 6 hierarchical symbol name.
     ///
@@ -245,6 +415,41 @@ public enum AppleDesignTokens: Sendable {
         case .other:
             return "dot.radiowaves.left.and.right"
         }
+    }
+
+    /// Builds a compact single-line label for narrow ring cells (`systemSmall` 2×2 / 4-ring docks)
+    /// by trimming verbose receiver suffixes (`"2.4G Receiver"`, `"Wireless"`) before truncating.
+    ///
+    /// - Parameter rawName: Resolved user alias or hardware display name.
+    /// - Returns: Concise human-readable device title.
+    public static func compactRingLabel(for rawName: String) -> String {
+        var cleaned = rawName
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let removableSuffixes = [
+            " 2.4GHz Wireless Receiver",
+            " 2.4G Wireless Receiver",
+            " 2.4GHz Receiver",
+            " 2.4G Receiver",
+            " Wireless Receiver",
+            " USB Receiver",
+            " Receiver",
+            " 无线接收器",
+            " 接收器",
+        ]
+        for suffix in removableSuffixes {
+            if cleaned.lowercased().hasSuffix(suffix.lowercased()),
+               cleaned.count > suffix.count + 2
+            {
+                cleaned = String(cleaned.dropLast(suffix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        if cleaned.lowercased().hasPrefix("compx "), cleaned.count > 8 {
+            cleaned = String(cleaned.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned.isEmpty ? rawName : cleaned
     }
 
     /// Maps a `DeviceCategory` to a concise localized display label.
@@ -493,9 +698,9 @@ public enum AppleDesignTokens: Sendable {
 
     // MARK: - Showcase Sample Dataset (Design Preview & Xcode Canvas)
 
-    /// Realistic 7-device showcase dataset modeling a full macOS desktop + Apple ecosystem setup
-    /// (`Compx VGN 2.4G Mouse`, `AirPods Pro`, `iPhone`, `Apple Watch`, `2.4G Keyboard`,
-    /// `Magic Trackpad`, and `DualSense Controller`).
+    /// Realistic 8-device showcase dataset modeling a full macOS desktop + Apple ecosystem setup
+    /// (`Compx VGN 2.4G Mouse`, `AirPods Pro`, `iPhone`, `Apple Watch`, `MacBook Pro`,
+    /// `2.4G Keyboard`, `Magic Trackpad`, and `DualSense Controller`).
     ///
     /// - Parameters:
     ///   - nowUnix: Reference Unix timestamp in seconds.

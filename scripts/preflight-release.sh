@@ -140,7 +140,12 @@ ruby -e '
 
 "${ROOT_DIR}/scripts/release.sh" --check-config --self-test || fail "release.sh --check-config --self-test failed"
 "${ROOT_DIR}/scripts/update-cask.sh" --self-test || fail "update-cask.sh --self-test failed"
-pass "Homebrew Cask, workflows, signing doc & script self-tests passed"
+grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" "${ROOT_DIR}/scripts/install-local.sh" || fail "install-local.sh missing unsigned widget read-only home-relative-path exception"
+grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" "${ROOT_DIR}/scripts/release.sh" || fail "release.sh missing unsigned widget read-only home-relative-path exception"
+if grep -Fq "com.apple.security.application-groups" "${ROOT_DIR}/scripts/install-local.sh"; then
+  fail "install-local.sh must never embed restricted com.apple.security.application-groups"
+fi
+pass "Homebrew Cask, workflows, signing doc, unsigned widget sandbox bridge & script self-tests passed"
 
 if [[ "${QUICK}" -eq 1 ]]; then
   echo "=== Preflight (quick) PASSED ==="

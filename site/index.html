@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniBattery — macOS 原生全生态与 2.4GHz 外设电量监控中心</title>
+  <meta name="description" content="面向 macOS 14+ 的 Liquid Glass 原生全生态电量中心：零 TCC 输入监控弹窗直读 37+ 厂商 2.4GHz 接收器、Apple 全家桶与蓝牙外设，零外网遥测符号。" />
+  <link rel="icon" type="image/png" href="assets/app-icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="orb orb-emerald"></div>
+    <div class="orb orb-cyan"></div>
+    <div class="orb orb-indigo"></div>
+  </div>
+
+  <!-- Floating Liquid Glass Navigation Bar -->
+  <header class="top-nav-wrap">
+    <nav class="top-nav glass-pill" aria-label="Primary">
+      <a href="#top" class="brand-link">
+        <img src="assets/app-icon.png" alt="OmniBattery App Icon" class="brand-icon" width="28" height="28" />
+        <span class="brand-name">OmniBattery</span>
+        <span class="version-tag">v0.1.2</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#simulator" data-i18n="nav.simulator">交互预览</a>
+        <a href="#widgets" data-i18n="nav.widgets">桌面小组件</a>
+        <a href="#drivers" data-i18n="nav.drivers">支持设备</a>
+        <a href="#architecture" data-i18n="nav.architecture">隐私架构</a>
+      </div>
+
+      <div class="nav-actions">
+        <button type="button" id="langToggle" class="chip-btn" aria-label="Switch Language">EN</button>
+        <button type="button" id="themeToggle" class="chip-btn" aria-label="Toggle Light or Dark Appearance">☀︎</button>
+        <a href="https://github.com/JingYao152/OmniBattery/releases" target="_blank" rel="noopener noreferrer" class="primary-pill-btn" data-i18n="nav.download">下载 .DMG</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top" class="page-shell">
+    <!-- Hero + Interactive Live Liquid Glass Popover Simulator -->
+    <section id="simulator" class="hero-grid">
+      <div class="hero-copy">
+        <div class="eyebrow-row">
+          <span class="status-badge">
+            <span class="pulse-dot"></span>
+            <span data-i18n="hero.badge">macOS 14 Sonoma+ · Apple Silicon &amp; Intel Universal</span>
+          </span>
+        </div>
+
+        <h1 class="hero-title">
+          <span data-i18n="hero.titleLead">全生态与 2.4GHz 外设电量，</span><br />
+          <span class="gradient-accent" data-i18n="hero.titleAccent">一屏通透尽览。</span>
+        </h1>
+
+        <p class="hero-lead" data-i18n="hero.subtitle">
+          采用原生 Apple Liquid Glass 光学设计语言，统一收纳 MacBook、iPhone、iPad、Apple Watch、AirPods、双模蓝牙键鼠与 40+ 品牌 2.4GHz 无线接收器。零输入监控 TCC 弹窗，主二进制零外网遥测符号。
+        </p>
+
+        <!-- Homebrew Cask Install Card -->
+        <div class="install-card glass-surface">
+          <div class="install-header">
+            <span class="terminal-label" data-i18n="hero.brewTitle">Homebrew Cask 一键安装</span>
+            <button type="button" id="copyBrewBtn" class="copy-btn" data-i18n="hero.copyBtn">复制命令</button>
+          </div>
+          <pre class="brew-code"><code id="brewCommand">brew tap JingYao152/tap &amp;&amp; brew trust --tap JingYao152/tap
+brew install --cask JingYao152/tap/omnibattery</code></pre>
+        </div>
+
+        <div class="cta-row">
+          <a href="https://github.com/JingYao152/OmniBattery/releases" target="_blank" rel="noopener noreferrer" class="cta-primary" data-i18n="hero.ctaReleases">
+            前往 GitHub Releases 下载
+          </a>
+          <a href="https://github.com/JingYao152/OmniBattery" target="_blank" rel="noopener noreferrer" class="cta-secondary" data-i18n="hero.ctaSource">
+            浏览 Rust + Swift 6 源码
+          </a>
+        </div>
+
+        <div class="metrics-strip">
+          <div class="metric-item">
+            <span class="metric-num">37+</span>
+            <span class="metric-caption" data-i18n="metrics.drivers">2.4GHz 厂商 HID 驱动家族</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-num">0</span>
+            <span class="metric-caption" data-i18n="metrics.tcc">输入监控弹窗 &amp; 外网符号</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-num">~24 MB</span>
+            <span class="metric-caption" data-i18n="metrics.ram">纯原生 SwiftUI 常驻内存</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Interactive Menu Bar & Liquid Glass Popover Stage -->
+      <div class="simulator-stage">
+        <div class="sim-mode-toolbar">
+          <span class="sim-hint" data-i18n="sim.tryHint">点击设备卡片或圆环展开 72h 放电曲线 · 点击图钉同步状态栏：</span>
+          <div class="sim-density-switch" role="group" aria-label="Simulator Device Count">
+            <button type="button" class="density-btn active" data-density="full" data-i18n="sim.mode8">8 台全生态舱</button>
+            <button type="button" class="density-btn" data-density="compact" data-i18n="sim.mode3">3 台极简直列</button>
+          </div>
+        </div>
+
+        <!-- Simulated macOS Menu Bar Strip -->
+        <div class="macos-menubar glass-pill">
+          <div class="menubar-left">
+            <span class="apple-glyph"></span>
+            <span class="menubar-app">OmniBattery</span>
+          </div>
+          <div class="menubar-right">
+            <div id="simMenubarPinned" class="menubar-status-pill" title="OmniBattery MenuBarExtra"></div>
+            <span class="menubar-clock">09:41</span>
+          </div>
+        </div>
+
+        <!-- Simulated 340pt Liquid Glass MenuBarPopoverView -->
+        <div class="popover-frame glass-popover" role="region" aria-label="Interactive OmniBattery Popover Preview">
+          <div class="popover-header">
+            <div>
+              <div class="popover-title-row">
+                <span class="popover-title" data-i18n="popover.title">设备电量</span>
+                <span id="simHeaderAlertPill" class="micro-pill pill-orange"></span>
+                <span id="simHeaderPinPill" class="micro-pill pill-accent"></span>
+              </div>
+              <div id="simSubtitle" class="popover-subtitle">Mac mini M4 · 8 台外设</div>
+            </div>
+            <button type="button" id="simRefreshBtn" class="icon-circle-btn" title="Refresh All Channels (⌘R)" aria-label="Refresh">
+              ↻
+            </button>
+          </div>
+
+          <!-- Unified Liquid Glass Spotlight & Segmented Filter Deck (auto-hidden in 3-device mode) -->
+          <div id="simOverviewDeck" class="overview-deck glass-card">
+            <div id="simSpotlightRings" class="spotlight-rings-grid"></div>
+            <div class="deck-divider"></div>
+            <div id="simFilterRail" class="segmented-filter-rail" role="tablist"></div>
+          </div>
+
+          <!-- High-Density Device Cards -->
+          <div id="simCardsList" class="device-cards-list"></div>
+
+          <div class="popover-footer">
+            <span data-i18n="popover.settings">⚙ 设置…</span>
+            <span class="footer-hint" data-i18n="popover.hint">点击卡片展开液态电量抽屉</span>
+            <span data-i18n="popover.quit">退出</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Size Liquid Glass WidgetKit & Modern Sidebar Settings Section -->
+    <section id="widgets" class="section-block">
+      <div class="section-header">
+        <span class="section-tag" data-i18n="widgets.tag">WidgetKit &amp; Sidebar Settings</span>
+        <h2 data-i18n="widgets.title">三尺寸桌面小组件与现代侧边栏设置，全面对齐 Liquid Glass。</h2>
+        <p data-i18n="widgets.desc">
+          主面板、偏好设置侧边栏与 Small / Medium / Large 桌面小组件共用同一套语义令牌与只读 72h 环形放电历史，支持单设备聚光灯、中号 2×2 四卡 Bento 网格与 macOS 壁纸失焦 Vibrant 融合模式。
+        </p>
+      </div>
+
+      <div class="widgets-showcase-grid">
+        <!-- Small Widget Preview -->
+        <article class="widget-preview-card glass-surface">
+          <div class="widget-card-meta">
+            <span class="size-pill">systemSmall</span>
+            <span class="meta-note" data-i18n="widgets.smallMeta">单设备聚光灯 &amp; 带短名 2×2 圆环矩阵</span>
+          </div>
+          <div class="mock-widget-small glass-inner-card">
+            <div class="small-ring-grid" id="widgetSmallGrid"></div>
+          </div>
+        </article>
+
+        <!-- Medium 2x2 Bento Widget Preview -->
+        <article class="widget-preview-card glass-surface">
+          <div class="widget-card-meta">
+            <span class="size-pill">systemMedium</span>
+            <span class="meta-note" data-i18n="widgets.mediumMeta">2×2 双列四设备 Bento 网格（≤138pt 零裁切）</span>
+          </div>
+          <div class="mock-widget-medium glass-inner-card">
+            <div class="mock-widget-header">
+              <span data-i18n="widgets.headerTitle">全生态电量</span>
+              <span class="host-muted">Mac mini M4</span>
+            </div>
+            <div class="medium-bento-grid" id="widgetMediumBento"></div>
+          </div>
+        </article>
+
+        <!-- Sidebar Settings & Inline 2.4GHz Scanner Highlight -->
+        <article class="widget-preview-card glass-surface span-wide">
+          <div class="widget-card-meta">
+            <span class="size-pill" data-i18n="settings.pill">Sidebar Preferences &amp; 2.4G Scanner</span>
+            <span class="meta-note" data-i18n="settings.meta">现代毛玻璃侧边栏 + 状态栏实时预览 + 30 秒未知 2.4GHz 差分扫描器</span>
+          </div>
+          <div class="mock-settings-window glass-inner-card">
+            <aside class="mock-settings-sidebar">
+              <div class="mock-sb-item"><span class="sb-dot blue">⚙</span><span data-i18n="settings.nav1">通用与外观</span></div>
+              <div class="mock-sb-item"><span class="sb-dot indigo">▣</span><span data-i18n="settings.nav2">菜单栏与通知</span></div>
+              <div class="mock-sb-item active"><span class="sb-dot green">((•))</span><span data-i18n="settings.nav3">采集与 2.4G</span></div>
+              <div class="mock-sb-item"><span class="sb-dot teal">✓</span><span data-i18n="settings.nav4">隐私与合规</span></div>
+            </aside>
+            <div class="mock-settings-detail">
+              <div class="scanner-mock-row">
+                <div>
+                  <strong data-i18n="settings.scanTitle">附近未识别 2.4G 接收器（0xFF00–0xFFFF）</strong>
+                  <p data-i18n="settings.scanSub">30 秒开关机差分捕获特征字节，原始十六进制报文默认折叠，一键持久化绑定至 custom-profiles.v1.json。</p>
+                </div>
+                <span class="scan-status-chip" data-i18n="settings.zeroTcc">零 Input Monitoring 权限</span>
+              </div>
+              <div class="hex-ribbon" aria-label="Sample Vendor HID Frame">
+                <span class="hex-byte">06</span>
+                <span class="hex-byte">01</span>
+                <span class="hex-byte">A0</span>
+                <span class="hex-byte">00</span>
+                <span class="hex-byte target" title="Offset #4 -> 0x5F (95%)">5F → 95%</span>
+                <span class="hex-byte">10</span>
+                <span class="hex-byte">69</span>
+                <span class="hex-byte">2B</span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Searchable 37+ Driver Ecosystem Matrix -->
+    <section id="drivers" class="section-block">
+      <div class="section-header split-header">
+        <div>
+          <span class="section-tag" data-i18n="drivers.tag">Hardware Compatibility</span>
+          <h2 data-i18n="drivers.title">覆盖 Apple 全生态、双模蓝牙与 37+ 套 2.4GHz 厂商协议。</h2>
+        </div>
+        <div class="search-box-wrap">
+          <input
+            type="search"
+            id="driverSearchInput"
+            class="glass-search-input"
+            placeholder="搜索品牌或协议（如 VGN, Logitech, Razer, AULA, AirPods）…"
+            aria-label="Search supported brands and protocols"
+          />
+        </div>
+      </div>
+
+      <div id="driverGrid" class="driver-matrix-grid"></div>
+    </section>
+
+    <!-- Privacy & Architecture Guardrails -->
+    <section id="architecture" class="section-block">
+      <div class="section-header">
+        <span class="section-tag" data-i18n="arch.tag">Zero-Compromise Engineering</span>
+        <h2 data-i18n="arch.title">三条通过编译门禁锁死的隐私与系统红线。</h2>
+      </div>
+
+      <div class="pillars-grid">
+        <article class="pillar-card glass-surface">
+          <div class="pillar-icon emerald">0xFF00+</div>
+          <h3 data-i18n="arch.p1Title">零输入监控 TCC 弹窗</h3>
+          <p data-i18n="arch.p1Desc">
+            Rust HID 采集引擎在枚举期硬性过滤 UsagePage &gt;= 0xFF00 厂商自定义页并以共享句柄打开，永不触碰 0x0001 / 0x000C 标准键鼠输入页，杜绝键盘记录风险与官方驱动独占冲突。
+          </p>
+        </article>
+
+        <article class="pillar-card glass-surface">
+          <div class="pillar-icon cyan">NET = 0</div>
+          <h3 data-i18n="arch.p2Title">主二进制零外网符号</h3>
+          <p data-i18n="arch.p2Desc">
+            每次构建均通过 nm -u 审计 Mach-O 双架构切片，强制 URLSession / CFNetwork / nw_connection 符号计数为 0，连带 Cargo SPDX 门禁拦截一切 HTTP 客户端依赖。
+          </p>
+        </article>
+
+        <article class="pillar-card glass-surface">
+          <div class="pillar-icon indigo">arm64 + x86_64</div>
+          <h3 data-i18n="arch.p3Title">双进程沙盒与诚实缓存</h3>
+          <p data-i18n="arch.p3Desc">
+            内置有线充电伴生 PID 单卡自动折叠、浅休眠与冷启动防误报红标、Apple Watch 180 秒充电过期状态机及 14 套官方驱动争抢只读诊断。
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-brand">
+        <img src="assets/app-icon.png" alt="" width="22" height="22" class="brand-icon" />
+        <span>OmniBattery · MIT + NO CLAUDE License (MITNC-1.0)</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/JingYao152/OmniBattery" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/JingYao152/OmniBattery/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/JingYao152/homebrew-tap" target="_blank" rel="noopener noreferrer">Homebrew Tap</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="copyToast" class="copy-toast glass-pill" role="status" aria-live="polite"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

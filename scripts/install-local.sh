@@ -37,6 +37,11 @@ cat > "${UNSIGNED_WIDGET_ENT}" <<'PLIST'
 <dict>
     <key>com.apple.security.app-sandbox</key>
     <true/>
+    <key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+    <array>
+        <string>/Library/Group Containers/group.com.jingyao.omnibattery/</string>
+        <string>/Library/Application Support/OmniBattery/</string>
+    </array>
 </dict>
 </plist>
 PLIST

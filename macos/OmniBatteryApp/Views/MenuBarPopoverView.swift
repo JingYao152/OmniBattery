@@ -1,16 +1,19 @@
 import AppKit
 import SwiftUI
 
-/// Primary Apple Control-Center-style popover presenting an adaptive 4-ring quick summary Bento card,
-/// category filter capsules, interactive `AppleGlassDeviceCard` rows with in-place inline alias
-/// editing and native `.contextMenu` controls, and a collapsible hidden-device management section.
+/// Primary Apple Control-Center-style Liquid Glass popover presenting an adaptive unified spotlight
+/// & segmented filter deck (`overviewDeck`), high-density `AppleGlassDeviceCard` rows with sheet-free
+/// in-place inline alias editing, native `.contextMenu` actions, and a collapsible hidden-device tray.
 ///
-/// Remains strictly sheet-free at `340pt` Control Center width, runs on `@MainActor` as a SwiftUI
-/// `View`, and coordinates with `DevicePresentationPreferences` and `PinnedMenuBarStatusController`.
+/// Remains strictly sheet-free at `340pt` Control Center width, keeps `headerBar` trailing chrome
+/// restricted exclusively to `arrow.clockwise` (`⌘R`), runs on `@MainActor` as a SwiftUI `View`,
+/// and coordinates with `DevicePresentationPreferences` and `PinnedMenuBarStatusController`.
 struct MenuBarPopoverView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     /// Reactive hardware battery dashboard store injected from `OmniBatteryApp`.
     @Bindable var store: BatteryDashboardStore
@@ -25,10 +28,11 @@ struct MenuBarPopoverView: View {
     @State private var isOptionPeekActive = false
     @State private var keyEventMonitor: PopoverKeyboardMonitor?
     @State private var renamingDeviceID: String?
+    @State private var hoveredRingDeviceID: String?
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
 
-    /// Creates the Control Center menu bar popover view.
+    /// Creates the Liquid Glass Control Center menu bar popover view.
     ///
     /// - Parameters:
     ///   - store: Reactive battery dashboard store.
@@ -97,29 +101,42 @@ struct MenuBarPopoverView: View {
         }.count
     }
 
+    private var chargingCount: Int {
+        visibleDevices.filter {
+            $0.hasKnownReading
+                && $0.presence != .offline
+                && !$0.isStale
+                && $0.chargingState == .charging
+        }.count
+    }
+
     private var activePinnedCount: Int {
         visibleDevices.filter { preferences.isPinned($0.id) }.count
     }
 
+    private var shouldShowRings: Bool {
+        PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: visibleDevices.count)
+    }
+
+    private var shouldShowFilters: Bool {
+        PopoverDensityPlanner.shouldShowCategoryFilters(
+            visibleDeviceCount: visibleDevices.count,
+            availableFilterCount: availableFilters.count,
+            selectedFilter: selectedFilter
+        )
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 8.5) {
                 headerBar
 
                 if store.useShowcasePreview {
                     showcaseActiveBanner
                 }
 
-                if PopoverDensityPlanner.shouldShowFeaturedRings(visibleDeviceCount: visibleDevices.count) {
-                    featuredRingsStrip
-                }
-
-                if PopoverDensityPlanner.shouldShowCategoryFilters(
-                    visibleDeviceCount: visibleDevices.count,
-                    availableFilterCount: availableFilters.count,
-                    selectedFilter: selectedFilter
-                ) {
-                    categoryFilterStrip
+                if shouldShowRings || shouldShowFilters {
+                    overviewDeck
                 }
 
                 deviceCardsSection
@@ -135,7 +152,7 @@ struct MenuBarPopoverView: View {
 
             if let toastMessage {
                 toastBanner(toastMessage)
-                    .padding(.bottom, 36)
+                    .padding(.bottom, 34)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -179,32 +196,43 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Control Center Top Header
+    // MARK: - Compact Liquid Glass Control Center Header
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
                     Text(l10n.text(zh: "设备电量", en: "Batteries"))
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
+
                     if lowBatteryCount > 0 {
                         AppleMicroPill(
-                            l10n.text(zh: "\(lowBatteryCount) 低电量", en: "\(lowBatteryCount) Low"),
+                            l10n.text(zh: "\(lowBatteryCount) 低电", en: "\(lowBatteryCount) Low"),
+                            systemImage: "exclamationmark.circle.fill",
                             tint: Color(nsColor: .systemOrange),
                             isTintedBackground: true
                         )
+                    } else if chargingCount > 0 {
+                        AppleMicroPill(
+                            l10n.text(zh: "\(chargingCount) 充电", en: "\(chargingCount) Charging"),
+                            systemImage: "bolt.fill",
+                            tint: Color(nsColor: .systemGreen),
+                            isTintedBackground: true
+                        )
                     }
+
                     if activePinnedCount > 0 {
                         AppleMicroPill(
-                            l10n.text(zh: "固定 \(activePinnedCount)", en: "Pinned \(activePinnedCount)"),
+                            l10n.text(zh: "置顶 \(activePinnedCount)", en: "Pin \(activePinnedCount)"),
                             systemImage: "pin.fill",
                             tint: Color.accentColor,
                             isTintedBackground: true
                         )
                     }
                 }
+
                 Text(subtitleText)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -227,11 +255,12 @@ struct MenuBarPopoverView: View {
         AppleGlassSurface(
             cornerRadius: AppleDesignTokens.recessedCornerRadius,
             isHighlighted: true,
-            style: .recessed
+            style: .recessed,
+            accentTint: Color.accentColor
         ) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                 Text(
                     l10n.text(
@@ -239,7 +268,7 @@ struct MenuBarPopoverView: View {
                         en: "Viewing Showcase Demo Data"
                     )
                 )
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -251,16 +280,16 @@ struct MenuBarPopoverView: View {
                 .controlSize(.mini)
                 .focusEffectDisabled()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
         }
     }
 
     private var subtitleText: String {
         if store.useShowcasePreview {
             return l10n.text(
-                zh: "Apple HIG 设计预览 · \(visibleDevices.count) 台展示设备",
-                en: "Apple HIG Preview · \(visibleDevices.count) Showcase \(visibleDevices.count == 1 ? "Device" : "Devices")"
+                zh: "Liquid Glass 预览 · \(visibleDevices.count) 台设备",
+                en: "Liquid Glass Preview · \(visibleDevices.count) \(visibleDevices.count == 1 ? "Device" : "Devices")"
             )
         }
         return l10n.text(
@@ -269,76 +298,115 @@ struct MenuBarPopoverView: View {
         )
     }
 
-    // MARK: - Iconic Apple 4-Ring Bento Strip
+    // MARK: - Unified Liquid Glass Spotlight & Segmented Filter Deck
 
-    private var featuredRingsStrip: some View {
+    private var overviewDeck: some View {
         AppleGlassSurface {
-            HStack(spacing: 0) {
-                ForEach(Array(visibleDevices.prefix(4))) { dev in
-                    let resolvedName = preferences.resolvedName(for: dev)
-                    let pinned = preferences.isPinned(dev.id)
-                    let isSelectedRing = expandedDeviceIDs.contains(dev.id)
-                    let dimmed = !dev.hasKnownReading || dev.presence == .offline || dev.isStale || dev.presence == .asleep
-                    VStack(spacing: 5) {
-                        AppleBatteryRingGauge(
-                            device: dev,
-                            diameter: 45,
-                            lineWidth: 4.4,
-                            displayNameOverride: resolvedName,
-                            language: lang
-                        )
-                        HStack(spacing: 2) {
-                            if pinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 7.5, weight: .semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
-                                .foregroundStyle(dimmed ? .secondary : .primary)
-                        }
-                        Text(resolvedName)
-                            .font(.system(size: 10, weight: isSelectedRing ? .semibold : .regular))
-                            .foregroundStyle(isSelectedRing ? Color.accentColor : .secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 68)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        toggleCardExpansion(for: dev.id)
-                    }
-                    .contextMenu {
-                        deviceContextMenuItems(for: dev, isHidden: false)
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                if shouldShowRings {
+                    spotlightRingsRow
+                        .padding(.top, 8)
+                        .padding(.bottom, shouldShowFilters ? 7 : 8)
+                        .padding(.horizontal, 6)
+                }
+
+                if shouldShowRings && shouldShowFilters {
+                    Rectangle()
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
+                        .frame(height: AppleDesignTokens.hairlineWidth)
+                        .padding(.horizontal, 8)
+                }
+
+                if shouldShowFilters {
+                    segmentedFilterRail
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5.5)
                 }
             }
-            .padding(.vertical, 10)
-            .padding(.horizontal, 6)
         }
     }
 
-    // MARK: - Category Filter Capsule Strip
+    private var spotlightRingsRow: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(visibleDevices.prefix(4))) { dev in
+                let resolvedName = preferences.resolvedName(for: dev)
+                let shortLabel = AppleDesignTokens.compactRingLabel(for: resolvedName)
+                let pinned = preferences.isPinned(dev.id)
+                let isSelectedRing = expandedDeviceIDs.contains(dev.id)
+                let isHoveredRing = hoveredRingDeviceID == dev.id
+                let dimmed = !dev.hasKnownReading || dev.presence == .offline || dev.isStale || dev.presence == .asleep
 
-    private var categoryFilterStrip: some View {
+                VStack(spacing: 3.5) {
+                    AppleBatteryRingGauge(
+                        device: dev,
+                        diameter: 39,
+                        lineWidth: 3.7,
+                        displayNameOverride: resolvedName,
+                        language: lang
+                    )
+
+                    HStack(spacing: 2) {
+                        if pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 7, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(dev.hasKnownReading ? "\(dev.capacityPct)%" : "—")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(dimmed ? .secondary : .primary)
+                    }
+
+                    Text(shortLabel)
+                        .font(.system(size: 9.5, weight: isSelectedRing ? .semibold : .regular))
+                        .foregroundStyle(isSelectedRing ? Color.accentColor : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 68)
+                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
+                .background {
+                    if isSelectedRing || isHoveredRing {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(
+                                isSelectedRing
+                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                                    : Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045)
+                            )
+                    }
+                }
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    hoveredRingDeviceID = hovering ? dev.id : (hoveredRingDeviceID == dev.id ? nil : hoveredRingDeviceID)
+                }
+                .onTapGesture {
+                    toggleCardExpansion(for: dev.id)
+                }
+                .contextMenu {
+                    deviceContextMenuItems(for: dev, isHidden: false)
+                }
+            }
+        }
+    }
+
+    private var segmentedFilterRail: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 ForEach(availableFilters) { category in
                     let count = visibleDevices.filter { category.matches($0) }.count
                     let isSelected = selectedFilter == category
-                    FilterCapsuleButton(
+                    SegmentedFilterPill(
+                        category: category,
                         title: category.title(for: lang),
-                        systemImage: category.symbolName,
                         count: count,
                         isSelected: isSelected
                     ) {
                         if reduceMotion {
                             selectedFilter = category
                         } else {
-                            withAnimation(.snappy(duration: 0.18)) {
+                            withAnimation(.snappy(duration: 0.16)) {
                                 selectedFilter = category
                             }
                         }
@@ -346,32 +414,31 @@ struct MenuBarPopoverView: View {
                 }
             }
             .padding(.horizontal, 1)
-            .padding(.vertical, 1)
         }
     }
 
-    // MARK: - Device Detail Rows / Empty States
+    // MARK: - Compact Device Cards List & Empty States
 
     @ViewBuilder
     private var deviceCardsSection: some View {
         if allDevices.isEmpty {
             AppleGlassSurface {
-                VStack(spacing: 8) {
+                VStack(spacing: 7) {
                     Image(systemName: "battery.100percent.bolt")
-                        .font(.system(size: 26, weight: .light))
+                        .font(.system(size: 24, weight: .light))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                     Text(l10n.text(zh: "暂未检测到活动电量快照", en: "No Active Battery Readings"))
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                     Text(
                         l10n.text(
-                            zh: "移动 2.4G 鼠标唤醒接收器，或点击下方按钮预览多设备演示布局。",
-                            en: "Move your 2.4G mouse to wake its receiver, or preview the multi-device demo layout below."
+                            zh: "移动 2.4G 鼠标唤醒接收器，或点击下方预览多设备布局。",
+                            en: "Move your 2.4G mouse to wake its receiver, or preview the demo layout below."
                         )
                     )
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                     Button(l10n.text(zh: "预览多设备演示布局", en: "Preview Demo Layout")) {
                         store.useShowcasePreview = true
                     }
@@ -380,14 +447,14 @@ struct MenuBarPopoverView: View {
                     .focusEffectDisabled()
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
-                .padding(.horizontal, 14)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 12)
             }
         } else if visibleDevices.isEmpty {
             AppleGlassSurface {
-                VStack(spacing: 8) {
+                VStack(spacing: 7) {
                     Image(systemName: "eye.slash")
-                        .font(.system(size: 22, weight: .light))
+                        .font(.system(size: 20, weight: .light))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                     Text(
@@ -396,7 +463,7 @@ struct MenuBarPopoverView: View {
                             en: "All \(hiddenDevices.count) Devices Hidden"
                         )
                     )
-                        .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     Button(l10n.text(zh: "恢复显示全部设备", en: "Show All Devices")) {
                         if let activeID = renamingDeviceID, preferences.isHidden(activeID) {
                             exitInlineRename()
@@ -409,31 +476,31 @@ struct MenuBarPopoverView: View {
                     .focusEffectDisabled()
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
-                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+                .padding(.horizontal, 12)
             }
         } else if filteredVisibleDevices.isEmpty {
             AppleGlassSurface(style: .recessed) {
-                HStack(spacing: 10) {
+                HStack(spacing: 9) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 16))
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1.5) {
                         Text(
                             l10n.text(
-                                zh: "「\(selectedFilter.title(for: lang))」分类暂无匹配设备",
+                                zh: "「\(selectedFilter.title(for: lang))」暂无匹配设备",
                                 en: "No Devices in “\(selectedFilter.title(for: lang))”"
                             )
                         )
-                            .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         Text(
                             l10n.text(
-                                zh: "切换其他筛选胶囊或查看全部设备。",
+                                zh: "切换筛选分类或查看全部设备。",
                                 en: "Choose another filter or view all devices."
                             )
                         )
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button(l10n.text(zh: "全部", en: "All")) {
@@ -443,11 +510,11 @@ struct MenuBarPopoverView: View {
                     .controlSize(.mini)
                     .focusEffectDisabled()
                 }
-                .padding(11)
+                .padding(10)
             }
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 7) {
+                VStack(spacing: 5.5) {
                     ForEach(filteredVisibleDevices) { dev in
                         AppleGlassDeviceCard(
                             device: dev,
@@ -475,38 +542,38 @@ struct MenuBarPopoverView: View {
                     }
                 }
             }
-            .frame(maxHeight: hiddenDevices.isEmpty ? 320 : 260)
+            .frame(maxHeight: hiddenDevices.isEmpty ? 336 : 276)
         }
     }
 
-    // MARK: - Hidden Devices Collapsible Disclosure Section
+    // MARK: - Hidden Devices Collapsible Recessed Tray
 
     private var hiddenDevicesSection: some View {
         AppleGlassSurface(
             cornerRadius: AppleDesignTokens.recessedCornerRadius,
             style: .recessed
         ) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button {
                         if reduceMotion {
                             isHiddenSectionExpanded.toggle()
                         } else {
-                            withAnimation(.snappy(duration: 0.2)) {
+                            withAnimation(.snappy(duration: 0.18)) {
                                 isHiddenSectionExpanded.toggle()
                             }
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .rotationEffect(.degrees(isHiddenSectionExpanded ? 90 : 0))
                                 .foregroundStyle(.secondary)
                             Image(systemName: "eye.slash")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
                             Text(l10n.text(zh: "已隐藏设备", en: "Hidden Devices"))
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
                             AppleMicroPill("\(hiddenDevices.count)")
                             Spacer()
@@ -531,50 +598,50 @@ struct MenuBarPopoverView: View {
                 }
 
                 if isHiddenSectionExpanded {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 5) {
                         ForEach(hiddenDevices) { dev in
-                            HStack(spacing: 6) {
-                                AppleGlassDeviceCard(
-                                    device: dev,
-                                    displayNameOverride: preferences.resolvedName(for: dev),
-                                    isPinned: false,
-                                    isHiddenDevice: true,
-                                    isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
-                                    macDiagnostics: macDiagnosticsSummary(for: dev),
-                                    historySamples: store.historySamples(for: dev),
-                                    dischargeEstimate: store.dischargeEstimate(for: dev),
-                                    onToggleExpand: {
-                                        toggleCardExpansion(for: dev.id)
-                                    },
-                                    actions: cardActions(for: dev, isHidden: true),
-                                    isRenaming: renamingDeviceID == dev.id,
-                                    currentAlias: preferences.customAlias(for: dev.id),
-                                    onCommitRename: { newAlias in
-                                        commitInlineRename(newAlias, for: dev)
-                                    },
-                                    onCancelRename: {
-                                        exitInlineRename()
-                                    },
-                                    language: lang
-                                )
-                            }
+                            AppleGlassDeviceCard(
+                                device: dev,
+                                displayNameOverride: preferences.resolvedName(for: dev),
+                                isPinned: false,
+                                isHiddenDevice: true,
+                                isExpanded: expandedDeviceIDs.contains(dev.id) || isOptionPeekActive,
+                                macDiagnostics: macDiagnosticsSummary(for: dev),
+                                historySamples: store.historySamples(for: dev),
+                                dischargeEstimate: store.dischargeEstimate(for: dev),
+                                onToggleExpand: {
+                                    toggleCardExpansion(for: dev.id)
+                                },
+                                actions: cardActions(for: dev, isHidden: true),
+                                isRenaming: renamingDeviceID == dev.id,
+                                currentAlias: preferences.customAlias(for: dev.id),
+                                onCommitRename: { newAlias in
+                                    commitInlineRename(newAlias, for: dev)
+                                },
+                                onCancelRename: {
+                                    exitInlineRename()
+                                },
+                                language: lang
+                            )
                         }
                     }
                     .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
         }
     }
 
-    // MARK: - Translucent Action Footer
+    // MARK: - Minimal Translucent Footer
 
     private var footerBar: some View {
         HStack {
-            SettingsLink {
-                Label(l10n.text(zh: "偏好设置…", en: "Settings…"), systemImage: "gearshape")
-                    .font(.system(size: 11.5))
+            Button {
+                openPreferencesWindow()
+            } label: {
+                Label(l10n.text(zh: "设置…", en: "Settings…"), systemImage: "gearshape")
+                    .font(.system(size: 11))
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
@@ -586,12 +653,12 @@ struct MenuBarPopoverView: View {
 
             Text(
                 renamingDeviceID != nil
-                    ? l10n.text(zh: "回车保存别名 · Esc 取消编辑", en: "Return to Save · Esc to Cancel")
+                    ? l10n.text(zh: "⏎ 保存别名 · Esc 取消", en: "⏎ Save · Esc Cancel")
                     : (isOptionPeekActive
-                        ? l10n.text(zh: "⌥ 硬件遥测透视中", en: "⌥ Hardware Telemetry Active")
-                        : l10n.text(zh: "点击卡片或按住 ⌥ 查看详情", en: "Click card or hold ⌥ for details"))
+                        ? l10n.text(zh: "⌥ 硬件遥测透视中", en: "⌥ Telemetry Active")
+                        : l10n.text(zh: "点击或按住 ⌥ 查看详情", en: "Click or hold ⌥ for details"))
             )
-            .font(.system(size: 10, weight: (isOptionPeekActive || renamingDeviceID != nil) ? .medium : .regular))
+            .font(.system(size: 9.5, weight: (isOptionPeekActive || renamingDeviceID != nil) ? .medium : .regular))
             .foregroundStyle((isOptionPeekActive || renamingDeviceID != nil) ? Color.accentColor : .secondary.opacity(0.75))
             .lineLimit(1)
 
@@ -601,7 +668,7 @@ struct MenuBarPopoverView: View {
                 NSApplication.shared.terminate(nil)
             } label: {
                 Text(l10n.text(zh: "退出", en: "Quit"))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
@@ -609,7 +676,7 @@ struct MenuBarPopoverView: View {
             .keyboardShortcut("q", modifiers: .command)
             .help(l10n.text(zh: "退出 OmniBattery (⌘Q)", en: "Quit OmniBattery (⌘Q)"))
         }
-        .padding(.top, 2)
+        .padding(.top, 1)
     }
 
     // MARK: - Progressive Disclosure & Keyboard Helpers
@@ -625,7 +692,7 @@ struct MenuBarPopoverView: View {
         if reduceMotion {
             mutate()
         } else {
-            withAnimation(.snappy(duration: 0.18)) {
+            withAnimation(.snappy(duration: 0.17)) {
                 mutate()
             }
         }
@@ -685,9 +752,25 @@ struct MenuBarPopoverView: View {
                     }
                 }
                 return true
+            },
+            onOpenSettings: {
+                openPreferencesWindow()
+                return true
             }
         )
         keyEventMonitor = monitor
+    }
+
+    private func openPreferencesWindow() {
+        exitInlineRename()
+        let dismissAction = dismiss
+        SettingsWindowController.shared.show(
+            rootView: SettingsView(store: store, preferences: preferences, l10n: l10n),
+            l10n: l10n,
+            dismissPopover: {
+                dismissAction()
+            }
+        )
     }
 
     private func beginInlineRename(for device: UnifiedDeviceSnapshot) {
@@ -885,31 +968,22 @@ struct MenuBarPopoverView: View {
     }
 
     private func toastBanner(_ message: String) -> some View {
-        let shape = Capsule(style: .continuous)
-        return HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color(nsColor: .systemGreen))
-            Text(message)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background {
-            if reduceTransparency {
-                shape.fill(Color(nsColor: .controlBackgroundColor))
-            } else {
-                shape.fill(.regularMaterial)
+        AppleGlassSurface(
+            cornerRadius: 16,
+            isHighlighted: true,
+            style: .elevated
+        ) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .systemGreen))
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
             }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
         }
-        .overlay {
-            shape.strokeBorder(
-                Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.12),
-                lineWidth: AppleDesignTokens.hairlineWidth
-            )
-        }
-        .shadow(color: Color.black.opacity(0.14), radius: 6, x: 0, y: 2)
     }
 
     private func syncPinnedStatusBar() {
@@ -931,24 +1005,33 @@ private final class PopoverKeyboardMonitor {
 
     func start(
         onOptionChanged: @escaping @MainActor (Bool) -> Void,
-        onEscapePressed: @escaping @MainActor () -> Bool
+        onEscapePressed: @escaping @MainActor () -> Bool,
+        onOpenSettings: @escaping @MainActor () -> Bool
     ) {
         stop()
         token = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
             let eventType = event.type
-            let optionDown = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option)
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let optionDown = modifiers.contains(.option)
+            let isPureCommand = modifiers == .command
+            let charsIgnoringMods = event.charactersIgnoringModifiers
             let keyCode = event.keyCode
             let consumed: Bool = MainActor.assumeIsolated {
                 if eventType == .flagsChanged {
                     onOptionChanged(optionDown)
                     return false
                 }
-                if eventType == .keyDown && keyCode == 53 {
+                if eventType == .keyDown {
                     if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
                        textView.hasMarkedText() {
                         return false
                     }
-                    return onEscapePressed()
+                    if isPureCommand && charsIgnoringMods == "," {
+                        return onOpenSettings()
+                    }
+                    if keyCode == 53 {
+                        return onEscapePressed()
+                    }
                 }
                 return false
             }
@@ -964,8 +1047,10 @@ private final class PopoverKeyboardMonitor {
     }
 }
 
-/// Circular macOS Control Center header action button with subtle hover pill feedback.
+/// Circular Liquid Glass header action button with subtle prismatic hover ring feedback.
 private struct HeaderIconButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
 
     let systemImage: String
@@ -978,7 +1063,7 @@ private struct HeaderIconButton: View {
     var body: some View {
         let button = Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11.5, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(isActive ? Color.accentColor : .primary)
                 .rotationEffect(.degrees(isSpinning ? 360 : 0))
@@ -991,8 +1076,17 @@ private struct HeaderIconButton: View {
                     Circle()
                         .fill(
                             isActive
-                                ? Color.accentColor.opacity(0.15)
-                                : (isHovered ? Color.primary.opacity(0.08) : .clear)
+                                ? Color.accentColor.opacity(0.16)
+                                : (isHovered
+                                    ? Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07)
+                                    : Color.primary.opacity(reduceTransparency ? 0.0 : (colorScheme == .dark ? 0.05 : 0.03)))
+                        )
+                }
+                .overlay {
+                    Circle()
+                        .strokeBorder(
+                            Color.primary.opacity(isHovered ? 0.16 : 0.07),
+                            lineWidth: AppleDesignTokens.hairlineWidth
                         )
                 }
         }
@@ -1009,59 +1103,76 @@ private struct HeaderIconButton: View {
     }
 }
 
-/// Interactive category filter capsule displayed beneath the 4-ring summary strip.
-private struct FilterCapsuleButton: View {
+/// Sleek segmented filter pill embedded inside the bottom rail of `overviewDeck`, reducing icon
+/// noise while highlighting low-battery categories with a semantic status dot.
+private struct SegmentedFilterPill: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var isHovered = false
 
+    let category: DeviceFilterCategory
     let title: String
-    let systemImage: String
     let count: Int
     let isSelected: Bool
     let action: () -> Void
 
     var body: some View {
         let shape = Capsule(style: .continuous)
+        let isLowCategory = category == .lowBattery
+        let isHighContrast = colorSchemeContrast == .increased
+
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
+                if isLowCategory {
+                    Circle()
+                        .fill(isSelected ? Color.white : Color(nsColor: .systemOrange))
+                        .frame(width: 5.5, height: 5.5)
+                } else if isSelected {
+                    Image(systemName: category.symbolName)
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                }
+
                 Text(title)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+
                 Text("\(count)")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .opacity(isSelected ? 0.9 : 0.65)
+                    .opacity(isSelected ? 0.92 : 0.62)
             }
-            .foregroundStyle(isSelected ? Color.white : .primary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
+            .foregroundStyle(
+                isSelected
+                    ? Color.white
+                    : (isLowCategory && count > 0 ? Color(nsColor: .systemOrange) : .primary.opacity(0.86))
+            )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
             .background {
                 if isSelected {
-                    shape.fill(Color.accentColor)
+                    shape.fill(
+                        isLowCategory
+                            ? Color(nsColor: .systemOrange)
+                            : Color.accentColor
+                    )
                 } else if reduceTransparency {
                     shape.fill(Color(nsColor: .controlBackgroundColor))
                 } else {
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            shape.fill(
-                                Color.primary.opacity(
-                                    isHovered
-                                        ? (colorScheme == .dark ? 0.12 : 0.08)
-                                        : (colorScheme == .dark ? 0.05 : 0.03)
-                                )
-                            )
-                        }
+                    shape.fill(
+                        Color.primary.opacity(
+                            isHovered
+                                ? (colorScheme == .dark ? 0.11 : 0.075)
+                                : (colorScheme == .dark ? 0.05 : 0.032)
+                        )
+                    )
                 }
             }
             .overlay {
                 shape.strokeBorder(
                     isSelected
-                        ? Color.white.opacity(0.22)
-                        : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                        ? Color.white.opacity(0.24)
+                        : Color.primary.opacity(isHighContrast ? 0.28 : (colorScheme == .dark ? 0.10 : 0.06)),
                     lineWidth: AppleDesignTokens.hairlineWidth
                 )
             }
@@ -1074,7 +1185,7 @@ private struct FilterCapsuleButton: View {
 
 // MARK: - Xcode Canvas Previews
 
-#Preview("MenuBar Popover — Showcase") {
+#Preview("MenuBar Popover — Liquid Glass Showcase") {
     let store = BatteryDashboardStore()
     let prefs = DevicePresentationPreferences(
         initial: DevicePresentationSnapshot(

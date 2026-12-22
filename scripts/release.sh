@@ -432,6 +432,11 @@ if [[ "${UNSIGNED}" -eq 1 ]]; then
 <dict>
     <key>com.apple.security.app-sandbox</key>
     <true/>
+    <key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+    <array>
+        <string>/Library/Group Containers/group.com.jingyao.omnibattery/</string>
+        <string>/Library/Application Support/OmniBattery/</string>
+    </array>
 </dict>
 </plist>
 PLIST

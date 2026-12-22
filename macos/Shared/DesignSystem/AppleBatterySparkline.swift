@@ -419,6 +419,12 @@ public struct AppleBatterySparkline: View {
 
                 if showTerminalDot, let lastPoint = canvasPoints.last {
                     let dotDiameter = max(4.5, effectiveLineWidth * 2.4)
+                    if !reduceTransparency && !isHighContrast {
+                        Circle()
+                            .fill(tint.opacity(colorScheme == .dark ? 0.30 : 0.22))
+                            .frame(width: dotDiameter + 5.0, height: dotDiameter + 5.0)
+                            .position(lastPoint)
+                    }
                     Circle()
                         .fill(Color(nsColor: .windowBackgroundColor))
                         .frame(width: dotDiameter + 2.0, height: dotDiameter + 2.0)
