@@ -12,7 +12,8 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
     case peripherals
     /// Split earbuds and wireless headsets.
     case audio
-    /// Apple ecosystem devices (Mac, iPhone, iPad, Apple Watch).
+    /// Apple ecosystem hosts & first-party accessories (Mac, iPhone, iPad, Apple Watch, AirPods,
+    /// Beats, Magic Mouse/Keyboard/Trackpad, Apple Pencil, and HomePod).
     case appleEcosystem
     /// Online discharging devices at or below the low-battery threshold (`<= 20%`).
     case lowBattery
@@ -84,12 +85,7 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
         case .audio:
             return device.category == .earbuds || device.category == .headset
         case .appleEcosystem:
-            switch device.category {
-            case .mac, .phone, .tablet, .watch:
-                return true
-            default:
-                return false
-            }
+            return AppleDesignTokens.isAppleEcosystemDevice(device)
         case .lowBattery:
             return device.hasKnownReading
                 && device.presence != .offline
@@ -242,7 +238,7 @@ public enum MenuBarLayoutPlanner: Sendable {
             return MenuBarResolvedItem(
                 id: dev.id,
                 displayName: preferences.displayName(for: dev),
-                symbolName: AppleDesignTokens.symbolName(for: dev.category),
+                symbolName: AppleDesignTokens.symbolName(for: dev),
                 readoutText: readout,
                 isCharging: charging,
                 isDimmed: dimmed,

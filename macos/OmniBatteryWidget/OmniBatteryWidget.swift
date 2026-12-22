@@ -5,6 +5,43 @@ import WidgetKit
 
 // MARK: - AppIntents Widget Configuration
 
+/// Configurable desktop widget layout style exposed in macOS right-click **Edit Widget**
+/// (`AppIntentConfiguration`).
+///
+/// Conforms to `Sendable` so it can be safely evaluated inside non-isolated `WidgetKit`
+/// timeline providers under Swift 6 strict concurrency.
+enum WidgetLayoutStyle: String, AppEnum, CaseIterable, Sendable {
+    /// Adaptive Apple Control Center presentation: Hero spotlight for 1 device on Small,
+    /// 2×2 four-card Bento grid on Medium (spacious rows for `<= 2` devices), and full Control
+    /// Center rows with AirPods pills & 72h sparklines on Large.
+    case adaptiveBento
+    /// Iconic Apple Batteries ring matrices: 2×2 rings with short names on Small, 1×4 horizontal
+    /// four-ring strip on Medium, and 1×4 ring hero + detail rows on Large.
+    case classicRings
+    /// Telemetry-forward layout pairing inline 72h `AppleBatterySparkline` curves and conservative
+    /// `DischargeSlopeEstimator` remaining runtime alongside every eligible device.
+    case telemetrySparklines
+
+    /// Bilingual-friendly AppIntents type title displayed in the Widget editor.
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "布局风格 / Layout Style")
+
+    /// Bilingual-friendly AppIntents display representations for each layout style.
+    static let caseDisplayRepresentations: [WidgetLayoutStyle: DisplayRepresentation] = [
+        .adaptiveBento: DisplayRepresentation(
+            title: "自适应控制中心 / Adaptive Control Center",
+            subtitle: "单设备聚光灯与 2×2 四卡 Bento 网格 · Hero spotlight & 2×2 Bento grid"
+        ),
+        .classicRings: DisplayRepresentation(
+            title: "经典圆环矩阵 / Classic Battery Rings",
+            subtitle: "2×2 与 1×4 Apple 原生电量圆环带 · Classic 2×2 & 1×4 ring strips"
+        ),
+        .telemetrySparklines: DisplayRepresentation(
+            title: "放电趋势与续航 / Sparklines & Runtime",
+            subtitle: "内联 72h 放电折线与保守剩余续航 · Inline 72h sparklines & estimates"
+        ),
+    ]
+}
+
 /// Configurable sorting and hardware-category focus mode exposed in macOS desktop widget
 /// right-click **Edit Widget** (`AppIntentConfiguration`).
 ///
@@ -21,7 +58,8 @@ enum WidgetDeviceFocusMode: String, AppEnum, CaseIterable, Sendable {
     case peripheralsOnly
     /// Shows only audio devices (AirPods earbuds and wireless headsets).
     case audioOnly
-    /// Shows only Apple ecosystem devices (Mac, iPhone, iPad, Apple Watch).
+    /// Shows all Apple ecosystem devices and first-party accessories (Mac, iPhone, iPad, Watch,
+    /// AirPods, Beats, Magic Mouse/Keyboard/Trackpad, Apple Pencil, and HomePod).
     case appleEcosystemOnly
 
     /// Bilingual-friendly AppIntents type title displayed in the Widget editor.
@@ -51,7 +89,7 @@ enum WidgetDeviceFocusMode: String, AppEnum, CaseIterable, Sendable {
         ),
         .appleEcosystemOnly: DisplayRepresentation(
             title: "仅看 Apple 生态 / Apple Devices Only",
-            subtitle: "聚焦 Mac、iPhone、iPad 与 Watch · Focus on Apple ecosystem"
+            subtitle: "聚焦 Mac、iPhone、Watch、AirPods 与妙控配件 · Focus on Apple ecosystem"
         ),
     ]
 
@@ -96,12 +134,7 @@ enum WidgetDeviceFocusMode: String, AppEnum, CaseIterable, Sendable {
         case .audioOnly:
             return device.category == .earbuds || device.category == .headset
         case .appleEcosystemOnly:
-            switch device.category {
-            case .mac, .phone, .tablet, .watch:
-                return true
-            default:
-                return false
-            }
+            return AppleDesignTokens.isAppleEcosystemDevice(device)
         }
     }
 }
@@ -117,7 +150,7 @@ struct WidgetDeviceEntity: AppEntity, Sendable, Equatable {
     let displayName: String
     /// Compact transport subtitle shown in the widget editor picker.
     let transportTitle: String
-    /// SF Symbol name representing the device category.
+    /// Hardware-refined SF Symbol name representing the device.
     let symbolName: String
 
     /// Bilingual-friendly AppIntents type title.
@@ -181,22 +214,26 @@ struct WidgetDeviceEntityQuery: EntityQuery, Sendable {
                 id: resolved.id,
                 displayName: resolved.displayName,
                 transportTitle: AppleDesignTokens.transportBadgeTitle(for: resolved.transport, language: lang),
-                symbolName: AppleDesignTokens.symbolName(for: resolved.category)
+                symbolName: AppleDesignTokens.symbolName(for: resolved)
             )
         }
     }
 }
 
-/// First-party `WidgetConfigurationIntent` powering macOS right-click **Edit Widget** filtering
-/// by automatic pinned/lowest-battery sort, hardware focus category, or hand-picked devices.
+/// First-party `WidgetConfigurationIntent` powering macOS right-click **Edit Widget** layout style,
+/// automatic pinned/lowest-battery sort, hardware focus category, or hand-picked device selection.
 struct OmniBatteryWidgetConfigurationIntent: WidgetConfigurationIntent {
     /// Bilingual-friendly configuration sheet title.
     static let title: LocalizedStringResource = "配置全设备电量 / Configure Batteries"
 
     /// Bilingual-friendly configuration sheet description.
     static let description = IntentDescription(
-        "选择按置顶与最低电量排序、关注设备类别或手动勾选外设。 Prioritize pinned & low-battery devices, focus on a category, or pick specific devices."
+        "选择布局风格、按置顶与最低电量排序、关注设备类别或手动勾选外设。 Choose a layout style, focus on a category, or pick specific devices."
     )
+
+    /// Desktop widget visual layout style (`.adaptiveBento` by default).
+    @Parameter(title: "布局风格 / Layout Style", default: .adaptiveBento)
+    var layoutStyle: WidgetLayoutStyle
 
     /// Primary sorting and category focus mode.
     @Parameter(title: "排序与关注类别 / Focus Mode", default: .lowestBatteryFirst)
@@ -210,24 +247,29 @@ struct OmniBatteryWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "隐藏离线设备 / Hide Offline Devices", default: false)
     var hideOfflineDevices: Bool
 
-    /// Creates a default widget configuration intent (`lowestBatteryFirst`, showing all devices).
+    /// Creates a default widget configuration intent (`adaptiveBento`, `lowestBatteryFirst`, showing all devices).
     init() {
+        self.layoutStyle = .adaptiveBento
         self.focusMode = .lowestBatteryFirst
         self.selectedDevices = nil
         self.hideOfflineDevices = false
     }
 
-    /// Creates a widget configuration intent with explicit parameters (useful for Xcode previews).
+    /// Creates a widget configuration intent with explicit parameters (backward-compatible with
+    /// earlier callers and convenient for Xcode Canvas previews).
     ///
     /// - Parameters:
     ///   - focusMode: Category or sorting mode.
     ///   - selectedDevices: Optional explicit list of hand-picked devices.
     ///   - hideOfflineDevices: When `true`, filters out `.offline` devices.
+    ///   - layoutStyle: Visual layout mode (defaults to `.adaptiveBento`).
     init(
         focusMode: WidgetDeviceFocusMode,
         selectedDevices: [WidgetDeviceEntity]? = nil,
-        hideOfflineDevices: Bool = false
+        hideOfflineDevices: Bool = false,
+        layoutStyle: WidgetLayoutStyle = .adaptiveBento
     ) {
+        self.layoutStyle = layoutStyle
         self.focusMode = focusMode
         self.selectedDevices = selectedDevices
         self.hideOfflineDevices = hideOfflineDevices
@@ -236,8 +278,9 @@ struct OmniBatteryWidgetConfigurationIntent: WidgetConfigurationIntent {
 
 // MARK: - Timeline Entry & AppIntentTimelineProvider
 
-/// Timeline entry delivering a filtered, alias-resolved, pinned-prioritized `UnifiedSnapshot`
-/// and active `OmniBatteryWidgetConfigurationIntent` to macOS Sonoma / Sequoia desktop widgets.
+/// Timeline entry delivering a filtered, alias-resolved, pinned-prioritized `UnifiedSnapshot`,
+/// preloaded read-only 72h battery history trajectories, conservative discharge estimates, and
+/// active `OmniBatteryWidgetConfigurationIntent` to macOS Sonoma / Sequoia desktop widgets.
 struct OmniBatteryTimelineEntry: TimelineEntry {
     /// Scheduled timeline presentation date used as the reference clock for relative age labels.
     let date: Date
@@ -247,10 +290,14 @@ struct OmniBatteryTimelineEntry: TimelineEntry {
     let configuration: OmniBatteryWidgetConfigurationIntent
     /// Optional concise badge describing the active filter mode or manual device pick.
     let activeFilterBadge: String?
-    /// Resolved display language synchronized from shared App Group `UserDefaults`.
+    /// Resolved display language synchronized from shared App Group `UserDefaults` or `ui-language.v1.json`.
     let language: ResolvedLanguage
     /// Set of device identifiers currently pinned beside the macOS menu bar icon.
     let pinnedDeviceIDs: Set<String>
+    /// Preloaded 72h chronological battery samples keyed by `UnifiedDeviceSnapshot.id` (zero I/O in `View.body`).
+    let historyByDeviceID: [String: [BatteryHistorySample]]
+    /// Precomputed conservative discharge runtime estimates keyed by `UnifiedDeviceSnapshot.id`.
+    let estimatesByDeviceID: [String: DischargeEstimate]
 
     /// Creates a desktop widget timeline entry.
     ///
@@ -261,13 +308,17 @@ struct OmniBatteryTimelineEntry: TimelineEntry {
     ///   - activeFilterBadge: Optional localized header filter pill label.
     ///   - language: Active resolved display language.
     ///   - pinnedDeviceIDs: Set of pinned device identifiers for subtle pin badges.
+    ///   - historyByDeviceID: Preloaded chronological samples keyed by device ID.
+    ///   - estimatesByDeviceID: Precomputed conservative discharge estimates keyed by device ID.
     init(
         date: Date,
         snapshot: UnifiedSnapshot,
         configuration: OmniBatteryWidgetConfigurationIntent,
         activeFilterBadge: String?,
         language: ResolvedLanguage,
-        pinnedDeviceIDs: Set<String> = []
+        pinnedDeviceIDs: Set<String> = [],
+        historyByDeviceID: [String: [BatteryHistorySample]] = [:],
+        estimatesByDeviceID: [String: DischargeEstimate] = [:]
     ) {
         self.date = date
         self.snapshot = snapshot
@@ -275,21 +326,27 @@ struct OmniBatteryTimelineEntry: TimelineEntry {
         self.activeFilterBadge = activeFilterBadge
         self.language = language
         self.pinnedDeviceIDs = pinnedDeviceIDs
+        self.historyByDeviceID = historyByDeviceID
+        self.estimatesByDeviceID = estimatesByDeviceID
     }
 }
 
-/// Sandboxed `AppIntentTimelineProvider` reading atomic JSON snapshots written by `OmniBattery.app`
-/// inside the `group.com.jingyao.omnibattery` App Group container and applying shared
-/// `DevicePresentationStore` aliases, hidden filters, pinned-first sorting, and
-/// `OmniBatteryWidgetConfigurationIntent` category rules.
+/// Sandboxed `AppIntentTimelineProvider` reading atomic JSON snapshots, device presentation
+/// preferences, language mirror settings, and read-only `BatteryHistoryStore(autoPersist: false)`
+/// telemetry written by `OmniBattery.app` inside `group.com.jingyao.omnibattery`.
 ///
 /// Stateless value type safe for non-isolated `WidgetKit` execution (`Sendable`).
 struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
-    /// Returns a placeholder entry using the Apple HIG showcase dataset.
+    /// Returns a placeholder entry using the Apple HIG showcase dataset and synthetic trajectories.
     func placeholder(in context: Context) -> OmniBatteryTimelineEntry {
         let intent = OmniBatteryWidgetConfigurationIntent()
         let lang = OmniL10nStore.currentResolvedLanguage()
-        return makeEntry(from: previewSnapshot(language: lang), configuration: intent, language: lang)
+        return makeEntry(
+            from: previewSnapshot(language: lang),
+            configuration: intent,
+            language: lang,
+            useShowcaseHistory: true
+        )
     }
 
     /// Returns an immediate snapshot entry for widget gallery previews and live refreshes.
@@ -298,8 +355,15 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
         in context: Context
     ) async -> OmniBatteryTimelineEntry {
         let lang = OmniL10nStore.currentResolvedLanguage()
-        let raw = AppGroupStore.readSnapshot() ?? (context.isPreview ? previewSnapshot(language: lang) : .empty())
-        return makeEntry(from: raw, configuration: configuration, language: lang)
+        let liveSnapshot = AppGroupStore.readSnapshot()
+        let useShowcase = (liveSnapshot == nil && context.isPreview)
+        let raw = liveSnapshot ?? (useShowcase ? previewSnapshot(language: lang) : .empty())
+        return makeEntry(
+            from: raw,
+            configuration: configuration,
+            language: lang,
+            useShowcaseHistory: useShowcase
+        )
     }
 
     /// Builds a 15-minute throttled timeline aligned with `AppGroupStore.widgetReloadMinIntervalSec`.
@@ -309,7 +373,12 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
     ) async -> Timeline<OmniBatteryTimelineEntry> {
         let lang = OmniL10nStore.currentResolvedLanguage()
         let raw = AppGroupStore.readSnapshot() ?? .empty()
-        let entry = makeEntry(from: raw, configuration: configuration, language: lang)
+        let entry = makeEntry(
+            from: raw,
+            configuration: configuration,
+            language: lang,
+            useShowcaseHistory: false
+        )
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: .now)
             ?? .now.addingTimeInterval(900)
         return Timeline(entries: [entry], policy: .after(nextRefresh))
@@ -318,7 +387,8 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
     private func makeEntry(
         from rawSnapshot: UnifiedSnapshot,
         configuration: OmniBatteryWidgetConfigurationIntent,
-        language lang: ResolvedLanguage
+        language lang: ResolvedLanguage,
+        useShowcaseHistory: Bool
     ) -> OmniBatteryTimelineEntry {
         let prefs = DevicePresentationStore.load()
         let resolvedDevices = rawSnapshot.devices.map { prefs.applyingDisplayMetadata(to: $0) }
@@ -370,14 +440,72 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
             devices: filtered
         )
 
+        let nowUnix = max(
+            rawSnapshot.generatedAtUnix,
+            UInt64(max(0, Date().timeIntervalSince1970))
+        )
+        let (historyByID, estimatesByID) = loadTelemetryHistory(
+            for: filtered,
+            nowUnix: nowUnix,
+            useShowcaseHistory: useShowcaseHistory
+        )
+
         return OmniBatteryTimelineEntry(
             date: .now,
             snapshot: transformed,
             configuration: configuration,
             activeFilterBadge: badge,
             language: lang,
-            pinnedDeviceIDs: pinnedSet
+            pinnedDeviceIDs: pinnedSet,
+            historyByDeviceID: historyByID,
+            estimatesByDeviceID: estimatesByID
         )
+    }
+
+    private func loadTelemetryHistory(
+        for devices: [UnifiedDeviceSnapshot],
+        nowUnix: UInt64,
+        useShowcaseHistory: Bool
+    ) -> ([String: [BatteryHistorySample]], [String: DischargeEstimate]) {
+        guard !devices.isEmpty else { return ([:], [:]) }
+
+        var historyByID: [String: [BatteryHistorySample]] = [:]
+        var estimatesByID: [String: DischargeEstimate] = [:]
+
+        if useShowcaseHistory {
+            for dev in devices {
+                let samples = AppleDesignTokens.showcaseHistorySamples(for: dev, nowUnix: nowUnix)
+                guard !samples.isEmpty else { continue }
+                historyByID[dev.id] = samples
+                if isEligibleForRuntimeEstimate(dev),
+                   let est = DischargeSlopeEstimator.estimate(from: samples)
+                {
+                    estimatesByID[dev.id] = est
+                }
+            }
+            return (historyByID, estimatesByID)
+        }
+
+        // Read-only BatteryHistoryStore (autoPersist: false) avoids any write in sandboxed widgets.
+        let store = BatteryHistoryStore(autoPersist: false)
+        for dev in devices {
+            let samples = store.samples(for: dev.id, nowUnix: nowUnix)
+            guard !samples.isEmpty else { continue }
+            historyByID[dev.id] = samples
+            if isEligibleForRuntimeEstimate(dev),
+               let est = DischargeSlopeEstimator.estimate(from: samples)
+            {
+                estimatesByID[dev.id] = est
+            }
+        }
+        return (historyByID, estimatesByID)
+    }
+
+    private func isEligibleForRuntimeEstimate(_ device: UnifiedDeviceSnapshot) -> Bool {
+        device.hasKnownReading
+            && device.presence != .offline
+            && !device.isStale
+            && !DischargeSlopeEstimator.isExternalPowerState(device.chargingState)
     }
 
     private func sortDevices(
@@ -454,6 +582,8 @@ struct WidgetRowSubtitle: Equatable, Sendable {
 /// Pure, `Sendable` honesty and formatting helpers shared across Small, Medium, and Large
 /// `OmniBatteryWidget` layouts to guarantee parity with `AppleGlassDeviceCard`.
 enum WidgetHonestyFormatter: Sendable {
+    private static let maxCompactMinutes: Double = 999.0 * 24.0 * 60.0
+
     /// Returns `true` when a device's numeric reading should be dimmed to `.secondary` because it is
     /// an unknown cold-start placeholder, asleep cache, stale cache, or offline device.
     ///
@@ -475,16 +605,25 @@ enum WidgetHonestyFormatter: Sendable {
         device.hasKnownReading ? "\(device.capacityPct)%" : "—"
     }
 
-    /// Resolves the dynamic semantic foreground color for a device's percentage readout.
+    /// Resolves the dynamic semantic foreground color for a device's percentage readout, adapting
+    /// cleanly to macOS `.vibrant` / `.accented` desktop tint rendering.
     ///
     /// Cold-start placeholders (`!hasKnownReading`), asleep, stale, and offline readings always
     /// return `.secondary` and never trigger low-battery red/orange alert tinting.
     ///
-    /// - Parameter device: Normalized device snapshot.
-    /// - Returns: Dynamic SwiftUI `Color` calibrated for Light, Dark, and High Contrast modes.
-    static func percentageColor(for device: UnifiedDeviceSnapshot) -> Color {
+    /// - Parameters:
+    ///   - device: Normalized device snapshot.
+    ///   - isVibrantOrAccented: `true` when macOS desktop wallpaper tinting is active.
+    /// - Returns: Dynamic SwiftUI `Color` calibrated for Light, Dark, High Contrast, and Vibrant modes.
+    static func percentageColor(
+        for device: UnifiedDeviceSnapshot,
+        isVibrantOrAccented: Bool = false
+    ) -> Color {
         if isDimmedReadout(for: device) {
             return .secondary
+        }
+        if isVibrantOrAccented {
+            return .primary
         }
         if device.chargingState != .charging && device.capacityPct <= 20 {
             return AppleDesignTokens.batteryTint(
@@ -496,6 +635,135 @@ enum WidgetHonestyFormatter: Sendable {
             )
         }
         return .primary
+    }
+
+    /// Produces a compact, human-scannable short name for tight widget slots (e.g. `systemSmall`
+    /// 2×2 rings and `systemMedium` 2×2 Bento / 1×4 ring strips) by trimming redundant receiver
+    /// boilerplate such as `"2.4G Receiver"` or `"Compx "` without losing device identity.
+    ///
+    /// - Parameter rawName: Resolved device display name (or custom user alias).
+    /// - Returns: Concise non-empty display label suitable for single-line truncation.
+    static func shortDeviceName(for rawName: String) -> String {
+        var name = rawName
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return rawName }
+
+        let trailingBoilerplate = [
+            " 2.4g receiver",
+            " 2.4g 接收器",
+            " receiver",
+            " 接收器",
+            " dongle",
+        ]
+        var lower = name.lowercased()
+        for suffix in trailingBoilerplate {
+            if lower.hasSuffix(suffix) {
+                let candidate = String(name.dropLast(suffix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    name = candidate
+                    lower = name.lowercased()
+                }
+            }
+        }
+
+        if lower.hasPrefix("compx ") {
+            let candidate = String(name.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty {
+                name = candidate
+            }
+        }
+        return name
+    }
+
+    /// Formats a conservative remaining-runtime estimate into a compact tabular token (`~45m`,
+    /// `~14h`, or `~3d`) calibrated for inline widget sparkline rows.
+    ///
+    /// - Parameter estimate: Validated conservative estimate from `DischargeSlopeEstimator`.
+    /// - Returns: Compact tabular remaining-time string (never emits `nan` or `inf`).
+    static func compactRemainingText(for estimate: DischargeEstimate) -> String {
+        let safeSeconds = estimate.estimatedRemainingSeconds.isFinite
+            ? max(0.0, estimate.estimatedRemainingSeconds)
+            : 0.0
+        let clampedMinutes = min(maxCompactMinutes, (safeSeconds / 60.0).rounded())
+        let totalMinutes = Int(clampedMinutes)
+        if totalMinutes <= 0 {
+            return "<1m"
+        }
+        if totalMinutes < 60 {
+            return "~\(totalMinutes)m"
+        }
+        let totalHours = totalMinutes / 60
+        if totalHours < 24 {
+            return "~\(totalHours)h"
+        }
+        let days = totalHours / 24
+        return "~\(days)d"
+    }
+
+    /// Produces an ultra-compact status or transport micro-label for 2×2 Bento cells and 1×4 ring columns.
+    ///
+    /// - Parameters:
+    ///   - device: Normalized device snapshot.
+    ///   - language: Active resolved display language.
+    /// - Returns: Concise localized tag (`充电中` / `Charging`, `浅休眠` / `Asleep`, `L92 R89`, or bus badge).
+    static func compactSlotStatus(
+        for device: UnifiedDeviceSnapshot,
+        language: ResolvedLanguage
+    ) -> WidgetRowSubtitle {
+        if !device.hasKnownReading {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "待唤醒", en: "Asleep", language: language),
+                isChargingHighlight: false
+            )
+        }
+        if device.presence == .offline {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "离线缓存", en: "Offline", language: language),
+                isChargingHighlight: false
+            )
+        }
+        if device.isStale {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "数据过期", en: "Stale", language: language),
+                isChargingHighlight: false
+            )
+        }
+        if let parts = device.parts {
+            var segs: [String] = []
+            if let left = parts.left { segs.append("L\(left)") }
+            if let right = parts.right { segs.append("R\(right)") }
+            if segs.isEmpty, let casePct = parts.case {
+                segs.append(OmniL10n.text(zh: "盒\(casePct)", en: "C\(casePct)", language: language))
+            }
+            if !segs.isEmpty {
+                return WidgetRowSubtitle(text: segs.joined(separator: " "), isChargingHighlight: false)
+            }
+        }
+        if device.chargingState == .charging {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "充电中", en: "Charging", language: language),
+                isChargingHighlight: true
+            )
+        }
+        if device.chargingState == .full {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "已充满", en: "Charged", language: language),
+                isChargingHighlight: false
+            )
+        }
+        if device.presence == .asleep {
+            return WidgetRowSubtitle(
+                text: OmniL10n.text(zh: "浅休眠", en: "Asleep", language: language),
+                isChargingHighlight: false
+            )
+        }
+        return WidgetRowSubtitle(
+            text: AppleDesignTokens.transportBadgeTitle(for: device.transport, language: language),
+            isChargingHighlight: false
+        )
     }
 
     /// Builds a compact single-line contextual subtitle for Medium and Large widget rows:
@@ -606,20 +874,183 @@ enum WidgetHonestyFormatter: Sendable {
     }
 }
 
-// MARK: - Adaptive Apple HIG Widget Views
+// MARK: - Vibrant-Aware Widget Ring Gauge
 
-/// Adaptive Apple HIG desktop widget view aligned with the Control Center main popover's honest
-/// status hierarchy and macOS accessibility settings (`Reduce Transparency` + `Increase Contrast`):
-/// - `systemSmall`: 2×2 Apple Batteries ring grid with compact tabular percentages (`"—"` for
-///   cold-start placeholders, dimmed `.secondary` for asleep/stale/offline readings).
-/// - `systemMedium`: Compact 3-row Control Center table with single ring gauge, pin indicator,
-///   AirPods `L / R / Case` or bus + relative-age subtitle, and honest percentage readout.
-/// - `systemLarge`: Full 7-row Control Center Bento table eliminating redundant dual progress bars.
+/// Widget-specialized circular battery gauge using hardware-refined `AppleDesignTokens.symbolName(for device:)`
+/// and full `@Environment(\.widgetRenderingMode)` adaptation (`.vibrant` / `.accented` strip opaque
+/// badge plates and shadows while marking the battery arc with `.widgetAccentable()`).
 ///
 /// Runs on `@MainActor` as a SwiftUI `View`.
 @MainActor
+private struct WidgetBatteryRing: View {
+    @Environment(\.widgetRenderingMode) private var renderingMode
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// Normalized device snapshot rendered by this ring.
+    let device: UnifiedDeviceSnapshot
+    /// Outer ring diameter in points.
+    let diameter: CGFloat
+    /// Stroke thickness of the track and progress arc in points.
+    let lineWidth: CGFloat
+
+    private var isVibrantOrAccented: Bool {
+        renderingMode != .fullColor
+    }
+
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var progress: CGFloat {
+        guard device.hasKnownReading else { return 0 }
+        return CGFloat(min(max(Int(device.capacityPct), 0), 100)) / 100.0
+    }
+
+    private var arcTint: Color {
+        if isVibrantOrAccented {
+            return WidgetHonestyFormatter.isDimmedReadout(for: device) ? .secondary : .primary
+        }
+        return AppleDesignTokens.batteryTint(
+            percentage: device.capacityPct,
+            chargingState: device.chargingState,
+            presence: device.presence,
+            isStale: device.isStale,
+            hasKnownReading: device.hasKnownReading
+        )
+    }
+
+    private var trackColor: Color {
+        if !device.hasKnownReading {
+            return Color.secondary.opacity(isVibrantOrAccented ? 0.22 : 0.25)
+        }
+        if isVibrantOrAccented {
+            return Color.primary.opacity(isHighContrast ? 0.28 : 0.16)
+        }
+        return Color.primary.opacity(
+            AppleDesignTokens.ringTrackOpacity(
+                for: colorScheme,
+                isHighContrast: isHighContrast
+            )
+        )
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                Circle()
+                    .stroke(trackColor, lineWidth: lineWidth)
+
+                if progress > 0 {
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(
+                            arcTint,
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .widgetAccentable()
+                }
+
+                Image(systemName: AppleDesignTokens.symbolName(for: device))
+                    .font(.system(size: diameter * 0.36, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(
+                        !device.hasKnownReading || device.presence == .offline || device.isStale
+                            ? .secondary
+                            : .primary
+                    )
+            }
+            .frame(width: diameter, height: diameter)
+
+            if let badge = statusBadgeSymbol {
+                statusBadgeView(badge)
+                    .offset(x: diameter * 0.04, y: diameter * 0.04)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func statusBadgeView(_ badge: (name: String, color: Color, accentable: Bool)) -> some View {
+        let badgeDiameter = max(12, diameter * 0.34)
+        ZStack {
+            if isVibrantOrAccented {
+                Circle()
+                    .strokeBorder(
+                        Color.primary.opacity(isHighContrast ? 0.35 : 0.20),
+                        lineWidth: AppleDesignTokens.hairlineWidth
+                    )
+            } else {
+                if reduceTransparency {
+                    Circle()
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                } else {
+                    Circle()
+                        .fill(.regularMaterial)
+                        .overlay {
+                            Circle()
+                                .fill(
+                                    Color(nsColor: .windowBackgroundColor)
+                                        .opacity(colorScheme == .dark ? 0.55 : 0.78)
+                                )
+                        }
+                }
+                Circle()
+                    .strokeBorder(
+                        Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                        lineWidth: AppleDesignTokens.hairlineWidth
+                    )
+            }
+
+            Image(systemName: badge.name)
+                .font(.system(size: badgeDiameter * 0.56, weight: .bold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isVibrantOrAccented ? .primary : badge.color)
+                .widgetAccentable(badge.accentable)
+        }
+        .frame(width: badgeDiameter, height: badgeDiameter)
+        .shadow(
+            color: isVibrantOrAccented
+                ? .clear
+                : Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10),
+            radius: 1.5,
+            x: 0,
+            y: 0.5
+        )
+    }
+
+    private var statusBadgeSymbol: (name: String, color: Color, accentable: Bool)? {
+        if device.isStale || device.presence == .offline {
+            return ("exclamationmark.circle.fill", .secondary, false)
+        }
+        if !device.hasKnownReading {
+            return ("moon.zzz.fill", .secondary, false)
+        }
+        if device.chargingState == .charging || device.chargingState == .full {
+            return ("bolt.fill", Color(nsColor: .systemGreen), true)
+        }
+        if device.presence == .asleep {
+            return ("moon.zzz.fill", .secondary, false)
+        }
+        return nil
+    }
+}
+
+// MARK: - Adaptive Sonoma / Sequoia Apple HIG Widget Views
+
+/// Adaptive macOS Sonoma / Sequoia Apple HIG desktop widget view supporting three user-configurable
+/// `WidgetLayoutStyle` presentations (`adaptiveBento`, `classicRings`, `telemetrySparklines`),
+/// preloaded 72h `AppleBatterySparkline` + conservative discharge runtime, AirPods `L / R / Case`
+/// semantic micro-pills, and complete adaptation for `@Environment(\.widgetRenderingMode)`
+/// (`.vibrant` / `.accented`), `Reduce Transparency`, and `Increase Contrast`.
+///
+/// Runs on `@MainActor` as a SwiftUI `View` with zero disk I/O inside `body`.
+@MainActor
 struct OmniBatteryWidgetEntryView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -631,16 +1062,24 @@ struct OmniBatteryWidgetEntryView: View {
         colorSchemeContrast == .increased
     }
 
-    /// Adaptive widget hierarchy wrapped in an accessibility-calibrated container background.
+    private var isVibrantOrAccented: Bool {
+        renderingMode != .fullColor
+    }
+
+    private var layoutStyle: WidgetLayoutStyle {
+        entry.configuration.layoutStyle
+    }
+
+    /// Adaptive widget hierarchy wrapped in a wallpaper-vibrant & accessibility-calibrated container.
     var body: some View {
         Group {
             switch family {
             case .systemSmall:
-                smallFourRingGrid
+                smallWidgetBody
             case .systemMedium:
-                mediumCompactTable
+                mediumWidgetBody
             default:
-                largeCompactTable
+                largeWidgetBody
             }
         }
         .containerBackground(for: .widget) {
@@ -648,11 +1087,19 @@ struct OmniBatteryWidgetEntryView: View {
         }
     }
 
-    // MARK: - Accessibility-Calibrated Container & Row Surfaces
+    // MARK: - Accessibility & Vibrant-Calibrated Container & Card Surfaces
 
     @ViewBuilder
     private var widgetContainerBackground: some View {
-        if reduceTransparency {
+        if isVibrantOrAccented {
+            Color.clear
+                .overlay {
+                    if isHighContrast {
+                        ContainerRelativeShape()
+                            .strokeBorder(Color.primary.opacity(0.30), lineWidth: 1.0)
+                    }
+                }
+        } else if reduceTransparency {
             Color(nsColor: .windowBackgroundColor)
                 .overlay {
                     if isHighContrast {
@@ -675,59 +1122,171 @@ struct OmniBatteryWidgetEntryView: View {
         }
     }
 
-    private func rowSurfaceBackground(cornerRadius: CGFloat) -> some View {
+    @ViewBuilder
+    private func cardSurfaceBackground(cornerRadius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return Group {
-            if reduceTransparency {
-                shape.fill(Color(nsColor: .controlBackgroundColor))
+        if isVibrantOrAccented {
+            Color.clear
+        } else if reduceTransparency {
+            shape.fill(Color(nsColor: .controlBackgroundColor))
+        } else {
+            shape.fill(
+                AppleDesignTokens.glassOverlayTint(
+                    for: colorScheme,
+                    isHighlighted: false,
+                    isRecessed: false
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func cardSurfaceStroke(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if isVibrantOrAccented {
+            shape.strokeBorder(
+                Color.primary.opacity(isHighContrast ? 0.36 : 0.16),
+                lineWidth: isHighContrast ? 1.0 : AppleDesignTokens.hairlineWidth
+            )
+        } else if isHighContrast {
+            shape.strokeBorder(
+                Color.primary.opacity(colorScheme == .dark ? 0.42 : 0.30),
+                lineWidth: 1.0
+            )
+        } else if reduceTransparency {
+            shape.strokeBorder(
+                Color(nsColor: .separatorColor).opacity(0.72),
+                lineWidth: AppleDesignTokens.hairlineWidth
+            )
+        } else {
+            shape.strokeBorder(
+                AppleDesignTokens.glassBorderGradient(
+                    for: colorScheme,
+                    isHighlighted: false,
+                    isHighContrast: false
+                ),
+                lineWidth: AppleDesignTokens.hairlineWidth
+            )
+        }
+    }
+
+    // MARK: - Small (`systemSmall`: Hero Single-Device Spotlight & 2×2 Short-Name Rings)
+
+    @ViewBuilder
+    private var smallWidgetBody: some View {
+        let devices = entry.snapshot.devices
+        if devices.isEmpty {
+            emptyWidgetStateView(compact: true)
+        } else if layoutStyle != .classicRings, devices.count == 1, let hero = devices.first {
+            smallHeroSpotlight(hero)
+        } else {
+            smallFourRingGrid
+        }
+    }
+
+    private func smallHeroSpotlight(_ dev: UnifiedDeviceSnapshot) -> some View {
+        let samples = entry.historyByDeviceID[dev.id] ?? []
+        let estimate = entry.estimatesByDeviceID[dev.id]
+        let subtitle = WidgetHonestyFormatter.compactSubtitle(
+            for: dev,
+            referenceDate: entry.date,
+            language: entry.language
+        )
+        let isPinned = entry.pinnedDeviceIDs.contains(dev.id)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                WidgetBatteryRing(
+                    device: dev,
+                    diameter: 52,
+                    lineWidth: 5.0
+                )
+
+                Spacer(minLength: 2)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(WidgetHonestyFormatter.percentageText(for: dev))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.72)
+                        .lineLimit(1)
+                        .contentTransition(.numericText())
+                        .foregroundStyle(
+                            WidgetHonestyFormatter.percentageColor(
+                                for: dev,
+                                isVibrantOrAccented: isVibrantOrAccented
+                            )
+                        )
+                        .widgetAccentable()
+
+                    HStack(spacing: 3) {
+                        if isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 7.5, weight: .semibold))
+                                .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                                .widgetAccentable()
+                        }
+                        widgetMicroPill(
+                            AppleDesignTokens.transportBadgeTitle(for: dev.transport, language: entry.language),
+                            tint: isHighContrast ? .primary : .secondary,
+                            isTintedBackground: false
+                        )
+                    }
+                }
+            }
+
+            Text(dev.displayName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 0)
+
+            if let parts = dev.parts, hasVisibleEarbudParts(parts) {
+                earbudPartPills(
+                    parts,
+                    isDimmed: WidgetHonestyFormatter.isDimmedReadout(for: dev),
+                    compact: true
+                )
+            } else if samples.count >= 2 {
+                HStack(spacing: 5) {
+                    widgetSparkline(for: dev, samples: samples, estimate: estimate, height: 14)
+                    if let estimate {
+                        Text(WidgetHonestyFormatter.compactRemainingText(for: estimate))
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+                }
             } else {
-                shape.fill(
-                    AppleDesignTokens.glassOverlayTint(
-                        for: colorScheme,
-                        isHighlighted: false,
-                        isRecessed: false
+                Text(subtitle.text)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        subtitle.isChargingHighlight && !isVibrantOrAccented
+                            ? Color(nsColor: .systemGreen)
+                            : .secondary
                     )
-                )
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(dev.displayName)
+        .accessibilityValue(rowAccessibilityValue(for: dev, subtitle: subtitle.text, estimate: estimate))
     }
-
-    private func rowSurfaceStroke(cornerRadius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return Group {
-            if isHighContrast {
-                shape.strokeBorder(
-                    Color.primary.opacity(colorScheme == .dark ? 0.42 : 0.30),
-                    lineWidth: 1.0
-                )
-            } else if reduceTransparency {
-                shape.strokeBorder(
-                    Color(nsColor: .separatorColor).opacity(0.72),
-                    lineWidth: AppleDesignTokens.hairlineWidth
-                )
-            } else {
-                shape.strokeBorder(
-                    AppleDesignTokens.glassBorderGradient(
-                        for: colorScheme,
-                        isHighlighted: false,
-                        isHighContrast: false
-                    ),
-                    lineWidth: AppleDesignTokens.hairlineWidth
-                )
-            }
-        }
-    }
-
-    // MARK: - Small (2×2 Apple Batteries Ring + Honest Readout Grid)
 
     private var smallFourRingGrid: some View {
         let slots = paddedDevices(count: 4)
-        return VStack(spacing: 6) {
+        return VStack(spacing: 3) {
             ForEach(0..<2, id: \.self) { row in
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(0..<2, id: \.self) { col in
-                        let idx = row * 2 + col
-                        smallRingSlot(slots[idx])
+                        smallRingSlot(slots[row * 2 + col])
                     }
                 }
             }
@@ -736,49 +1295,414 @@ struct OmniBatteryWidgetEntryView: View {
     }
 
     private func smallRingSlot(_ device: UnifiedDeviceSnapshot?) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 1.5) {
             if let dev = device {
-                AppleBatteryRingGauge(
+                let shortName = WidgetHonestyFormatter.shortDeviceName(for: dev.displayName)
+                WidgetBatteryRing(
                     device: dev,
-                    diameter: 42,
-                    lineWidth: 4.0,
-                    displayNameOverride: dev.displayName,
-                    language: entry.language
+                    diameter: 35,
+                    lineWidth: 3.5
                 )
 
-                HStack(spacing: 2) {
+                HStack(spacing: 1.5) {
                     if entry.pinnedDeviceIDs.contains(dev.id) {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 7, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .font(.system(size: 6.5, weight: .semibold))
+                            .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                            .widgetAccentable()
                             .accessibilityHidden(true)
                     }
                     Text(WidgetHonestyFormatter.percentageText(for: dev))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .contentTransition(.numericText())
-                        .foregroundStyle(WidgetHonestyFormatter.percentageColor(for: dev))
+                        .foregroundStyle(
+                            WidgetHonestyFormatter.percentageColor(
+                                for: dev,
+                                isVibrantOrAccented: isVibrantOrAccented
+                            )
+                        )
                         .lineLimit(1)
-                        .accessibilityHidden(true)
                 }
+
+                Text(shortName)
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(isHighContrast ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             } else {
-                emptyRingPlaceholder(diameter: 42, lineWidth: 4.0)
+                emptyRingPlaceholder(diameter: 35, lineWidth: 2.2)
 
                 Text("—")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(isHighContrast ? .secondary : .tertiary)
                     .lineLimit(1)
-                    .accessibilityHidden(true)
+
+                Text(" ")
+                    .font(.system(size: 8.5))
+                    .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(device?.displayName ?? "")
+        .accessibilityValue(
+            device.map {
+                rowAccessibilityValue(
+                    for: $0,
+                    subtitle: WidgetHonestyFormatter.compactSlotStatus(for: $0, language: entry.language).text,
+                    estimate: entry.estimatesByDeviceID[$0.id]
+                )
+            } ?? ""
+        )
+        .accessibilityHidden(device == nil)
     }
 
-    // MARK: - Medium (Compact 3-Row Control Center Table)
+    // MARK: - Medium (`systemMedium`: <= 138pt Budget Across 3 Layout Styles)
 
-    private var mediumCompactTable: some View {
-        let visible = Array(entry.snapshot.devices.prefix(3))
-        let overflowCount = max(0, entry.snapshot.devices.count - visible.count)
+    @ViewBuilder
+    private var mediumWidgetBody: some View {
+        let devices = entry.snapshot.devices
+        switch layoutStyle {
+        case .adaptiveBento:
+            if devices.count >= 3 {
+                mediumBentoFourGrid(devices)
+            } else {
+                mediumSpaciousAdaptiveList(devices)
+            }
+        case .classicRings:
+            mediumFourRingStrip(devices)
+        case .telemetrySparklines:
+            mediumTelemetrySparklineList(devices)
+        }
+    }
+
+    private func mediumSpaciousAdaptiveList(_ devices: [UnifiedDeviceSnapshot]) -> some View {
+        let visible = Array(devices.prefix(2))
+        let overflowCount = max(0, devices.count - visible.count)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            widgetHeaderBar(overflowCount: overflowCount, compactTitle: true)
+
+            if visible.isEmpty {
+                emptyWidgetStateView(compact: true)
+            } else {
+                VStack(spacing: 5) {
+                    ForEach(visible) { dev in
+                        mediumSpaciousDeviceCard(dev)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 1)
+    }
+
+    private func mediumSpaciousDeviceCard(_ dev: UnifiedDeviceSnapshot) -> some View {
+        let samples = entry.historyByDeviceID[dev.id] ?? []
+        let estimate = entry.estimatesByDeviceID[dev.id]
+        let subtitle = WidgetHonestyFormatter.compactSubtitle(
+            for: dev,
+            referenceDate: entry.date,
+            language: entry.language
+        )
+        let isPinned = entry.pinnedDeviceIDs.contains(dev.id)
+        let cornerRadius: CGFloat = 10
+
+        return HStack(spacing: 9) {
+            WidgetBatteryRing(
+                device: dev,
+                diameter: 32,
+                lineWidth: 3.3
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                            .widgetAccentable()
+                    }
+                    Text(dev.displayName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                if !WidgetHonestyFormatter.isDimmedReadout(for: dev),
+                   let parts = dev.parts,
+                   hasVisibleEarbudParts(parts)
+                {
+                    earbudPartPills(parts, isDimmed: false, compact: true)
+                } else {
+                    Text(subtitle.text)
+                        .font(.system(size: 9.5, weight: .regular, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            subtitle.isChargingHighlight && !isVibrantOrAccented
+                                ? Color(nsColor: .systemGreen)
+                                : .secondary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 4)
+
+            if samples.count >= 2 {
+                widgetSparkline(for: dev, samples: samples, estimate: estimate, height: 15)
+                    .frame(width: 44, height: 15)
+            }
+
+            VStack(alignment: .trailing, spacing: 0.5) {
+                Text(WidgetHonestyFormatter.percentageText(for: dev))
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(
+                        WidgetHonestyFormatter.percentageColor(
+                            for: dev,
+                            isVibrantOrAccented: isVibrantOrAccented
+                        )
+                    )
+                    .lineLimit(1)
+
+                if let estimate {
+                    Text(WidgetHonestyFormatter.compactRemainingText(for: estimate))
+                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .layoutPriority(2)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background { cardSurfaceBackground(cornerRadius: cornerRadius) }
+        .overlay { cardSurfaceStroke(cornerRadius: cornerRadius) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(dev.displayName)
+        .accessibilityValue(rowAccessibilityValue(for: dev, subtitle: subtitle.text, estimate: estimate))
+    }
+
+    private func mediumBentoFourGrid(_ devices: [UnifiedDeviceSnapshot]) -> some View {
+        let visible = Array(devices.prefix(4))
+        let overflowCount = max(0, devices.count - visible.count)
+        let slots = paddedDevices(from: visible, count: 4)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            widgetHeaderBar(overflowCount: overflowCount, compactTitle: true)
+
+            VStack(spacing: 4.5) {
+                ForEach(0..<2, id: \.self) { row in
+                    HStack(spacing: 5) {
+                        ForEach(0..<2, id: \.self) { col in
+                            mediumBentoCell(slots[row * 2 + col])
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 1)
+    }
+
+    @ViewBuilder
+    private func mediumBentoCell(_ device: UnifiedDeviceSnapshot?) -> some View {
+        let cornerRadius: CGFloat = 10
+        if let dev = device {
+            let shortName = WidgetHonestyFormatter.shortDeviceName(for: dev.displayName)
+            let slotStatus = WidgetHonestyFormatter.compactSlotStatus(for: dev, language: entry.language)
+            let isPinned = entry.pinnedDeviceIDs.contains(dev.id)
+
+            HStack(spacing: 6.5) {
+                WidgetBatteryRing(
+                    device: dev,
+                    diameter: 27,
+                    lineWidth: 2.9
+                )
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 2.5) {
+                        if isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 7, weight: .semibold))
+                                .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                                .widgetAccentable()
+                        }
+                        Text(shortName)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Text(slotStatus.text)
+                        .font(.system(size: 8.5, weight: .regular, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            slotStatus.isChargingHighlight && !isVibrantOrAccented
+                                ? Color(nsColor: .systemGreen)
+                                : .secondary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: 2)
+
+                Text(WidgetHonestyFormatter.percentageText(for: dev))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(
+                        WidgetHonestyFormatter.percentageColor(
+                            for: dev,
+                            isVibrantOrAccented: isVibrantOrAccented
+                        )
+                    )
+                    .lineLimit(1)
+                    .layoutPriority(2)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48, alignment: .leading)
+            .background { cardSurfaceBackground(cornerRadius: cornerRadius) }
+            .overlay { cardSurfaceStroke(cornerRadius: cornerRadius) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(dev.displayName)
+            .accessibilityValue(
+                rowAccessibilityValue(
+                    for: dev,
+                    subtitle: slotStatus.text,
+                    estimate: entry.estimatesByDeviceID[dev.id]
+                )
+            )
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(
+                    Color.primary.opacity(isHighContrast ? 0.16 : 0.08),
+                    style: StrokeStyle(lineWidth: AppleDesignTokens.hairlineWidth, dash: [3, 3])
+                )
+                .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func mediumFourRingStrip(_ devices: [UnifiedDeviceSnapshot]) -> some View {
+        let visible = Array(devices.prefix(4))
+        let overflowCount = max(0, devices.count - visible.count)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            widgetHeaderBar(overflowCount: overflowCount, compactTitle: true)
+
+            if visible.isEmpty {
+                emptyWidgetStateView(compact: true)
+            } else {
+                Spacer(minLength: 1)
+                horizontalFourRingBand(visible, ringDiameter: 40, ringLineWidth: 3.8)
+                Spacer(minLength: 1)
+            }
+        }
+        .padding(.horizontal, 1)
+    }
+
+    private func horizontalFourRingBand(
+        _ devices: [UnifiedDeviceSnapshot],
+        ringDiameter: CGFloat,
+        ringLineWidth: CGFloat
+    ) -> some View {
+        let slots = paddedDevices(from: devices, count: 4)
+        return HStack(spacing: 6) {
+            ForEach(0..<4, id: \.self) { idx in
+                if let dev = slots[idx] {
+                    let shortName = WidgetHonestyFormatter.shortDeviceName(for: dev.displayName)
+                    let slotStatus = WidgetHonestyFormatter.compactSlotStatus(for: dev, language: entry.language)
+
+                    VStack(spacing: 2.5) {
+                        WidgetBatteryRing(
+                            device: dev,
+                            diameter: ringDiameter,
+                            lineWidth: ringLineWidth
+                        )
+
+                        HStack(spacing: 2) {
+                            if entry.pinnedDeviceIDs.contains(dev.id) {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 6.5, weight: .semibold))
+                                    .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                                    .widgetAccentable()
+                            }
+                            Text(WidgetHonestyFormatter.percentageText(for: dev))
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
+                                .foregroundStyle(
+                                    WidgetHonestyFormatter.percentageColor(
+                                        for: dev,
+                                        isVibrantOrAccented: isVibrantOrAccented
+                                    )
+                                )
+                                .lineLimit(1)
+                        }
+
+                        Text(shortName)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(slotStatus.text)
+                            .font(.system(size: 8, weight: .regular, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                slotStatus.isChargingHighlight && !isVibrantOrAccented
+                                    ? Color(nsColor: .systemGreen)
+                                    : .secondary
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(dev.displayName)
+                    .accessibilityValue(
+                        rowAccessibilityValue(
+                            for: dev,
+                            subtitle: slotStatus.text,
+                            estimate: entry.estimatesByDeviceID[dev.id]
+                        )
+                    )
+                } else {
+                    VStack(spacing: 2.5) {
+                        emptyRingPlaceholder(diameter: ringDiameter, lineWidth: 2.2)
+                        Text("—")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(isHighContrast ? .secondary : .tertiary)
+                            .lineLimit(1)
+                        Text(" ")
+                            .font(.system(size: 9))
+                            .lineLimit(1)
+                        Text(" ")
+                            .font(.system(size: 8))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+
+    private func mediumTelemetrySparklineList(_ devices: [UnifiedDeviceSnapshot]) -> some View {
+        let visible = Array(devices.prefix(3))
+        let overflowCount = max(0, devices.count - visible.count)
 
         return VStack(alignment: .leading, spacing: 3.5) {
             widgetHeaderBar(overflowCount: overflowCount, compactTitle: true)
@@ -788,15 +1712,16 @@ struct OmniBatteryWidgetEntryView: View {
             } else {
                 VStack(spacing: 3) {
                     ForEach(visible) { dev in
-                        compactDeviceRow(
+                        telemetryDeviceRow(
                             dev,
-                            ringDiameter: 26,
-                            ringLineWidth: 2.8,
-                            titleFontSize: 11,
-                            subtitleFontSize: 9,
-                            textSpacing: 0.5,
-                            percentageFontSize: 12,
-                            verticalPadding: 2.5
+                            ringDiameter: 25,
+                            ringLineWidth: 2.7,
+                            titleFontSize: 10.5,
+                            subtitleFontSize: 8.5,
+                            percentageFontSize: 11.5,
+                            verticalPadding: 2.5,
+                            sparklineSize: CGSize(width: 42, height: 14),
+                            useEarbudPills: false
                         )
                     }
                 }
@@ -806,29 +1731,62 @@ struct OmniBatteryWidgetEntryView: View {
         .padding(.horizontal, 1)
     }
 
-    // MARK: - Large (Compact 7-Row Control Center Bento Table)
+    // MARK: - Large (`systemLarge`: <= 344pt Control Center Summary, AirPods Pills & 72h Sparklines)
 
-    private var largeCompactTable: some View {
-        let visible = Array(entry.snapshot.devices.prefix(7))
-        let overflowCount = max(0, entry.snapshot.devices.count - visible.count)
+    private var largeWidgetBody: some View {
+        let devices = entry.snapshot.devices
+        let maxVisible: Int = (layoutStyle == .telemetrySparklines) ? 6 : 7
+        let visible = Array(devices.prefix(maxVisible))
+        let overflowCount = max(0, devices.count - visible.count)
 
         return VStack(alignment: .leading, spacing: 5) {
-            widgetHeaderBar(overflowCount: overflowCount, compactTitle: false)
+            largeSummaryHeaderBar(allDevices: devices, overflowCount: overflowCount)
 
             if visible.isEmpty {
                 emptyWidgetStateView(compact: false)
+            } else if layoutStyle == .classicRings, visible.count >= 4 {
+                let topFour = Array(visible.prefix(4))
+                let remainder = Array(visible.dropFirst(4).prefix(3))
+
+                VStack(spacing: 6) {
+                    horizontalFourRingBand(topFour, ringDiameter: 42, ringLineWidth: 4.0)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 6)
+                        .background { cardSurfaceBackground(cornerRadius: 11) }
+                        .overlay { cardSurfaceStroke(cornerRadius: 11) }
+
+                    if !remainder.isEmpty {
+                        VStack(spacing: 4) {
+                            ForEach(remainder) { dev in
+                                telemetryDeviceRow(
+                                    dev,
+                                    ringDiameter: 28,
+                                    ringLineWidth: 3.0,
+                                    titleFontSize: 11.5,
+                                    subtitleFontSize: 9.5,
+                                    percentageFontSize: 12.5,
+                                    verticalPadding: 4.0,
+                                    sparklineSize: CGSize(width: 46, height: 15),
+                                    useEarbudPills: true
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
             } else {
-                VStack(spacing: 3.5) {
+                VStack(spacing: layoutStyle == .telemetrySparklines ? 4.5 : 3.5) {
                     ForEach(visible) { dev in
-                        compactDeviceRow(
+                        telemetryDeviceRow(
                             dev,
                             ringDiameter: 28,
                             ringLineWidth: 3.0,
                             titleFontSize: 11.5,
                             subtitleFontSize: 9.5,
-                            textSpacing: 1.0,
                             percentageFontSize: 12.5,
-                            verticalPadding: 3.0
+                            verticalPadding: layoutStyle == .telemetrySparklines ? 4.5 : 3.5,
+                            sparklineSize: CGSize(width: 46, height: 15),
+                            useEarbudPills: true
                         )
                     }
                 }
@@ -838,7 +1796,7 @@ struct OmniBatteryWidgetEntryView: View {
         .padding(.horizontal, 1)
     }
 
-    // MARK: - Shared Header, Compact Row & Empty State Primitives
+    // MARK: - Shared Headers, Telemetry Row, Earbud Pills & Sparkline Primitives
 
     private func widgetHeaderBar(overflowCount: Int, compactTitle: Bool) -> some View {
         HStack(spacing: 5) {
@@ -852,18 +1810,20 @@ struct OmniBatteryWidgetEntryView: View {
             .lineLimit(1)
 
             if let badge = entry.activeFilterBadge {
-                AppleMicroPill(
+                widgetMicroPill(
                     badge,
                     systemImage: "line.3.horizontal.decrease.circle",
                     tint: Color.accentColor,
-                    isTintedBackground: true
+                    isTintedBackground: true,
+                    isAccentable: true
                 )
             }
 
             if overflowCount > 0 {
-                AppleMicroPill(
+                widgetMicroPill(
                     "+\(overflowCount)",
-                    tint: isHighContrast ? .primary : .secondary
+                    tint: isHighContrast ? .primary : .secondary,
+                    isTintedBackground: false
                 )
             }
 
@@ -876,39 +1836,122 @@ struct OmniBatteryWidgetEntryView: View {
         }
     }
 
-    private func compactDeviceRow(
+    private func largeSummaryHeaderBar(
+        allDevices: [UnifiedDeviceSnapshot],
+        overflowCount: Int
+    ) -> some View {
+        let onlineCount = allDevices.filter { $0.presence != .offline }.count
+        let chargingCount = allDevices.filter {
+            $0.hasKnownReading && $0.presence != .offline && !$0.isStale && $0.chargingState == .charging
+        }.count
+        let lowCount = allDevices.filter {
+            $0.hasKnownReading
+                && $0.presence != .offline
+                && !$0.isStale
+                && $0.chargingState != .charging
+                && $0.capacityPct <= 20
+        }.count
+
+        return HStack(spacing: 5) {
+            Label(
+                OmniL10n.text(zh: "全生态电量", en: "Batteries", language: entry.language),
+                systemImage: "battery.100percent"
+            )
+            .font(.system(size: 12, weight: .semibold))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(isHighContrast ? .primary : .secondary)
+            .lineLimit(1)
+
+            if let badge = entry.activeFilterBadge {
+                widgetMicroPill(
+                    badge,
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    tint: Color.accentColor,
+                    isTintedBackground: true,
+                    isAccentable: true
+                )
+            }
+
+            if overflowCount > 0 {
+                widgetMicroPill(
+                    "+\(overflowCount)",
+                    tint: isHighContrast ? .primary : .secondary,
+                    isTintedBackground: false
+                )
+            }
+
+            Spacer(minLength: 4)
+
+            if allDevices.isEmpty {
+                Text(entry.snapshot.hostName)
+                    .font(.system(size: 10))
+                    .foregroundStyle(isHighContrast ? .secondary : .tertiary)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 4) {
+                    if lowCount > 0 {
+                        widgetMicroPill(
+                            OmniL10n.text(zh: "低电 \(lowCount)", en: "\(lowCount) Low", language: entry.language),
+                            systemImage: "exclamationmark.triangle.fill",
+                            tint: Color(nsColor: .systemOrange),
+                            isTintedBackground: true,
+                            isAccentable: true
+                        )
+                    }
+                    if chargingCount > 0 {
+                        widgetMicroPill(
+                            "\(chargingCount)",
+                            systemImage: "bolt.fill",
+                            tint: Color(nsColor: .systemGreen),
+                            isTintedBackground: true,
+                            isAccentable: true
+                        )
+                    }
+                    widgetMicroPill(
+                        OmniL10n.text(zh: "\(onlineCount) 在线", en: "\(onlineCount) Online", language: entry.language),
+                        tint: isHighContrast ? .primary : .secondary,
+                        isTintedBackground: false
+                    )
+                }
+            }
+        }
+    }
+
+    private func telemetryDeviceRow(
         _ dev: UnifiedDeviceSnapshot,
         ringDiameter: CGFloat,
         ringLineWidth: CGFloat,
         titleFontSize: CGFloat,
         subtitleFontSize: CGFloat,
-        textSpacing: CGFloat,
         percentageFontSize: CGFloat,
-        verticalPadding: CGFloat
+        verticalPadding: CGFloat,
+        sparklineSize: CGSize,
+        useEarbudPills: Bool
     ) -> some View {
         let subtitle = WidgetHonestyFormatter.compactSubtitle(
             for: dev,
             referenceDate: entry.date,
             language: entry.language
         )
+        let samples = entry.historyByDeviceID[dev.id] ?? []
+        let estimate = entry.estimatesByDeviceID[dev.id]
         let isPinned = entry.pinnedDeviceIDs.contains(dev.id)
         let cornerRadius: CGFloat = 9
 
-        return HStack(spacing: 8.5) {
-            AppleBatteryRingGauge(
+        return HStack(spacing: 8) {
+            WidgetBatteryRing(
                 device: dev,
                 diameter: ringDiameter,
-                lineWidth: ringLineWidth,
-                displayNameOverride: dev.displayName,
-                language: entry.language
+                lineWidth: ringLineWidth
             )
 
-            VStack(alignment: .leading, spacing: textSpacing) {
+            VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .center, spacing: 4) {
                     if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(isVibrantOrAccented ? .primary : Color.accentColor)
+                            .widgetAccentable()
                             .accessibilityHidden(true)
                     }
 
@@ -919,40 +1962,189 @@ struct OmniBatteryWidgetEntryView: View {
                         .truncationMode(.tail)
                 }
 
-                Text(subtitle.text)
-                    .font(.system(size: subtitleFontSize, weight: .regular, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        subtitle.isChargingHighlight
-                            ? Color(nsColor: .systemGreen)
-                            : .secondary
-                    )
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if useEarbudPills,
+                   !WidgetHonestyFormatter.isDimmedReadout(for: dev),
+                   let parts = dev.parts,
+                   hasVisibleEarbudParts(parts)
+                {
+                    earbudPartPills(parts, isDimmed: false, compact: false)
+                } else {
+                    Text(subtitle.text)
+                        .font(.system(size: subtitleFontSize, weight: .regular, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            subtitle.isChargingHighlight && !isVibrantOrAccented
+                                ? Color(nsColor: .systemGreen)
+                                : .secondary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
             .layoutPriority(1)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 3)
 
-            Text(WidgetHonestyFormatter.percentageText(for: dev))
-                .font(.system(size: percentageFontSize, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .foregroundStyle(WidgetHonestyFormatter.percentageColor(for: dev))
-                .lineLimit(1)
-                .layoutPriority(2)
+            if samples.count >= 2 {
+                widgetSparkline(for: dev, samples: samples, estimate: estimate, height: sparklineSize.height)
+                    .frame(width: sparklineSize.width, height: sparklineSize.height)
+            }
+
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(WidgetHonestyFormatter.percentageText(for: dev))
+                    .font(.system(size: percentageFontSize, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(
+                        WidgetHonestyFormatter.percentageColor(
+                            for: dev,
+                            isVibrantOrAccented: isVibrantOrAccented
+                        )
+                    )
+                    .lineLimit(1)
+
+                if let estimate {
+                    Text(WidgetHonestyFormatter.compactRemainingText(for: estimate))
+                        .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .layoutPriority(2)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, verticalPadding)
-        .background {
-            rowSurfaceBackground(cornerRadius: cornerRadius)
-        }
-        .overlay {
-            rowSurfaceStroke(cornerRadius: cornerRadius)
-        }
+        .background { cardSurfaceBackground(cornerRadius: cornerRadius) }
+        .overlay { cardSurfaceStroke(cornerRadius: cornerRadius) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(dev.displayName)
-        .accessibilityValue(rowAccessibilityValue(for: dev, subtitle: subtitle.text))
+        .accessibilityValue(rowAccessibilityValue(for: dev, subtitle: subtitle.text, estimate: estimate))
+    }
+
+    private func hasVisibleEarbudParts(_ parts: EarbudParts) -> Bool {
+        parts.left != nil || parts.right != nil || parts.case != nil
+    }
+
+    private func earbudPartPills(
+        _ parts: EarbudParts,
+        isDimmed: Bool,
+        compact: Bool
+    ) -> some View {
+        HStack(spacing: compact ? 3 : 4) {
+            if let left = parts.left {
+                let isAlert = !isDimmed && left <= 20
+                let tint: Color = isDimmed ? .secondary : AppleDesignTokens.partPillTint(for: left)
+                widgetMicroPill(
+                    "L \(left)%",
+                    tint: tint,
+                    isTintedBackground: isAlert,
+                    isAccentable: isAlert,
+                    compact: compact
+                )
+            }
+            if let right = parts.right {
+                let isAlert = !isDimmed && right <= 20
+                let tint: Color = isDimmed ? .secondary : AppleDesignTokens.partPillTint(for: right)
+                widgetMicroPill(
+                    "R \(right)%",
+                    tint: tint,
+                    isTintedBackground: isAlert,
+                    isAccentable: isAlert,
+                    compact: compact
+                )
+            }
+            if let casePct = parts.case {
+                let isAlert = !isDimmed && casePct <= 20
+                let tint: Color = isDimmed ? .secondary : AppleDesignTokens.partPillTint(for: casePct)
+                widgetMicroPill(
+                    OmniL10n.text(zh: "盒 \(casePct)%", en: "C \(casePct)%", language: entry.language),
+                    tint: tint,
+                    isTintedBackground: isAlert,
+                    isAccentable: isAlert,
+                    compact: compact
+                )
+            }
+        }
+    }
+
+    private func widgetSparkline(
+        for dev: UnifiedDeviceSnapshot,
+        samples: [BatteryHistorySample],
+        estimate: DischargeEstimate?,
+        height: CGFloat
+    ) -> some View {
+        let tint: Color = isVibrantOrAccented
+            ? .primary
+            : AppleDesignTokens.batteryTint(
+                percentage: dev.capacityPct,
+                chargingState: dev.chargingState,
+                presence: dev.presence,
+                isStale: dev.isStale,
+                hasKnownReading: dev.hasKnownReading
+            )
+        return AppleBatterySparkline(
+            samples: samples,
+            tint: tint,
+            height: height,
+            lineWidth: 1.35,
+            showAreaFill: !isVibrantOrAccented,
+            showTerminalDot: true,
+            estimate: estimate,
+            language: entry.language
+        )
+        .widgetAccentable()
+    }
+
+    private func widgetMicroPill(
+        _ text: String,
+        systemImage: String? = nil,
+        tint: Color = .secondary,
+        isTintedBackground: Bool = false,
+        isAccentable: Bool = false,
+        compact: Bool = false
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let effectiveForeground: Color = isVibrantOrAccented
+            ? (isAccentable ? .primary : .secondary)
+            : tint
+
+        return HStack(spacing: 2.5) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.system(size: compact ? 7.5 : 8, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+            }
+            Text(text)
+                .font(.system(size: compact ? 8.5 : 9, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .foregroundStyle(effectiveForeground)
+        .widgetAccentable(isAccentable)
+        .padding(.horizontal, compact ? 4.5 : 5.5)
+        .padding(.vertical, compact ? 1.5 : 1.75)
+        .background {
+            if !isVibrantOrAccented {
+                shape.fill(
+                    isTintedBackground
+                        ? tint.opacity(colorScheme == .dark ? 0.18 : 0.13)
+                        : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.065)
+                )
+            }
+        }
+        .overlay {
+            if isVibrantOrAccented || isHighContrast || reduceTransparency {
+                shape.strokeBorder(
+                    isVibrantOrAccented
+                        ? Color.primary.opacity(isHighContrast ? 0.34 : 0.18)
+                        : (isTintedBackground
+                            ? tint.opacity(0.45)
+                            : Color.primary.opacity(isHighContrast ? 0.28 : 0.16)),
+                    lineWidth: AppleDesignTokens.hairlineWidth
+                )
+            }
+        }
     }
 
     private func emptyWidgetStateView(compact: Bool) -> some View {
@@ -992,20 +2184,39 @@ struct OmniBatteryWidgetEntryView: View {
 
     private func rowAccessibilityValue(
         for device: UnifiedDeviceSnapshot,
-        subtitle: String
+        subtitle: String,
+        estimate: DischargeEstimate?
     ) -> String {
+        let base: String
         if device.hasKnownReading {
-            return OmniL10n.text(
+            base = OmniL10n.text(
                 zh: "\(device.capacityPct)%，\(subtitle)",
                 en: "\(device.capacityPct)%, \(subtitle)",
                 language: entry.language
             )
+        } else {
+            base = subtitle
         }
-        return subtitle
+        if let estimate {
+            let remaining = BatterySparklineFormatter.remainingTimeText(for: estimate, language: entry.language)
+            return OmniL10n.text(
+                zh: "\(base)，预计续航\(remaining)",
+                en: "\(base), estimated \(remaining)",
+                language: entry.language
+            )
+        }
+        return base
     }
 
     private func paddedDevices(count: Int) -> [UnifiedDeviceSnapshot?] {
-        var list: [UnifiedDeviceSnapshot?] = Array(entry.snapshot.devices.prefix(count)).map { Optional($0) }
+        paddedDevices(from: entry.snapshot.devices, count: count)
+    }
+
+    private func paddedDevices(
+        from source: [UnifiedDeviceSnapshot],
+        count: Int
+    ) -> [UnifiedDeviceSnapshot?] {
+        var list: [UnifiedDeviceSnapshot?] = Array(source.prefix(count)).map { Optional($0) }
         while list.count < count {
             list.append(nil)
         }
@@ -1016,12 +2227,9 @@ struct OmniBatteryWidgetEntryView: View {
         Circle()
             .stroke(
                 Color.primary.opacity(
-                    AppleDesignTokens.ringTrackOpacity(
-                        for: colorScheme,
-                        isHighContrast: isHighContrast
-                    )
+                    isHighContrast ? 0.22 : (colorScheme == .dark ? 0.12 : 0.09)
                 ),
-                lineWidth: lineWidth
+                style: StrokeStyle(lineWidth: lineWidth, dash: [3, 3])
             )
             .frame(width: diameter, height: diameter)
     }
@@ -1029,8 +2237,8 @@ struct OmniBatteryWidgetEntryView: View {
 
 // MARK: - Widget Entry Point
 
-/// Sandboxed macOS desktop widget bundle exposing Small, Medium, and Large Apple HIG battery views
-/// backed by first-party `AppIntentConfiguration`.
+/// Sandboxed macOS desktop widget bundle exposing Small, Medium, and Large Sonoma / Sequoia
+/// Apple HIG battery views backed by first-party `AppIntentConfiguration`.
 @main
 struct OmniBatteryWidget: Widget {
     /// Unique `WidgetKit` kind identifier registered with `chronod`.
@@ -1047,83 +2255,96 @@ struct OmniBatteryWidget: Widget {
             OmniBatteryWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("OmniBattery 电量 / Batteries")
-        .description("原生控制中心风格全设备电量圆环与紧凑列表，支持诚实休眠/过期降噪、置顶排序与无障碍高对比适配。 Apple-style battery rings & compact rows with honest cached states and high-contrast support.")
+        .description("原生 Sonoma / Sequoia 风格全设备电量：支持单设备聚光灯、2×2 Bento 四卡、1×4 圆环带、72h 放电折线与壁纸 Vibrant 融合。 Native Sonoma/Sequoia battery rings, 2×2 Bento cards, 72h sparklines, and Vibrant wallpaper tinting.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
 
 // MARK: - Xcode Canvas Previews
 
-#Preview("Small — 2×2 Honest Rings", as: .systemSmall) {
-    OmniBatteryWidget()
-} timeline: {
+private func previewEntry(
+    devices: [UnifiedDeviceSnapshot],
+    language: ResolvedLanguage,
+    layoutStyle: WidgetLayoutStyle = .adaptiveBento,
+    pinnedDeviceIDs: Set<String> = ["hid:3554:f503:vgn-dragonfly"]
+) -> OmniBatteryTimelineEntry {
     let nowUnix = UInt64(Date().timeIntervalSince1970)
-    let coldStartReceiver = UnifiedDeviceSnapshot(
-        id: "hid:1a2c:7fff:cold-start",
-        displayName: "2.4G 无线鼠标",
-        category: .mouse,
-        transport: .usb24g,
-        sourceDriver: "hub_core::compx",
-        capacityPct: 0,
-        voltageMv: nil,
-        parts: nil,
-        chargingState: .unknown,
-        chargingConfirmedAtUnix: nil,
-        presence: .asleep,
-        lastUpdatedUnix: nowUnix,
-        isStale: false,
-        hasKnownReading: false
-    )
-    let sampleDevices = Array(AppleDesignTokens.showcaseDevices(nowUnix: nowUnix, language: .zhHans).prefix(3)) + [coldStartReceiver]
-    OmniBatteryTimelineEntry(
+    var history: [String: [BatteryHistorySample]] = [:]
+    var estimates: [String: DischargeEstimate] = [:]
+    for dev in devices {
+        let samples = AppleDesignTokens.showcaseHistorySamples(for: dev, nowUnix: nowUnix)
+        if !samples.isEmpty {
+            history[dev.id] = samples
+            if dev.chargingState != .charging && dev.chargingState != .full,
+               let est = DischargeSlopeEstimator.estimate(from: samples)
+            {
+                estimates[dev.id] = est
+            }
+        }
+    }
+    return OmniBatteryTimelineEntry(
         date: .now,
         snapshot: UnifiedSnapshot(
             schemaVersion: UnifiedSnapshot.currentSchemaVersion,
             generatedAtUnix: nowUnix,
             hostName: "Mac mini M4",
-            devices: sampleDevices
+            devices: devices
         ),
-        configuration: OmniBatteryWidgetConfigurationIntent(),
-        activeFilterBadge: nil,
-        language: .zhHans,
-        pinnedDeviceIDs: ["hid:3554:f503:vgn-dragonfly"]
-    )
-}
-
-#Preview("Medium — 3-Row Compact Table (EN)", as: .systemMedium) {
-    OmniBatteryWidget()
-} timeline: {
-    let nowUnix = UInt64(Date().timeIntervalSince1970)
-    OmniBatteryTimelineEntry(
-        date: .now,
-        snapshot: UnifiedSnapshot(
-            schemaVersion: UnifiedSnapshot.currentSchemaVersion,
-            generatedAtUnix: nowUnix,
-            hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices(nowUnix: nowUnix, language: .en)
+        configuration: OmniBatteryWidgetConfigurationIntent(
+            focusMode: .lowestBatteryFirst,
+            layoutStyle: layoutStyle
         ),
-        configuration: OmniBatteryWidgetConfigurationIntent(),
         activeFilterBadge: nil,
-        language: .en,
-        pinnedDeviceIDs: ["hid:3554:f503:vgn-dragonfly"]
+        language: language,
+        pinnedDeviceIDs: pinnedDeviceIDs,
+        historyByDeviceID: history,
+        estimatesByDeviceID: estimates
     )
 }
 
-#Preview("Large — 7-Row Control Center Bento", as: .systemLarge) {
+#Preview("Small — Hero Spotlight", as: .systemSmall) {
     OmniBatteryWidget()
 } timeline: {
-    let nowUnix = UInt64(Date().timeIntervalSince1970)
-    OmniBatteryTimelineEntry(
-        date: .now,
-        snapshot: UnifiedSnapshot(
-            schemaVersion: UnifiedSnapshot.currentSchemaVersion,
-            generatedAtUnix: nowUnix,
-            hostName: "Mac mini M4",
-            devices: AppleDesignTokens.showcaseDevices(nowUnix: nowUnix, language: .zhHans)
-        ),
-        configuration: OmniBatteryWidgetConfigurationIntent(),
-        activeFilterBadge: nil,
+    let devices = Array(AppleDesignTokens.showcaseDevices(language: .zhHans).prefix(1))
+    previewEntry(devices: devices, language: .zhHans, layoutStyle: .adaptiveBento)
+}
+
+#Preview("Small — 2×2 Short-Name Rings", as: .systemSmall) {
+    OmniBatteryWidget()
+} timeline: {
+    let devices = Array(AppleDesignTokens.showcaseDevices(language: .zhHans).prefix(4))
+    previewEntry(devices: devices, language: .zhHans, layoutStyle: .classicRings)
+}
+
+#Preview("Medium — 2×2 Bento 4-Card", as: .systemMedium) {
+    OmniBatteryWidget()
+} timeline: {
+    let devices = Array(AppleDesignTokens.showcaseDevices(language: .zhHans).prefix(4))
+    previewEntry(devices: devices, language: .zhHans, layoutStyle: .adaptiveBento)
+}
+
+#Preview("Medium — 1×4 Classic Rings", as: .systemMedium) {
+    OmniBatteryWidget()
+} timeline: {
+    let devices = Array(AppleDesignTokens.showcaseDevices(language: .en).prefix(4))
+    previewEntry(devices: devices, language: .en, layoutStyle: .classicRings)
+}
+
+#Preview("Medium — 3-Row Telemetry Sparklines", as: .systemMedium) {
+    OmniBatteryWidget()
+} timeline: {
+    let devices = AppleDesignTokens.showcaseDevices(language: .en)
+    previewEntry(devices: devices, language: .en, layoutStyle: .telemetrySparklines)
+}
+
+#Preview("Large — Control Center Bento + Sparklines", as: .systemLarge) {
+    OmniBatteryWidget()
+} timeline: {
+    let devices = AppleDesignTokens.showcaseDevices(language: .zhHans)
+    previewEntry(
+        devices: devices,
         language: .zhHans,
+        layoutStyle: .adaptiveBento,
         pinnedDeviceIDs: ["hid:3554:f503:vgn-dragonfly", "bt:airpods-pro-2"]
     )
 }

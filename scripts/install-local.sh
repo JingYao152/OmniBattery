@@ -37,6 +37,11 @@ cat > "${UNSIGNED_WIDGET_ENT}" <<'PLIST'
 <dict>
     <key>com.apple.security.app-sandbox</key>
     <true/>
+    <key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+    <array>
+        <string>/Library/Group Containers/group.com.jingyao.omnibattery/</string>
+        <string>/Library/Application Support/OmniBattery/</string>
+    </array>
 </dict>
 </plist>
 PLIST
@@ -49,6 +54,21 @@ xattr -cr "${INSTALL_APP}"
 
 codesign --force --sign - --timestamp=none --options runtime --entitlements "${UNSIGNED_WIDGET_ENT}" "${WIDGET_APPEX}"
 codesign --force --sign - --timestamp=none --options runtime "${INSTALL_APP}"
+
+for target_path in "${WIDGET_APPEX}" "${INSTALL_APP}"; do
+  if codesign -d --entitlements :- "${target_path}" 2>/dev/null | grep -Fq "com.apple.security.application-groups"; then
+    echo "[ERR] Restricted com.apple.security.application-groups entitlement detected on ad-hoc signed ${target_path}!" >&2
+    exit 1
+  fi
+done
+WIDGET_ENT_DUMP="$(codesign -d --entitlements :- "${WIDGET_APPEX}" 2>/dev/null || true)"
+if ! grep -Fq "com.apple.security.app-sandbox" <<< "${WIDGET_ENT_DUMP}" \
+  || ! grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" <<< "${WIDGET_ENT_DUMP}" \
+  || ! grep -Fq "/Library/Group Containers/group.com.jingyao.omnibattery/" <<< "${WIDGET_ENT_DUMP}" \
+  || ! grep -Fq "/Library/Application Support/OmniBattery/" <<< "${WIDGET_ENT_DUMP}"; then
+  echo "[ERR] Unsigned widget extension missing read-only shared snapshot exception entitlements!" >&2
+  exit 1
+fi
 
 echo "[4/4] Verifying Universal slices, AppIcon.icns & signature, then launching..."
 codesign --verify --deep --strict "${INSTALL_APP}"

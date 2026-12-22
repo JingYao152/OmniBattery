@@ -212,7 +212,42 @@ public enum AppleDesignTokens: Sendable {
         }
     }
 
-    // MARK: - SF Symbols 6 Glyph & Localized Label Mapping
+    // MARK: - SF Symbols 6 Glyph, Apple Ecosystem & Localized Label Mapping
+
+    /// Evaluates whether `device` belongs to the Apple first-party ecosystem, covering primary
+    /// devices (Mac, iPhone, iPad, Apple Watch), Continuity BLE / `idevice::` transports, and
+    /// first-party accessories (AirPods, Beats, Magic Mouse/Keyboard/Trackpad, Apple Pencil, HomePod).
+    ///
+    /// - Parameter device: Normalized battery snapshot to inspect.
+    /// - Returns: `true` if `device` is an Apple ecosystem host or first-party accessory.
+    public static func isAppleEcosystemDevice(_ device: UnifiedDeviceSnapshot) -> Bool {
+        switch device.category {
+        case .mac, .phone, .tablet, .watch:
+            return true
+        default:
+            break
+        }
+
+        if device.sourceDriver == "macos::ContinuityBLE"
+            || device.sourceDriver.hasPrefix("idevice::")
+        {
+            return true
+        }
+
+        let normalizedName = normalizedDeviceName(device.displayName)
+        let appleAccessoryKeywords = [
+            "airpods",
+            "beats",
+            "powerbeats",
+            "magic mouse",
+            "magic keyboard",
+            "magic trackpad",
+            "妙控",
+            "apple pencil",
+            "homepod",
+        ]
+        return appleAccessoryKeywords.contains { normalizedName.contains($0) }
+    }
 
     /// Maps a `DeviceCategory` to its canonical SF Symbols 6 hierarchical symbol name.
     ///
@@ -245,6 +280,35 @@ public enum AppleDesignTokens: Sendable {
         case .other:
             return "dot.radiowaves.left.and.right"
         }
+    }
+
+    /// Maps a `UnifiedDeviceSnapshot` to a hardware-refined SF Symbols 6 glyph, specializing
+    /// Apple Pencil / stylus accessories (`"pencil.and.outline"`) and desktop Macs (`"macmini.fill"`,
+    /// `"macstudio.fill"`) while delegating all other devices to `symbolName(for: device.category)`.
+    ///
+    /// - Parameter device: Normalized device battery snapshot.
+    /// - Returns: SF Symbol identifier available on macOS 14.0+.
+    public static func symbolName(for device: UnifiedDeviceSnapshot) -> String {
+        let normalizedName = normalizedDeviceName(device.displayName)
+        if normalizedName.contains("pencil") || normalizedName.contains("stylus") {
+            return "pencil.and.outline"
+        }
+        if device.category == .mac {
+            if normalizedName.contains("mac mini") {
+                return "macmini.fill"
+            }
+            if normalizedName.contains("mac studio") {
+                return "macstudio.fill"
+            }
+        }
+        return symbolName(for: device.category)
+    }
+
+    private static func normalizedDeviceName(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+            .lowercased()
     }
 
     /// Maps a `DeviceCategory` to a concise localized display label.
