@@ -19,6 +19,95 @@ public struct ConnectedBluetoothMetadata: Sendable, Equatable {
     }
 }
 
+/// Canonical identity record extracted from `SPBluetoothDataType -json` (`device_connected` or
+/// `device_not_connected`) used for MAC-indexed accessory power recovery and unpair pruning.
+public struct BluetoothDeviceIdentity: Sendable, Equatable {
+    /// Canonical `bt:xx:xx:xx:xx:xx:xx` identifier.
+    public let canonicalID: String
+    /// User-configured or hardware Bluetooth display name (e.g. `"EDIFIER W820NB 双金标版"`).
+    public let displayName: String
+    /// Raw Bluetooth MAC address (e.g. `"CC:14:BC:D0:62:47"`).
+    public let address: String
+    /// Optional Bluetooth minor class/appearance string (e.g. `"Headset"`, `"Keyboard"`).
+    public let minorType: String?
+
+    /// Creates a `BluetoothDeviceIdentity`.
+    public init(canonicalID: String, displayName: String, address: String, minorType: String?) {
+        self.canonicalID = canonicalID
+        self.displayName = displayName
+        self.address = address
+        self.minorType = minorType
+    }
+}
+
+/// Dual-indexed Bluetooth inventory snapshot extracted from `SPBluetoothDataType -json`, supporting
+/// both unambiguous name lookup and exact MAC lookup while tracking active vs. paired devices.
+public struct BluetoothInventorySnapshot: Sendable, Equatable {
+    /// Unambiguous connected Bluetooth metadata keyed by lowercase trimmed display name.
+    public let connectedByName: [String: ConnectedBluetoothMetadata]
+    /// Connected and paired Bluetooth identities keyed by canonical `bt:xx:xx:xx:xx:xx:xx` ID.
+    public let byCanonicalID: [String: BluetoothDeviceIdentity]
+    /// Canonical `bt:` identifiers currently present under `device_connected`.
+    public let connectedCanonicalIDs: Set<String>
+    /// Canonical `bt:` identifiers present under either `device_connected` or `device_not_connected`.
+    public let pairedCanonicalIDs: Set<String>
+    /// `true` when freshly parsed from a live `SPBluetoothDataType` controller tree; `false` on
+    /// empty/timeout fallback so cache reconciliation never prunes paired devices on transient timeouts.
+    public let isAuthoritativeProfilerRead: Bool
+
+    /// Empty non-authoritative baseline inventory.
+    public static let empty = BluetoothInventorySnapshot(
+        connectedByName: [:],
+        byCanonicalID: [:],
+        connectedCanonicalIDs: [],
+        pairedCanonicalIDs: [],
+        isAuthoritativeProfilerRead: false
+    )
+
+    /// Creates a `BluetoothInventorySnapshot`.
+    public init(
+        connectedByName: [String: ConnectedBluetoothMetadata],
+        byCanonicalID: [String: BluetoothDeviceIdentity],
+        connectedCanonicalIDs: Set<String>,
+        pairedCanonicalIDs: Set<String>,
+        isAuthoritativeProfilerRead: Bool
+    ) {
+        self.connectedByName = connectedByName
+        self.byCanonicalID = byCanonicalID
+        self.connectedCanonicalIDs = connectedCanonicalIDs
+        self.pairedCanonicalIDs = pairedCanonicalIDs
+        self.isAuthoritativeProfilerRead = isAuthoritativeProfilerRead
+    }
+
+    /// Produces a safe fallback view when `system_profiler` times out: retains MAC/name/category
+    /// lookup tables so active `IOPowerSources` peripherals keep stable IDs and categories, while
+    /// clearing live connection assertions and disabling unpair pruning.
+    public func degradedForTimeoutFallback() -> BluetoothInventorySnapshot {
+        BluetoothInventorySnapshot(
+            connectedByName: connectedByName,
+            byCanonicalID: byCanonicalID,
+            connectedCanonicalIDs: [],
+            pairedCanonicalIDs: pairedCanonicalIDs,
+            isAuthoritativeProfilerRead: false
+        )
+    }
+}
+
+/// Combined L0 Bluetooth collection output carrying both normalized battery snapshots and the
+/// latest connected/paired Bluetooth inventory for `PeripheralBatteryCacheStore` reconciliation.
+public struct L0BluetoothCollectionResult: Sendable, Equatable {
+    /// Merged L0 Bluetooth battery snapshots.
+    public let devices: [UnifiedDeviceSnapshot]
+    /// Connected and paired Bluetooth device inventory.
+    public let inventory: BluetoothInventorySnapshot
+
+    /// Creates an `L0BluetoothCollectionResult`.
+    public init(devices: [UnifiedDeviceSnapshot], inventory: BluetoothInventorySnapshot) {
+        self.devices = devices
+        self.inventory = inventory
+    }
+}
+
 /// L0 Zero-TCC Bluetooth battery collector combining:
 /// 1. Direct IORegistry fast-read (`AppleDeviceManagementHIDEventService` / `IOBluetoothHIDDriver`)
 ///    for Apple Magic Keyboard / Magic Mouse / Magic Trackpad and classic Bluetooth HID peripherals
@@ -37,10 +126,14 @@ public struct ConnectedBluetoothMetadata: Sendable, Equatable {
 public actor SystemBTCollector {
     private static let systemProfilerURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
     private static let pmsetURL = URL(fileURLWithPath: "/usr/bin/pmset")
-    private static let profilerTimeoutSeconds: TimeInterval = 3.0
+    private static let profilerTimeoutSeconds: TimeInterval = 4.5
     private static let pmsetTimeoutSeconds: TimeInterval = 2.0
     /// `IOPowerSourcesPrivate.h` `kIOPSSourceOnlyAccessories` selector (`4`).
     private static let iopsSourceOnlyAccessories: Int32 = 4
+
+    /// Last valid Bluetooth inventory retained across transient `system_profiler` timeouts so
+    /// active `IOPowerSources` peripherals never suffer canonical ID or category flip-flops.
+    private var lastKnownInventory: BluetoothInventorySnapshot?
 
     /// Creates a new L0 zero-TCC `SystemBTCollector` actor instance.
     public init() {}
@@ -58,19 +151,27 @@ public actor SystemBTCollector {
     /// - Returns: Merged and normalized `UnifiedDeviceSnapshot` list for all connected L0 Bluetooth
     ///   peripherals reporting battery levels.
     public func collect() async -> [UnifiedDeviceSnapshot] {
+        await collectWithInventory().devices
+    }
+
+    /// Executes an asynchronous L0 Bluetooth collection pass and returns both merged battery
+    /// snapshots and the connected/paired Bluetooth inventory for offline cache reconciliation.
+    public func collectWithInventory() async -> L0BluetoothCollectionResult {
         let now = UInt64(Date().timeIntervalSince1970)
         let ioregDevices = Self.collectIORegistryMagicPeripherals(nowUnix: now)
-        let (profilerDevices, connectedMetadata) = await collectSystemProfilerBluetoothAndMetadata(nowUnix: now)
+        let (profilerDevices, inventory) = await collectSystemProfilerBluetoothAndInventory(nowUnix: now)
         let accessoryDevices = await collectAccessoryPowerSources(
-            connectedMetadata: connectedMetadata,
+            connectedMetadata: inventory.connectedByName,
+            inventory: inventory,
             nowUnix: now
         )
 
-        return Self.mergeL0BluetoothSnapshots(
+        let merged = Self.mergeL0BluetoothSnapshots(
             profilerDevices: profilerDevices,
             accessoryDevices: accessoryDevices,
             ioregDevices: ioregDevices
         )
+        return L0BluetoothCollectionResult(devices: merged, inventory: inventory)
     }
 
     /// Merges L0 Bluetooth snapshots across `SPBluetoothDataType`, `IOPowerSources` accessories,
@@ -190,24 +291,30 @@ public actor SystemBTCollector {
     public func collectSystemProfilerBluetooth(
         nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) async -> [UnifiedDeviceSnapshot] {
-        let (snapshots, _) = await collectSystemProfilerBluetoothAndMetadata(nowUnix: nowUnix)
+        let (snapshots, _) = await collectSystemProfilerBluetoothAndInventory(nowUnix: nowUnix)
         return snapshots
     }
 
-    private func collectSystemProfilerBluetoothAndMetadata(
+    private func collectSystemProfilerBluetoothAndInventory(
         nowUnix: UInt64
-    ) async -> ([UnifiedDeviceSnapshot], [String: ConnectedBluetoothMetadata]) {
+    ) async -> ([UnifiedDeviceSnapshot], BluetoothInventorySnapshot) {
         let result = await SubprocessRunner.run(
             executableURL: Self.systemProfilerURL,
             arguments: ["SPBluetoothDataType", "-json"],
             timeoutSeconds: Self.profilerTimeoutSeconds
         )
         guard !result.timedOut, result.terminationStatus == 0, !result.stdout.isEmpty else {
-            return ([], [:])
+            let fallback = lastKnownInventory?.degradedForTimeoutFallback() ?? .empty
+            return ([], fallback)
         }
         let snapshots = Self.parseSystemProfilerJSON(result.stdout, nowUnix: nowUnix)
-        let metadata = Self.extractConnectedBluetoothMetadata(result.stdout)
-        return (snapshots, metadata)
+        let inventory = Self.extractBluetoothInventory(result.stdout)
+        if inventory.isAuthoritativeProfilerRead {
+            lastKnownInventory = inventory
+            return (snapshots, inventory)
+        }
+        let fallback = lastKnownInventory?.degradedForTimeoutFallback() ?? inventory
+        return (snapshots, fallback)
     }
 
     /// Reads connected macOS Accessory Power Sources via `IOPSCopyPowerSourcesByType(4)` (`< 0.3ms`,
@@ -215,10 +322,12 @@ public actor SystemBTCollector {
     ///
     /// - Parameters:
     ///   - connectedMetadata: Connected Bluetooth MAC & `device_minorType` lookup keyed by lowercase name.
+    ///   - inventory: Optional dual-indexed Bluetooth inventory enabling MAC-based empty-name recovery.
     ///   - nowUnix: Current Unix timestamp in seconds.
     /// - Returns: Normalized accessory snapshots.
     public func collectAccessoryPowerSources(
         connectedMetadata: [String: ConnectedBluetoothMetadata] = [:],
+        inventory: BluetoothInventorySnapshot? = nil,
         nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) async -> [UnifiedDeviceSnapshot] {
         if let descriptions = Self.copyAccessoryPowerSourceDescriptions() {
@@ -227,6 +336,7 @@ public actor SystemBTCollector {
                 if let snap = Self.parseAccessoryPowerSourceDescription(
                     desc,
                     connectedMetadata: connectedMetadata,
+                    inventory: inventory,
                     nowUnix: nowUnix
                 ), byId[snap.id] == nil {
                     byId[snap.id] = snap
@@ -302,6 +412,7 @@ public actor SystemBTCollector {
     public nonisolated static func parseAccessoryPowerSourceDescription(
         _ desc: [String: Any],
         connectedMetadata: [String: ConnectedBluetoothMetadata] = [:],
+        inventory: BluetoothInventorySnapshot? = nil,
         nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) -> UnifiedDeviceSnapshot? {
         if let isPresent = desc[kIOPSIsPresentKey as String] as? Bool, !isPresent {
@@ -321,10 +432,7 @@ public actor SystemBTCollector {
             return nil
         }
 
-        guard let rawName = (desc[kIOPSNameKey as String] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawName.isEmpty,
-              let cur = integerValue(desc[kIOPSCurrentCapacityKey as String]),
+        guard let cur = integerValue(desc[kIOPSCurrentCapacityKey as String]),
               let max = integerValue(desc[kIOPSMaxCapacityKey as String]),
               max > 0,
               cur >= 0
@@ -336,22 +444,41 @@ public actor SystemBTCollector {
         guard (0...100).contains(pctInt) else { return nil }
         let pct = UInt8(pctInt)
 
-        let meta = connectedMetadata[rawName.lowercased()]
+        let rawAccID = (desc["Accessory Identifier"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalAccMAC: String? = {
+            guard let rawAccID, !rawAccID.isEmpty else { return nil }
+            let hexOnly = rawAccID.filter(\.isHexDigit)
+            guard hexOnly.count == 12, !rawAccID.contains("-") else { return nil }
+            return canonicalBluetoothID(from: rawAccID, fallbackName: rawAccID)
+        }()
+
+        let identityByMAC = canonicalAccMAC.flatMap { inventory?.byCanonicalID[$0] }
+        let rawName = ((desc[kIOPSNameKey as String] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = !rawName.isEmpty
+            ? rawName
+            : (identityByMAC?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        guard !effectiveName.isEmpty else {
+            return nil
+        }
+
+        let nameLookupMap = connectedMetadata.isEmpty
+            ? (inventory?.connectedByName ?? [:])
+            : connectedMetadata
+        let metaByName = nameLookupMap[effectiveName.lowercased()]
+        let resolvedAddress = identityByMAC?.address ?? metaByName?.address
+        let resolvedMinorType = identityByMAC?.minorType ?? metaByName?.minorType
+
         let normalizedId: String
-        if let addr = meta?.address?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
-            normalizedId = canonicalBluetoothID(from: addr, fallbackName: rawName)
-        } else if let accID = (desc["Accessory Identifier"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !accID.isEmpty
-        {
-            let hexOnly = accID.filter(\.isHexDigit)
-            if hexOnly.count == 12 && !accID.contains("-") {
-                normalizedId = canonicalBluetoothID(from: accID, fallbackName: rawName)
-            } else {
-                normalizedId = "bt:acc:\(accID.lowercased())"
-            }
+        if let addr = resolvedAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
+            normalizedId = canonicalBluetoothID(from: addr, fallbackName: effectiveName)
+        } else if let canonicalAccMAC {
+            normalizedId = canonicalAccMAC
+        } else if let accID = rawAccID, !accID.isEmpty {
+            normalizedId = "bt:acc:\(accID.lowercased())"
         } else {
-            normalizedId = canonicalBluetoothID(from: rawName, fallbackName: rawName)
+            normalizedId = canonicalBluetoothID(from: effectiveName, fallbackName: effectiveName)
         }
 
         let transportLower = transportRaw.lowercased()
@@ -369,8 +496,8 @@ public actor SystemBTCollector {
         let accessoryCategory = (desc["Accessory Category"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let category = resolveAccessoryCategory(
-            name: rawName,
-            bluetoothMinorType: meta?.minorType,
+            name: effectiveName,
+            bluetoothMinorType: resolvedMinorType,
             accessoryCategory: accessoryCategory
         )
 
@@ -393,7 +520,7 @@ public actor SystemBTCollector {
 
         return UnifiedDeviceSnapshot(
             id: normalizedId,
-            displayName: rawName,
+            displayName: effectiveName,
             category: category,
             transport: transport,
             sourceDriver: "macos::IOPowerSourcesAccessory",
@@ -507,39 +634,101 @@ public actor SystemBTCollector {
     public nonisolated static func extractConnectedBluetoothMetadata(
         _ data: Data
     ) -> [String: ConnectedBluetoothMetadata] {
+        extractBluetoothInventory(data).connectedByName
+    }
+
+    /// Extracts a dual-indexed `BluetoothInventorySnapshot` (by canonical MAC and unambiguous
+    /// connected name) across both `device_connected` and `device_not_connected` sections of
+    /// `system_profiler SPBluetoothDataType -json`.
+    ///
+    /// - Parameter data: Raw JSON bytes from `system_profiler SPBluetoothDataType -json`.
+    /// - Returns: Normalized `BluetoothInventorySnapshot`.
+    public nonisolated static func extractBluetoothInventory(
+        _ data: Data
+    ) -> BluetoothInventorySnapshot {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let items = root["SPBluetoothDataType"] as? [[String: Any]]
+              let items = root["SPBluetoothDataType"] as? [[String: Any]],
+              !items.isEmpty
         else {
-            return [:]
+            return .empty
         }
 
         var byName: [String: ConnectedBluetoothMetadata] = [:]
         var ambiguousNames: Set<String> = []
+        var byCanonicalID: [String: BluetoothDeviceIdentity] = [:]
+        var connectedIDs: Set<String> = []
+        var pairedIDs: Set<String> = []
 
         for controller in items {
-            guard let connectedList = controller["device_connected"] as? [[String: [String: Any]]] else {
-                continue
-            }
-            for entry in connectedList {
-                for (name, attrs) in entry {
-                    let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    guard !key.isEmpty, !ambiguousNames.contains(key) else { continue }
-                    let meta = ConnectedBluetoothMetadata(
-                        address: (attrs["device_address"] as? String)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-                        minorType: (attrs["device_minorType"] as? String)?
+            if let connectedList = controller["device_connected"] as? [[String: [String: Any]]] {
+                for entry in connectedList {
+                    for (rawName, attrs) in entry {
+                        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let key = trimmedName.lowercased()
+                        let rawAddr = (attrs["device_address"] as? String)?
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                    if byName[key] != nil {
-                        byName.removeValue(forKey: key)
-                        ambiguousNames.insert(key)
-                    } else {
-                        byName[key] = meta
+                        let minor = (attrs["device_minorType"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        if !key.isEmpty && !ambiguousNames.contains(key) {
+                            let meta = ConnectedBluetoothMetadata(address: rawAddr, minorType: minor)
+                            if byName[key] != nil {
+                                byName.removeValue(forKey: key)
+                                ambiguousNames.insert(key)
+                            } else {
+                                byName[key] = meta
+                            }
+                        }
+
+                        if let rawAddr, !rawAddr.isEmpty {
+                            let canonical = canonicalBluetoothID(from: rawAddr, fallbackName: trimmedName)
+                            connectedIDs.insert(canonical)
+                            pairedIDs.insert(canonical)
+                            byCanonicalID[canonical] = BluetoothDeviceIdentity(
+                                canonicalID: canonical,
+                                displayName: trimmedName,
+                                address: rawAddr,
+                                minorType: minor
+                            )
+                        }
+                    }
+                }
+            }
+
+            if let disconnectedList = controller["device_not_connected"] as? [[String: [String: Any]]] {
+                for entry in disconnectedList {
+                    for (rawName, attrs) in entry {
+                        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard let rawAddr = (attrs["device_address"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                              !rawAddr.isEmpty
+                        else {
+                            continue
+                        }
+                        let minor = (attrs["device_minorType"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let canonical = canonicalBluetoothID(from: rawAddr, fallbackName: trimmedName)
+                        pairedIDs.insert(canonical)
+                        if byCanonicalID[canonical] == nil {
+                            byCanonicalID[canonical] = BluetoothDeviceIdentity(
+                                canonicalID: canonical,
+                                displayName: trimmedName,
+                                address: rawAddr,
+                                minorType: minor
+                            )
+                        }
                     }
                 }
             }
         }
-        return byName
+
+        return BluetoothInventorySnapshot(
+            connectedByName: byName,
+            byCanonicalID: byCanonicalID,
+            connectedCanonicalIDs: connectedIDs,
+            pairedCanonicalIDs: pairedIDs,
+            isAuthoritativeProfilerRead: true
+        )
     }
 
     /// Parses an IORegistry property dictionary from `AppleDeviceManagementHIDEventService` or

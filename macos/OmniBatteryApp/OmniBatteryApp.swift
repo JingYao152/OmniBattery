@@ -10,6 +10,7 @@ struct OmniBatteryApp: App {
     @State private var store = BatteryDashboardStore()
 
     var body: some Scene {
+        let _ = appDelegate.bind(store: store)
         MenuBarExtra {
             MenuBarPopoverView(store: store)
         } label: {
@@ -104,13 +105,28 @@ private struct MenuBarStatusLabel: View {
     }
 }
 
-/// Lifecycle delegate performing startup self-healing for `WidgetKit` extension processes.
+/// Lifecycle delegate performing startup self-healing for `WidgetKit` extension processes and
+/// surfacing the Preferences window when the user reopens `OmniBattery.app` from Finder / Spotlight.
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let widgetBundleIdentifier = "com.jingyao.omnibattery.widget"
+    private weak var store: BatteryDashboardStore?
+
+    /// Binds the active `BatteryDashboardStore` so app-reopen events can present `SettingsView`.
+    func bind(store: BatteryDashboardStore) {
+        self.store = store
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         PinnedMenuBarStatusController.shared.tearDownStatusItem()
         terminateStaleWidgetExtensionProcesses()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let store {
+            SettingsWindowController.shared.show(rootView: SettingsView(store: store))
+        }
+        return true
     }
 
     /// Terminates any lingering old-version widget extension processes after in-place app updates
