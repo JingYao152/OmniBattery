@@ -143,11 +143,7 @@ impl ScanByteCandidate {
     /// Converts a [`BatteryCandidate`] from `UnknownDeviceInspector` into a wire-format
     /// [`ScanByteCandidate`] tagged with receiver USB identity metadata.
     pub fn from_inspector(dev: &LogicalDevice, candidate: &BatteryCandidate) -> Self {
-        let product_name = if dev.product.trim().is_empty() {
-            format!("USB HID {:04X}:{:04X}", dev.vendor_id, dev.product_id)
-        } else {
-            dev.product.clone()
-        };
+        let product_name = crate::device_naming::resolve_unknown_scanner_label(dev);
         Self {
             vendor_id: dev.vendor_id,
             product_id: dev.product_id,
@@ -479,11 +475,7 @@ impl UnknownScanStateMachine {
                     dev.vendor_id, dev.product_id, dev.serial
                 )
             };
-            let product_name = if dev.product.trim().is_empty() {
-                format!("USB HID {:04X}:{:04X}", dev.vendor_id, dev.product_id)
-            } else {
-                dev.product.clone()
-            };
+            let product_name = crate::device_naming::resolve_unknown_scanner_label(dev);
 
             discovered.push(UnknownScanCandidate {
                 id,

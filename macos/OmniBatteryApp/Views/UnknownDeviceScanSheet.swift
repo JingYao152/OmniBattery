@@ -95,11 +95,35 @@ public struct CandidateBatteryByte: Identifiable, Equatable, Sendable {
         )
     }
 
-    /// Converts this candidate into a persisted `BoundUnknownHIDRule`.
-    public func toBoundRule() -> BoundUnknownHIDRule {
-        BoundUnknownHIDRule(
+    /// Returns a copy of this candidate with an updated user-confirmed or auto-recognized `deviceLabel`.
+    public func withDeviceLabel(_ customLabel: String) -> CandidateBatteryByte {
+        let trimmed = customLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CandidateBatteryByte(
             id: id,
-            deviceLabel: deviceLabel,
+            deviceLabel: trimmed.isEmpty ? deviceLabel : trimmed,
+            vidPidHex: vidPidHex,
+            usagePageHex: usagePageHex,
+            usageHex: usageHex,
+            reportIdHex: reportIdHex,
+            reportKind: reportKind,
+            readLength: readLength,
+            byteOffset: byteOffset,
+            interpretedPct: interpretedPct,
+            voltageMv: voltageMv,
+            confidence: confidence,
+            frameBytes: frameBytes,
+            isLiveTelemetry: isLiveTelemetry,
+            category: category
+        )
+    }
+
+    /// Converts this candidate into a persisted `BoundUnknownHIDRule`.
+    public func toBoundRule(deviceLabelOverride: String? = nil) -> BoundUnknownHIDRule {
+        let resolvedLabel = deviceLabelOverride?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return BoundUnknownHIDRule(
+            id: id,
+            deviceLabel: (resolvedLabel?.isEmpty == false) ? resolvedLabel! : deviceLabel,
             vidPidHex: vidPidHex,
             usagePageHex: usagePageHex,
             reportIdHex: reportIdHex,
@@ -263,9 +287,12 @@ struct ReceiverScannerSettingsSection: View {
                 ForEach(candidates) { candidate in
                     ReceiverCandidateRow(
                         candidate: candidate,
+                        recognizedCatalog: preferences.recognizedHardwareNames,
                         l10n: l10n,
                         isBinding: bindingCandidateID == candidate.id,
-                        onBind: { bindCandidate(candidate) }
+                        onBind: { filledLabel in
+                            bindCandidate(candidate, filledLabel: filledLabel)
+                        }
                     )
                 }
             } else if hasCompletedRealScan && !isScanning {
@@ -411,29 +438,31 @@ struct ReceiverScannerSettingsSection: View {
         }
     }
 
-    private func bindCandidate(_ candidate: CandidateBatteryByte) {
+    private func bindCandidate(_ candidate: CandidateBatteryByte, filledLabel: String) {
         guard bindingCandidateID == nil else { return }
         bindingCandidateID = candidate.id
+        let trimmedLabel = filledLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = trimmedLabel.isEmpty ? candidate.deviceLabel : trimmedLabel
 
         Task { @MainActor in
             defer { bindingCandidateID = nil }
 
             if let raw = rawCandidatesByID[candidate.id] {
-                let resp = store.bindCustomHIDCandidate(raw)
+                let resp = store.bindCustomHIDCandidate(raw, deviceLabel: effectiveLabel)
                 guard let resp, resp.status != .error else {
                     isStatusBannerError = true
                     statusBannerText = resp?.error ?? l10n.text(
-                        zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
-                        en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                        zh: "绑定「\(effectiveLabel)」失败，请重试",
+                        en: "Failed to bind “\(effectiveLabel)”. Please retry."
                     )
                     return
                 }
-                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                preferences.saveBoundHIDRule(candidate.toBoundRule(deviceLabelOverride: effectiveLabel))
                 stopScan(markCompleted: false)
                 isStatusBannerError = false
                 statusBannerText = l10n.text(
-                    zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
-                    en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+                    zh: "已绑定「\(effectiveLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
+                    en: "Bound “\(effectiveLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
                 )
                 await store.refreshNow(userInitiated: false)
                 return
@@ -444,11 +473,11 @@ struct ReceiverScannerSettingsSection: View {
                     candidates.removeAll { !$0.isLiveTelemetry }
                     return
                 }
-                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                preferences.saveBoundHIDRule(candidate.toBoundRule(deviceLabelOverride: effectiveLabel))
                 isStatusBannerError = false
                 statusBannerText = l10n.text(
-                    zh: "已保存预览绑定「\(candidate.deviceLabel)」(\(candidate.interpretedPct)%)",
-                    en: "Saved preview binding for “\(candidate.deviceLabel)” (\(candidate.interpretedPct)%)"
+                    zh: "已保存预览绑定「\(effectiveLabel)」(\(candidate.interpretedPct)%)",
+                    en: "Saved preview binding for “\(effectiveLabel)” (\(candidate.interpretedPct)%)"
                 )
                 return
             }
@@ -459,8 +488,8 @@ struct ReceiverScannerSettingsSection: View {
             else {
                 isStatusBannerError = true
                 statusBannerText = l10n.text(
-                    zh: "无法解析「\(candidate.deviceLabel)」的 HID 描述符",
-                    en: "Unable to parse HID descriptor for “\(candidate.deviceLabel)”"
+                    zh: "无法解析「\(effectiveLabel)」的 HID 描述符",
+                    en: "Unable to parse HID descriptor for “\(effectiveLabel)”"
                 )
                 return
             }
@@ -479,23 +508,23 @@ struct ReceiverScannerSettingsSection: View {
             let resp = store.bindCustomHIDRule(
                 vendorID: vid,
                 productID: pid,
-                deviceLabel: candidate.deviceLabel,
+                deviceLabel: effectiveLabel,
                 profile: profile
             )
             guard let resp, resp.status != .error else {
                 isStatusBannerError = true
                 statusBannerText = resp?.error ?? l10n.text(
-                    zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
-                    en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                    zh: "绑定「\(effectiveLabel)」失败，请重试",
+                    en: "Failed to bind “\(effectiveLabel)”. Please retry."
                 )
                 return
             }
-            preferences.saveBoundHIDRule(candidate.toBoundRule())
+            preferences.saveBoundHIDRule(candidate.toBoundRule(deviceLabelOverride: effectiveLabel))
             stopScan(markCompleted: false)
             isStatusBannerError = false
             statusBannerText = l10n.text(
-                zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
-                en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+                zh: "已绑定「\(effectiveLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
+                en: "Bound “\(effectiveLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
             )
             await store.refreshNow(userInitiated: false)
         }
@@ -641,9 +670,12 @@ struct UnknownDeviceScanSheet: View {
                         ForEach(candidates) { candidate in
                             ReceiverCandidateRow(
                                 candidate: candidate,
+                                recognizedCatalog: preferences.recognizedHardwareNames,
                                 l10n: l10n,
                                 isBinding: bindingCandidateID == candidate.id,
-                                onBind: { bindCandidate(candidate) }
+                                onBind: { filledLabel in
+                                    bindCandidate(candidate, filledLabel: filledLabel)
+                                }
                             )
                         }
                     } else if hasCompletedRealScan && !isScanning {
@@ -793,42 +825,45 @@ struct UnknownDeviceScanSheet: View {
         }
     }
 
-    private func bindCandidate(_ candidate: CandidateBatteryByte) {
+    private func bindCandidate(_ candidate: CandidateBatteryByte, filledLabel: String) {
         guard bindingCandidateID == nil else { return }
         bindingCandidateID = candidate.id
+        let trimmedLabel = filledLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = trimmedLabel.isEmpty ? candidate.deviceLabel : trimmedLabel
+        let namedCandidate = candidate.withDeviceLabel(effectiveLabel)
 
         Task { @MainActor in
             defer { bindingCandidateID = nil }
 
-            if !candidate.isLiveTelemetry {
+            if !namedCandidate.isLiveTelemetry {
                 guard isShowcasePreview else {
                     candidates.removeAll { !$0.isLiveTelemetry }
                     return
                 }
-                preferences.saveBoundHIDRule(candidate.toBoundRule())
+                preferences.saveBoundHIDRule(namedCandidate.toBoundRule())
                 isStatusBannerError = false
                 statusBannerText = l10n.text(
-                    zh: "已保存预览绑定「\(candidate.deviceLabel)」(\(candidate.interpretedPct)%)",
-                    en: "Saved preview binding for “\(candidate.deviceLabel)” (\(candidate.interpretedPct)%)"
+                    zh: "已保存预览绑定「\(effectiveLabel)」(\(namedCandidate.interpretedPct)%)",
+                    en: "Saved preview binding for “\(effectiveLabel)” (\(namedCandidate.interpretedPct)%)"
                 )
                 return
             }
 
-            let bound = await driver.bindRule(candidate)
+            let bound = await driver.bindRule(namedCandidate)
             guard bound else {
                 isStatusBannerError = true
                 statusBannerText = l10n.text(
-                    zh: "绑定「\(candidate.deviceLabel)」失败，请重试",
-                    en: "Failed to bind “\(candidate.deviceLabel)”. Please retry."
+                    zh: "绑定「\(effectiveLabel)」失败，请重试",
+                    en: "Failed to bind “\(effectiveLabel)”. Please retry."
                 )
                 return
             }
-            preferences.saveBoundHIDRule(candidate.toBoundRule())
+            preferences.saveBoundHIDRule(namedCandidate.toBoundRule())
             stopScan(markCompleted: false)
             isStatusBannerError = false
             statusBannerText = l10n.text(
-                zh: "已绑定「\(candidate.deviceLabel)」(Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)",
-                en: "Bound “\(candidate.deviceLabel)” (Offset #\(candidate.byteOffset) · \(candidate.interpretedPct)%)"
+                zh: "已绑定「\(effectiveLabel)」(Offset #\(namedCandidate.byteOffset) · \(namedCandidate.interpretedPct)%)",
+                en: "Bound “\(effectiveLabel)” (Offset #\(namedCandidate.byteOffset) · \(namedCandidate.interpretedPct)%)"
             )
         }
     }
@@ -1017,8 +1052,9 @@ private struct ReceiverScannerSubheaderRow: View {
     }
 }
 
-/// Native macOS settings row presenting a discovered candidate battery percentage with a
-/// human-centric right-side percentage + "Bind" action and collapsed-by-default raw hex disclosure.
+/// Native macOS settings row presenting a discovered candidate battery percentage with an
+/// auto-recognized, pre-filled editable device name input field, right-side percentage + "Bind"
+/// action, and collapsed-by-default raw hex disclosure.
 private struct ReceiverCandidateRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1026,14 +1062,19 @@ private struct ReceiverCandidateRow: View {
 
     /// Candidate battery byte telemetry entry.
     let candidate: CandidateBatteryByte
+    /// Cross-transport `"0xVID:0xPID"` model catalog for auto-recognizing paired 2.4GHz peripherals.
+    let recognizedCatalog: [String: String]
     /// Observable bilingual localization controller.
     @Bindable var l10n: OmniL10n
     /// Disables the Bind button while persistence is in flight.
     let isBinding: Bool
-    /// Invoked when the user confirms binding this candidate percentage.
-    let onBind: () -> Void
+    /// Invoked with the filled device name when the user confirms binding this candidate percentage.
+    let onBind: (String) -> Void
 
+    @State private var draftDeviceLabel = ""
+    @State private var hasManualEdit = false
     @State private var isRawHexExpanded = false
+    @FocusState private var isNameFieldFocused: Bool
 
     private var isHighContrast: Bool {
         colorSchemeContrast == .increased
@@ -1043,21 +1084,108 @@ private struct ReceiverCandidateRow: View {
         isHighContrast ? Color.primary.opacity(0.84) : Color.secondary
     }
 
+    private var autoRecognizedLabel: String {
+        guard candidate.isLiveTelemetry else { return candidate.deviceLabel }
+        return DeviceNameRecognizer.recognizeScannerCandidateName(
+            rawProductName: candidate.deviceLabel,
+            vidPidHex: candidate.vidPidHex,
+            category: candidate.category,
+            recognizedCatalog: recognizedCatalog,
+            language: l10n.resolved
+        )
+    }
+
+    private var canRefillRecognizedLabel: Bool {
+        draftDeviceLabel.trimmingCharacters(in: .whitespacesAndNewlines) != autoRecognizedLabel
+    }
+
+    private var wasUpgradedFromRawDescriptor: Bool {
+        autoRecognizedLabel != candidate.deviceLabel
+    }
+
+    private var effectiveCategory: DeviceCategory {
+        let label = draftDeviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty {
+            let inferred = ReceiverScannerHelper.inferCategory(from: label)
+            if inferred != .mouse || label.lowercased().contains("mouse") || label.contains("鼠标") {
+                return inferred
+            }
+        }
+        return candidate.category
+    }
+
     var body: some View {
+        let fieldShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: AppleDesignTokens.symbolName(for: candidate.category))
+                Image(systemName: AppleDesignTokens.symbolName(for: effectiveCategory))
                     .font(.system(size: 15, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(isHighContrast ? Color.primary : Color.secondary)
                     .frame(width: 22, alignment: .center)
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(candidate.deviceLabel)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        TextField(autoRecognizedLabel, text: $draftDeviceLabel)
+                            .textFieldStyle(.plain)
                             .font(.system(size: 12.5, weight: .medium))
-                            .lineLimit(1)
+                            .focused($isNameFieldFocused)
+                            .onChange(of: draftDeviceLabel) { _, newValue in
+                                if newValue != autoRecognizedLabel {
+                                    hasManualEdit = true
+                                }
+                            }
+                            .onSubmit {
+                                commitBind()
+                            }
+                            .accessibilityLabel(
+                                l10n.text(
+                                    zh: "绑定设备名称（已自动识别填写）",
+                                    en: "Bound Device Name (Auto-filled)"
+                                )
+                            )
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background {
+                                if reduceTransparency {
+                                    fieldShape.fill(Color(nsColor: .textBackgroundColor))
+                                } else {
+                                    fieldShape.fill(
+                                        Color(nsColor: .textBackgroundColor)
+                                            .opacity(colorScheme == .dark ? 0.55 : 0.78)
+                                    )
+                                }
+                            }
+                            .overlay {
+                                fieldShape.strokeBorder(
+                                    isNameFieldFocused
+                                        ? Color.accentColor.opacity(isHighContrast ? 0.95 : 0.72)
+                                        : Color.primary.opacity(isHighContrast ? 0.34 : (colorScheme == .dark ? 0.20 : 0.14)),
+                                    lineWidth: isNameFieldFocused ? 1.2 : 0.5
+                                )
+                            }
+
+                        if canRefillRecognizedLabel {
+                            Button {
+                                hasManualEdit = false
+                                draftDeviceLabel = autoRecognizedLabel
+                            } label: {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help(
+                                l10n.text(
+                                    zh: "自动识别并填入「\(autoRecognizedLabel)」",
+                                    en: "Auto-Fill “\(autoRecognizedLabel)”"
+                                )
+                            )
+                            .accessibilityLabel(
+                                l10n.text(zh: "自动识别设备名", en: "Auto-Fill Device Name")
+                            )
+                        }
 
                         if !candidate.isLiveTelemetry {
                             Text(l10n.text(zh: "预览样本", en: "Demo"))
@@ -1066,11 +1194,25 @@ private struct ReceiverCandidateRow: View {
                         }
                     }
 
-                    Text("\(candidate.vidPidHex) · Report \(candidate.reportIdHex) · Offset #\(candidate.byteOffset)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(secondaryForeground)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text("\(candidate.vidPidHex) · Report \(candidate.reportIdHex) · Offset #\(candidate.byteOffset)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(secondaryForeground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if wasUpgradedFromRawDescriptor && !canRefillRecognizedLabel {
+                            Text(l10n.text(zh: "已自动识别", en: "Auto-filled"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .help(
+                                    l10n.text(
+                                        zh: "原始 USB 描述符：\(candidate.deviceLabel)",
+                                        en: "Raw USB descriptor: \(candidate.deviceLabel)"
+                                    )
+                                )
+                        }
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -1089,7 +1231,7 @@ private struct ReceiverCandidateRow: View {
                     .frame(width: 44)
                 }
 
-                Button(l10n.text(zh: "绑定", en: "Bind"), action: onBind)
+                Button(l10n.text(zh: "绑定", en: "Bind"), action: commitBind)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(isBinding)
@@ -1106,6 +1248,21 @@ private struct ReceiverCandidateRow: View {
             .padding(.leading, 32)
         }
         .padding(.vertical, 2)
+        .onAppear {
+            if draftDeviceLabel.isEmpty {
+                draftDeviceLabel = autoRecognizedLabel
+            }
+        }
+        .onChange(of: autoRecognizedLabel) { _, updated in
+            if !hasManualEdit {
+                draftDeviceLabel = updated
+            }
+        }
+    }
+
+    private func commitBind() {
+        let trimmed = draftDeviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        onBind(trimmed.isEmpty ? autoRecognizedLabel : trimmed)
     }
 
     private var rawHexPayloadView: some View {

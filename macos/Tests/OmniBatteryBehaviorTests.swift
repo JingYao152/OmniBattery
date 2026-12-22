@@ -66,6 +66,11 @@ private final class MockNotificationPoster: NotificationPosting, @unchecked Send
 /// 13. Rust FFI `conflictProcess` JSON decoding, cross-channel merge preservation, and showcase sparkline wiring.
 /// 14. L0 `SystemBTCollector` BLE Accessory Power Sources (`IOPSCopyPowerSourcesByType(4)` & `pmset -g accps` fallback),
 ///     composite-HID keyboard category correction via `SPBluetoothDataType`, and AirPods `parts` preservation.
+/// 15. `LSUIElement` Preferences window presentation policy and 4-channel `powerd` accessory notifications.
+/// 16. MAC-indexed empty-name `IOPowerSources` headset recovery and `PeripheralBatteryCacheStore` disconnect retention.
+/// 17. `DeviceNameRecognizer` & `DevicePresentationPreferences` automatic peripheral model-name recognition,
+///     BLE protocol/slot suffix stripping, cross-transport `SPBluetoothDataType` `0xVID:0xPID` resolution,
+///     scanner candidate auto-fill naming, and custom alias precedence.
 @MainActor
 private enum OmniBatteryBehaviorTests {
     private static func makeDevice(
@@ -1748,7 +1753,193 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle")
     }
 
-    /// 17. Verifies Liquid Glass design system enhancements: `OmniL10nStore` atomic `ui-language.v1.json`
+    /// 17. Verifies `DeviceNameRecognizer` BLE suffix normalization (`AULA-S99-5.2-1` -> `AULA S99`,
+    /// `AULA-F87Pro 5.0` -> `AULA F87Pro`), personalized & edition name preservation
+    /// (`EDIFIER W820NB 双金标版`, `鏡妖的AirPods Pro`, `WH-1000XM5`), cross-transport `SPBluetoothDataType`
+    /// `0xVID:0xPID` catalog extraction (`0x1A2C:0x7FFF` -> `AULA S99`), unknown 2.4GHz scanner candidate
+    /// auto-fill naming, and `DevicePresentationPreferences` toggle & custom-alias precedence.
+    private static func testAutomaticDeviceNameRecognitionAndScannerAutoFill() throws {
+        // 17a. BLE multi-host slot / protocol suffixes and OEM chip vendor prefixes.
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("AULA-S99-5.2-1") == "AULA S99",
+            "Expected AULA-S99-5.2-1 -> AULA S99, got \(DeviceNameRecognizer.cleanHardwareName("AULA-S99-5.2-1"))"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("AULA-F87Pro 5.0 ") == "AULA F87Pro",
+            "Expected AULA-F87Pro 5.0 -> AULA F87Pro, got \(DeviceNameRecognizer.cleanHardwareName("AULA-F87Pro 5.0 "))"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("NuPhy Air75 V2-BT1") == "NuPhy Air75 V2",
+            "Expected NuPhy Air75 V2-BT1 -> NuPhy Air75 V2"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("MX Master 3S BLE") == "MX Master 3S",
+            "Expected MX Master 3S BLE -> MX Master 3S"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("Compx VGN Mouse 2.4G Receiver") == "VGN Mouse",
+            "Expected Compx VGN Mouse 2.4G Receiver -> VGN Mouse"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("compx VGN F1 PRO MAX") == "VGN F1 PRO MAX",
+            "Expected compx VGN F1 PRO MAX -> VGN F1 PRO MAX"
+        )
+
+        // 17b. Preserves clean product editions, hyphenated model codes, and personalized Apple names.
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("EDIFIER W820NB 双金标版") == "EDIFIER W820NB 双金标版",
+            "Must preserve localized product edition name verbatim"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("WH-1000XM5") == "WH-1000XM5",
+            "Must preserve legitimate hyphenated model identifiers"
+        )
+        expect(
+            DeviceNameRecognizer.cleanHardwareName("鏡妖的AirPods Pro") == "鏡妖的AirPods Pro",
+            "Must preserve user-personalized Apple peripheral names"
+        )
+
+        // 17c. Cross-transport SPBluetoothDataType 0xVID:0xPID extraction & collision rejection.
+        let profilerJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "AULA-S99-5.2-1": {
+                    "device_address": "DE:8B:59:5B:70:CF",
+                    "device_minorType": "Keyboard",
+                    "device_vendorID": "0x1A2C",
+                    "device_productID": "0x7FFF"
+                  }
+                }
+              ],
+              "device_not_connected": [
+                {
+                  "Spoofed-Kbd-A": {
+                    "device_vendorID": "0x05AC",
+                    "device_productID": "0x024F"
+                  }
+                },
+                {
+                  "Collision-One": {
+                    "device_vendorID": "0x9999",
+                    "device_productID": "0x0001"
+                  }
+                },
+                {
+                  "Collision-Two": {
+                    "device_vendorID": "0x9999",
+                    "device_productID": "0x0001"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let catalog = DeviceNameRecognizer.extractBluetoothVIDPIDCatalog(from: profilerJSON)
+        expect(
+            catalog["0x1A2C:0x7FFF"] == "AULA S99",
+            "Expected 0x1A2C:0x7FFF -> AULA S99 in cross-transport catalog, got \(catalog)"
+        )
+        expect(
+            catalog["0x05AC:0x024F"] == nil && catalog["0x9999:0x0001"] == nil,
+            "Apple shared VID 0x05AC and ambiguous colliding VID:PIDs must be excluded from catalog"
+        )
+
+        // 17d. Unknown 2.4GHz scanner candidate auto-fill naming (cross-transport + vendor fallback).
+        let recognizedAula = DeviceNameRecognizer.recognizeScannerCandidateName(
+            rawProductName: "2.4G Wireless Device",
+            vidPidHex: "0x1A2C:0x7FFF",
+            category: .keyboard,
+            recognizedCatalog: catalog,
+            language: .zhHans
+        )
+        expect(
+            recognizedAula == "AULA S99",
+            "Scanner candidate 0x1A2C:0x7FFF must auto-fill AULA S99 from cross-transport catalog, got \(recognizedAula)"
+        )
+
+        let keychronFallback = DeviceNameRecognizer.recognizeScannerCandidateName(
+            rawProductName: "2.4G Wireless Device",
+            vidPidHex: "0x3434:0xD030",
+            category: .keyboard,
+            recognizedCatalog: [:],
+            language: .en
+        )
+        expect(
+            keychronFallback == "Keychron 2.4G Wireless Keyboard",
+            "Generic 0x3434 receiver must synthesize Keychron brand fallback, got \(keychronFallback)"
+        )
+
+        // 17e. DevicePresentationPreferences auto-recognition toggle, backward-compatible JSON decode,
+        // and custom user alias supremacy.
+        let legacyData = Data(#"{"pinnedDeviceIDs":[],"customAliases":{}}"#.utf8)
+        let legacySnap = try JSONDecoder().decode(DevicePresentationSnapshot.self, from: legacyData)
+        expect(
+            legacySnap.autoRecognizeDeviceNames == true && legacySnap.recognizedHardwareNames.isEmpty,
+            "Legacy JSON without autoRecognizeDeviceNames must default to true"
+        )
+
+        let prefs = DevicePresentationPreferences(initial: legacySnap, shouldPersist: false)
+        prefs.mergeRecognizedHardwareNames(catalog)
+        let aulaBT = UnifiedDeviceSnapshot(
+            id: "bt:de:8b:59:5b:70:cf",
+            displayName: "AULA-S99-5.2-1",
+            category: .keyboard,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::IOPowerSourcesAccessory",
+            capacityPct: 89,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: 1_797_930_000,
+            isStale: false
+        )
+        let genericAulaDongle = UnifiedDeviceSnapshot(
+            id: "hid:1a2c:7fff",
+            displayName: "2.4G Wireless Device",
+            category: .keyboard,
+            transport: .usb24g,
+            sourceDriver: "hub_core::generic",
+            capacityPct: 88,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: 1_797_930_000,
+            isStale: false
+        )
+        expect(
+            prefs.resolvedName(for: aulaBT) == "AULA S99"
+                && prefs.resolvedName(for: genericAulaDongle) == "AULA S99",
+            "Auto-recognition must resolve both BLE AULA-S99-5.2-1 and 2.4G hid:1a2c:7fff to AULA S99"
+        )
+
+        // Turning off autoRecognizeDeviceNames restores raw hardware names while keeping recognizedNameSuggestion available for UI auto-fill.
+        prefs.autoRecognizeDeviceNames = false
+        expect(
+            prefs.resolvedName(for: aulaBT) == "AULA-S99-5.2-1"
+                && prefs.recognizedNameSuggestion(for: aulaBT) == "AULA S99",
+            "Disabling autoRecognizeDeviceNames must display raw name while preserving UI auto-fill suggestion"
+        )
+
+        // Custom user alias always wins regardless of autoRecognizeDeviceNames.
+        prefs.autoRecognizeDeviceNames = true
+        prefs.setAlias("实验室主力键盘", for: aulaBT.id)
+        expect(
+            prefs.resolvedName(for: aulaBT) == "实验室主力键盘",
+            "Explicit user custom alias must always override auto-recognized name"
+        )
+
+        print("[PASS] testAutomaticDeviceNameRecognitionAndScannerAutoFill")
+    }
+
+    /// 18. Verifies Liquid Glass design system enhancements: `OmniL10nStore` atomic `ui-language.v1.json`
     /// fallback for unsigned sandboxed widgets, full-catalog `AppleDesignTokens.isAppleEcosystemDevice`
     /// (`DeviceFilterCategory.appleEcosystem`), device-specific SF Symbols (`Apple Pencil`, `Mac mini`),
     /// and compact ring label trimming.
@@ -1900,12 +2091,13 @@ private enum OmniBatteryBehaviorTests {
             testBLEAccessoryPowerSourceAndCategoryCorrection()
             testSettingsWindowPresentationPolicyAndFourChannelPowerNotifications()
             try testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle()
+            try testAutomaticDeviceNameRecognitionAndScannerAutoFill()
             testLiquidGlassTaxonomyCompactLabelsAndLanguageMirror()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (17/17).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (18/18).")
     }
 }
 

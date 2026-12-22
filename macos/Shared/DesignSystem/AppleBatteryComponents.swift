@@ -583,6 +583,8 @@ public struct AppleGlassDeviceCard: View {
     public var isRenaming: Bool
     /// Existing custom user alias prefilled when entering inline rename mode (empty when unset).
     public var currentAlias: String
+    /// Optional auto-recognized clean peripheral model name suggested and prefilled during inline renaming.
+    public var recognizedName: String?
     /// Optional `@MainActor` callback invoked with the trimmed alias (or `nil` to restore hardware name).
     public var onCommitRename: (@MainActor (String?) -> Void)?
     /// Optional `@MainActor` callback invoked when the user cancels inline alias editing.
@@ -604,6 +606,7 @@ public struct AppleGlassDeviceCard: View {
         actions: AppleDeviceCardActions? = nil,
         isRenaming: Bool = false,
         currentAlias: String = "",
+        recognizedName: String? = nil,
         onCommitRename: (@MainActor (String?) -> Void)? = nil,
         onCancelRename: (@MainActor () -> Void)? = nil,
         language: ResolvedLanguage? = nil
@@ -620,6 +623,7 @@ public struct AppleGlassDeviceCard: View {
         self.actions = actions
         self.isRenaming = isRenaming
         self.currentAlias = currentAlias
+        self.recognizedName = recognizedName
         self.onCommitRename = onCommitRename
         self.onCancelRename = onCancelRename
         self.language = language
@@ -635,6 +639,18 @@ public struct AppleGlassDeviceCard: View {
 
     private var hasExistingAlias: Bool {
         !currentAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var effectiveRecognizedName: String {
+        if let candidate = recognizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !candidate.isEmpty {
+            return candidate
+        }
+        return DeviceNameRecognizer.resolvedDisplayName(for: device)
+    }
+
+    private var canAutoFillRecognizedName: Bool {
+        draftAlias.trimmingCharacters(in: .whitespacesAndNewlines) != effectiveRecognizedName
     }
 
     private var resolvedName: String {
@@ -823,7 +839,8 @@ public struct AppleGlassDeviceCard: View {
     }
 
     private func enterInlineRenameFocus() {
-        draftAlias = currentAlias
+        let existing = currentAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        draftAlias = existing.isEmpty ? effectiveRecognizedName : currentAlias
         focusTask?.cancel()
         focusTask = Task { @MainActor in
             isRenameFieldFocused = true
@@ -899,6 +916,26 @@ public struct AppleGlassDeviceCard: View {
                     }
 
                 HStack(spacing: 3.5) {
+                    if canAutoFillRecognizedName {
+                        inlineRenameIconButton(
+                            systemImage: "sparkles",
+                            isAccented: false,
+                            helpText: OmniL10n.text(
+                                zh: "自动识别并填入「\(effectiveRecognizedName)」",
+                                en: "Auto-Fill “\(effectiveRecognizedName)”",
+                                language: lang
+                            ),
+                            accessibilityTitle: OmniL10n.text(
+                                zh: "自动识别设备名",
+                                en: "Auto-Fill Device Name",
+                                language: lang
+                            )
+                        ) {
+                            draftAlias = effectiveRecognizedName
+                            isRenameFieldFocused = true
+                        }
+                    }
+
                     inlineRenameIconButton(
                         systemImage: "checkmark",
                         isAccented: true,
@@ -913,8 +950,8 @@ public struct AppleGlassDeviceCard: View {
                             systemImage: "arrow.uturn.backward",
                             isAccented: false,
                             helpText: OmniL10n.text(
-                                zh: "恢复原始名称「\(device.displayName)」",
-                                en: "Restore “\(device.displayName)”",
+                                zh: "恢复默认名称「\(effectiveRecognizedName)」",
+                                en: "Restore Default “\(effectiveRecognizedName)”",
                                 language: lang
                             ),
                             accessibilityTitle: OmniL10n.text(zh: "恢复原名", en: "Reset Name", language: lang)
@@ -935,11 +972,17 @@ public struct AppleGlassDeviceCard: View {
             }
 
             Text(
-                OmniL10n.text(
-                    zh: "原名：\(device.displayName) · ⏎ 保存 · Esc 取消",
-                    en: "Original: \(device.displayName) · ⏎ Save · Esc Cancel",
-                    language: lang
-                )
+                effectiveRecognizedName != device.displayName
+                    ? OmniL10n.text(
+                        zh: "已识别：\(effectiveRecognizedName)（原名：\(device.displayName)）· ⏎ 保存",
+                        en: "Detected: \(effectiveRecognizedName) (Raw: \(device.displayName)) · ⏎ Save",
+                        language: lang
+                    )
+                    : OmniL10n.text(
+                        zh: "原名：\(device.displayName) · ⏎ 保存 · Esc 取消",
+                        en: "Original: \(device.displayName) · ⏎ Save · Esc Cancel",
+                        language: lang
+                    )
             )
             .font(.system(size: 9.5, weight: .regular))
             .foregroundStyle(.secondary)

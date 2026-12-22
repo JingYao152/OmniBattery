@@ -405,6 +405,14 @@ struct SettingsView: View {
                         || preferences.menuBarStyle == .lowestDevice
                 )
 
+                Toggle(
+                    l10n.text(
+                        zh: "自动识别并填写设备型号名称",
+                        en: "Auto-Recognize & Fill Device Model Names"
+                    ),
+                    isOn: $preferences.autoRecognizeDeviceNames
+                )
+
                 LabeledContent(l10n.text(zh: "已固定到菜单栏外设", en: "Pinned Menu Bar Devices")) {
                     HStack(spacing: 8) {
                         Text("\(preferences.pinnedDeviceIDs.count) / \(AppleDesignTokens.maxPinnedMenuBarDevices)")
