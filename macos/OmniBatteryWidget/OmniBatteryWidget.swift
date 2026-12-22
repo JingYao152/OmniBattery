@@ -1508,13 +1508,10 @@ struct OmniBatteryWidget: Widget {
 } timeline: {
     let nowUnix = UInt64(Date().timeIntervalSince1970)
     let devices = AppleDesignTokens.showcaseDevices(nowUnix: nowUnix, language: .zhHans)
-    var history: [String: [BatteryHistorySample]] = [:]
-    var estimates: [String: DischargeEstimate] = [:]
-    for dev in devices {
-        let pts = AppleDesignTokens.showcaseHistorySamples(for: dev, nowUnix: nowUnix)
-        history[dev.id] = pts
-        estimates[dev.id] = DischargeSlopeEstimator.estimate(from: pts)
-    }
+    let history = Dictionary(
+        uniqueKeysWithValues: devices.map { ($0.id, AppleDesignTokens.showcaseHistorySamples(for: $0, nowUnix: nowUnix)) }
+    )
+    let estimates = history.compactMapValues { DischargeSlopeEstimator.estimate(from: $0) }
     OmniBatteryTimelineEntry(
         date: .now,
         snapshot: UnifiedSnapshot(
