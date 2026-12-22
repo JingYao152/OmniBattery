@@ -249,6 +249,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
+                .focusEffectDisabled()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -376,6 +377,7 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .focusEffectDisabled()
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
@@ -404,6 +406,7 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .focusEffectDisabled()
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
@@ -438,6 +441,7 @@ struct MenuBarPopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .focusEffectDisabled()
                 }
                 .padding(11)
             }
@@ -510,6 +514,7 @@ struct MenuBarPopoverView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
 
                     Button(l10n.text(zh: "全部恢复", en: "Show All")) {
                         if let activeID = renamingDeviceID, preferences.isHidden(activeID) {
@@ -520,6 +525,7 @@ struct MenuBarPopoverView: View {
                         showToast(l10n.text(zh: "已恢复显示全部隐藏设备", en: "Restored all hidden devices"))
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.accentColor)
                 }
@@ -571,6 +577,7 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 11.5))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .foregroundStyle(.secondary)
             .keyboardShortcut(",", modifiers: .command)
             .help(l10n.text(zh: "打开偏好设置 (⌘,)", en: "Open Settings (⌘,)"))
@@ -597,6 +604,7 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 11.5))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .foregroundStyle(.secondary)
             .keyboardShortcut("q", modifiers: .command)
             .help(l10n.text(zh: "退出 OmniBattery (⌘Q)", en: "Quit OmniBattery (⌘Q)"))
@@ -989,6 +997,7 @@ private struct HeaderIconButton: View {
                 }
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
         .help(helpText)
 
@@ -1058,6 +1067,7 @@ private struct FilterCapsuleButton: View {
             }
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
     }
 }
