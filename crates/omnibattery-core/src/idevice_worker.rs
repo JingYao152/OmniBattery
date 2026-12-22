@@ -12,13 +12,18 @@
 //!   degrade silently without blocking online devices.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::snapshot::{ChargingState, DeviceCategory, PresenceState, TransportKind, UnifiedDeviceSnapshot};
+use crate::idevice_cache::IdeviceCacheStore;
+use crate::snapshot::{
+    ChargingState, DeviceCategory, PresenceState, TransportKind, UnifiedDeviceSnapshot,
+};
 
 /// Maximum age (`180` seconds) of an unconfirmed `companion_proxy` Apple Watch charging flag.
 pub const WATCH_CHARGING_EXPIRY_SEC: u64 = 180;
@@ -33,6 +38,12 @@ pub const IDEVICE_DEFAULT_POLL_INTERVAL_SECS: u64 = 120;
 /// Client label sent in Lockdown / `usbmuxd` protocol headers.
 pub const IDEVICE_CONNECTION_LABEL: &str = "OmniBattery";
 
+/// Lockdown preference domain controlling LAN Wi-Fi Sync (`EnableWifiConnections`).
+pub const WIRELESS_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
+
+/// Lockdown preference key enabling `usbmuxd` Wi-Fi Sync over the local network.
+pub const ENABLE_WIFI_CONNECTIONS_KEY: &str = "EnableWifiConnections";
+
 /// Lower bound (`1000 mV`) for accepting a reported battery pack voltage from `diagnostics_relay`.
 pub const MIN_VALID_VOLTAGE_MV: u32 = 1_000;
 
@@ -40,12 +51,18 @@ pub const MIN_VALID_VOLTAGE_MV: u32 = 1_000;
 pub const MAX_VALID_VOLTAGE_MV: u32 = 20_000;
 
 /// Runtime configuration passed to [`spawn_idevice_worker`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdeviceWorkerConfig {
     /// Periodic polling interval between background `usbmuxd` sweeps.
     pub poll_interval: Duration,
     /// Per-device hard timeout bounding every Lockdown / `diagnostics_relay` / `companion_proxy` call.
     pub per_device_timeout: Duration,
+    /// Optional local JSON path (`idevice-cache.v1.json`) for persisting Apple mobile device
+    /// snapshots across restarts and lock-screen Wi-Fi sleep windows.
+    pub cache_path: Option<PathBuf>,
+    /// When `true` (default), automatically activates Lockdown `EnableWifiConnections` on already
+    /// trusted USB-connected iPhones and iPads.
+    pub auto_enable_wifi_sync: bool,
 }
 
 impl Default for IdeviceWorkerConfig {
@@ -53,8 +70,103 @@ impl Default for IdeviceWorkerConfig {
         Self {
             poll_interval: Duration::from_secs(IDEVICE_DEFAULT_POLL_INTERVAL_SECS),
             per_device_timeout: Duration::from_secs(IDEVICE_PER_DEVICE_TIMEOUT_SECS),
+            cache_path: None,
+            auto_enable_wifi_sync: true,
         }
     }
+}
+
+/// Outcome of checking and optionally activating `com.apple.mobile.wireless_lockdown`
+/// `EnableWifiConnections` during a trusted USB Lockdown session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifiSyncEnablementOutcome {
+    /// Whether `EnableWifiConnections` is confirmed enabled after this check.
+    pub wifi_sync_enabled: bool,
+    /// Whether an active Lockdown `SetValue(EnableWifiConnections = true)` write was attempted.
+    pub wifi_sync_enable_attempted: bool,
+}
+
+/// Evaluates the current `EnableWifiConnections` flag for a trusted USB iOS / iPadOS session and
+/// invokes `apply_enable` when `auto_enable` is `true` and Wi-Fi Sync is not yet active.
+///
+/// - When `current_enabled == Some(true)`, returns `(wifi_sync_enabled = true, attempted = false)`
+///   without issuing a redundant Lockdown write.
+/// - When `auto_enable == false`, leaves the device unmodified and returns
+///   `(wifi_sync_enabled = false, attempted = false)`.
+/// - When `apply_enable()` succeeds (`Ok(())`), returns `(wifi_sync_enabled = true, attempted = true)`.
+/// - When `apply_enable()` fails (for example `PasswordProtected` while the device is locked),
+///   silently degrades to `(wifi_sync_enabled = false, attempted = true)` without interrupting
+///   USB battery collection.
+pub fn resolve_usb_wifi_sync_enablement<E>(
+    current_enabled: Option<bool>,
+    auto_enable: bool,
+    apply_enable: impl FnOnce() -> Result<(), E>,
+) -> WifiSyncEnablementOutcome {
+    if current_enabled == Some(true) {
+        return WifiSyncEnablementOutcome {
+            wifi_sync_enabled: true,
+            wifi_sync_enable_attempted: false,
+        };
+    }
+    if !auto_enable {
+        return WifiSyncEnablementOutcome {
+            wifi_sync_enabled: false,
+            wifi_sync_enable_attempted: false,
+        };
+    }
+    match apply_enable() {
+        Ok(()) => WifiSyncEnablementOutcome {
+            wifi_sync_enabled: true,
+            wifi_sync_enable_attempted: true,
+        },
+        Err(_) => WifiSyncEnablementOutcome {
+            wifi_sync_enabled: false,
+            wifi_sync_enable_attempted: true,
+        },
+    }
+}
+
+/// Per-device USB / Wi-Fi Sync onboarding diagnostic record surfaced by the `"idevice_status"`
+/// JSON action without altering `omnibattery_core.h`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdeviceOnboardingRecord {
+    /// Apple device UDID reported by `usbmuxd`.
+    pub udid: String,
+    /// User-visible device name (e.g. `"iPhone"` or `"iPad Air"`).
+    pub display_name: String,
+    /// Optional hardware model identifier (e.g. `"iPhone14,3"`, `"iPad13,16"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_type: Option<String>,
+    /// Semantic hardware category (`phone`, `tablet`, or `watch`).
+    pub category: DeviceCategory,
+    /// Most recently observed `usbmuxd` transport (`usb_wired` or `wifi_lockdown`).
+    pub last_transport: TransportKind,
+    /// `true` when `EnableWifiConnections` is confirmed enabled or device was reached over Wi-Fi.
+    pub wifi_sync_enabled: bool,
+    /// `true` when an automatic `SetValue(EnableWifiConnections = true)` call was attempted.
+    #[serde(default)]
+    pub wifi_sync_enable_attempted: bool,
+    /// Number of active paired Apple Watches discovered via `companion_proxy` on the latest sweep.
+    pub paired_watch_count: usize,
+    /// Unix epoch timestamp (seconds) when this Apple mobile device was last observed live.
+    pub last_seen_unix: u64,
+    /// Current presence state synchronized with the sleep-grace cache (`online`, `asleep`, `offline`).
+    pub presence: PresenceState,
+}
+
+/// Serialized JSON response returned by `ob_engine_unknown_scan_step_json` for the
+/// `"idevice_status"` and `"set_idevice_wifi_auto_enable"` diagnostic actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdeviceStatusResponse {
+    /// Status tag (`"ok"`).
+    pub status: String,
+    /// Current state of the automatic USB -> Wi-Fi Sync activation toggle.
+    pub auto_enable_ios_wifi_sync: bool,
+    /// Deterministically ordered list of observed Apple mobile device onboarding records.
+    #[serde(default)]
+    pub devices: Vec<IdeviceOnboardingRecord>,
 }
 
 /// Stateful per-Watch charging validator preventing stale `companion_proxy` charging indicators.
@@ -408,6 +520,8 @@ pub type IdeviceSnapshotCallback = Arc<dyn Fn(Vec<UnifiedDeviceSnapshot>) + Send
 pub struct IdeviceWorkerHandle {
     wake_notify: Arc<tokio::sync::Notify>,
     poll_interval_secs: Arc<AtomicU64>,
+    auto_enable_wifi_sync: Arc<AtomicBool>,
+    onboarding_records: Arc<Mutex<BTreeMap<String, IdeviceOnboardingRecord>>>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -430,6 +544,29 @@ impl IdeviceWorkerHandle {
     /// Returns the currently active `usbmuxd` polling interval.
     pub fn poll_interval(&self) -> Duration {
         Duration::from_secs(self.poll_interval_secs.load(Ordering::Relaxed))
+    }
+
+    /// Atomically updates the USB -> Wi-Fi Sync auto-enable toggle and immediately wakes the
+    /// worker so any connected USB iOS/iPadOS device reflects the new policy right away.
+    pub fn set_auto_enable_wifi_sync(&self, enabled: bool) {
+        self.auto_enable_wifi_sync.store(enabled, Ordering::Release);
+        self.wake_notify.notify_one();
+    }
+
+    /// Returns the current value of the USB -> Wi-Fi Sync auto-enable toggle.
+    pub fn auto_enable_wifi_sync(&self) -> bool {
+        self.auto_enable_wifi_sync.load(Ordering::Acquire)
+    }
+
+    /// Returns a deterministically ordered snapshot of observed Apple mobile device onboarding
+    /// records.
+    pub fn onboarding_records(&self) -> Vec<IdeviceOnboardingRecord> {
+        self.onboarding_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Gracefully cancels any in-flight async `usbmuxd` operations and joins the worker thread.
@@ -459,6 +596,31 @@ pub fn spawn_idevice_worker(
     config: IdeviceWorkerConfig,
     on_snapshot: IdeviceSnapshotCallback,
 ) -> std::io::Result<IdeviceWorkerHandle> {
+    let cache_store = IdeviceCacheStore::load(config.cache_path.clone());
+    let auto_enable_wifi_sync = Arc::new(AtomicBool::new(config.auto_enable_wifi_sync));
+    let onboarding_records = Arc::new(Mutex::new(cache_store.onboarding_entries().clone()));
+    spawn_idevice_worker_with_shared(
+        config,
+        cache_store,
+        auto_enable_wifi_sync,
+        onboarding_records,
+        on_snapshot,
+    )
+}
+
+/// Spawns the dedicated single-threaded Tokio `idevice` polling worker using a preloaded
+/// [`IdeviceCacheStore`] and shared atomic Wi-Fi Sync toggle / onboarding diagnostic map.
+///
+/// # Errors
+/// Returns an [`std::io::Error`] if the OS refuses to spawn the background worker thread.
+#[cfg(feature = "idevice-backend")]
+pub fn spawn_idevice_worker_with_shared(
+    config: IdeviceWorkerConfig,
+    mut cache_store: IdeviceCacheStore,
+    auto_enable_wifi_sync: Arc<AtomicBool>,
+    onboarding_records: Arc<Mutex<BTreeMap<String, IdeviceOnboardingRecord>>>,
+    on_snapshot: IdeviceSnapshotCallback,
+) -> std::io::Result<IdeviceWorkerHandle> {
     let wake_notify = Arc::new(tokio::sync::Notify::new());
     let poll_interval_secs = Arc::new(AtomicU64::new(
         config.poll_interval.as_secs().clamp(15, 3600),
@@ -466,6 +628,8 @@ pub fn spawn_idevice_worker(
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let wake_for_thread = Arc::clone(&wake_notify);
     let interval_for_thread = Arc::clone(&poll_interval_secs);
+    let auto_enable_for_thread = Arc::clone(&auto_enable_wifi_sync);
+    let onboarding_for_thread = Arc::clone(&onboarding_records);
 
     let join_handle = std::thread::Builder::new()
         .name("idevice-worker".to_string())
@@ -485,14 +649,28 @@ pub fn spawn_idevice_worker(
                         break;
                     }
 
-                    let devices_opt = tokio::select! {
+                    let auto_enable = auto_enable_for_thread.load(Ordering::Acquire);
+                    let polled_opt = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => None,
-                        devices = poll_usbmuxd_once(config.per_device_timeout, &mut watch_trackers) => Some(devices),
+                        polled = poll_usbmuxd_once(
+                            config.per_device_timeout,
+                            auto_enable,
+                            &mut watch_trackers,
+                        ) => Some(polled),
                     };
 
-                    match devices_opt {
-                        Some(devices) => on_snapshot(devices),
+                    match polled_opt {
+                        Some((live_devices, live_onboarding)) => {
+                            let now = unix_now();
+                            cache_store.merge_onboarding_records(live_onboarding);
+                            let resolved =
+                                cache_store.resolve_cached_idevice_snapshots(live_devices, now);
+                            if let Ok(mut guard) = onboarding_for_thread.lock() {
+                                *guard = cache_store.onboarding_entries().clone();
+                            }
+                            on_snapshot(resolved);
+                        }
                         None => break,
                     }
 
@@ -512,6 +690,8 @@ pub fn spawn_idevice_worker(
     Ok(IdeviceWorkerHandle {
         wake_notify,
         poll_interval_secs,
+        auto_enable_wifi_sync,
+        onboarding_records,
         shutdown_tx,
         join_handle: Some(join_handle),
     })
@@ -521,6 +701,8 @@ pub fn spawn_idevice_worker(
 #[cfg(not(feature = "idevice-backend"))]
 pub struct IdeviceWorkerHandle {
     poll_interval_secs: AtomicU64,
+    auto_enable_wifi_sync: Arc<AtomicBool>,
+    onboarding_records: Arc<Mutex<BTreeMap<String, IdeviceOnboardingRecord>>>,
 }
 
 #[cfg(not(feature = "idevice-backend"))]
@@ -539,6 +721,27 @@ impl IdeviceWorkerHandle {
         Duration::from_secs(self.poll_interval_secs.load(Ordering::Relaxed))
     }
 
+    /// Updates the USB -> Wi-Fi Sync auto-enable toggle when compiled without `idevice-backend`.
+    pub fn set_auto_enable_wifi_sync(&self, enabled: bool) {
+        self.auto_enable_wifi_sync.store(enabled, Ordering::Release);
+    }
+
+    /// Returns the recorded USB -> Wi-Fi Sync auto-enable toggle when compiled without
+    /// `idevice-backend`.
+    pub fn auto_enable_wifi_sync(&self) -> bool {
+        self.auto_enable_wifi_sync.load(Ordering::Acquire)
+    }
+
+    /// Returns observed onboarding records when compiled without `idevice-backend`.
+    pub fn onboarding_records(&self) -> Vec<IdeviceOnboardingRecord> {
+        self.onboarding_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// No-op shutdown when compiled without `idevice-backend`.
     pub fn shutdown(&mut self) {}
 }
@@ -550,10 +753,37 @@ impl IdeviceWorkerHandle {
 #[cfg(not(feature = "idevice-backend"))]
 pub fn spawn_idevice_worker(
     config: IdeviceWorkerConfig,
+    on_snapshot: IdeviceSnapshotCallback,
+) -> std::io::Result<IdeviceWorkerHandle> {
+    let cache_store = IdeviceCacheStore::load(config.cache_path.clone());
+    let auto_enable_wifi_sync = Arc::new(AtomicBool::new(config.auto_enable_wifi_sync));
+    let onboarding_records = Arc::new(Mutex::new(cache_store.onboarding_entries().clone()));
+    spawn_idevice_worker_with_shared(
+        config,
+        cache_store,
+        auto_enable_wifi_sync,
+        onboarding_records,
+        on_snapshot,
+    )
+}
+
+/// Returns a no-op [`IdeviceWorkerHandle`] wired to caller-supplied shared state when compiled
+/// without the `idevice-backend` feature.
+///
+/// # Errors
+/// Never returns an error when `idevice-backend` is disabled.
+#[cfg(not(feature = "idevice-backend"))]
+pub fn spawn_idevice_worker_with_shared(
+    config: IdeviceWorkerConfig,
+    _cache_store: IdeviceCacheStore,
+    auto_enable_wifi_sync: Arc<AtomicBool>,
+    onboarding_records: Arc<Mutex<BTreeMap<String, IdeviceOnboardingRecord>>>,
     _on_snapshot: IdeviceSnapshotCallback,
 ) -> std::io::Result<IdeviceWorkerHandle> {
     Ok(IdeviceWorkerHandle {
         poll_interval_secs: AtomicU64::new(config.poll_interval.as_secs().clamp(15, 3600)),
+        auto_enable_wifi_sync,
+        onboarding_records,
     })
 }
 
@@ -582,13 +812,15 @@ fn unix_now() -> u64 {
 struct PolledIosBundle {
     ios_device: Option<UnifiedDeviceSnapshot>,
     watches: Vec<RawWatchReading>,
+    onboarding: IdeviceOnboardingRecord,
 }
 
 #[cfg(feature = "idevice-backend")]
 async fn poll_usbmuxd_once(
     per_device_timeout: Duration,
+    auto_enable_wifi_sync: bool,
     watch_trackers: &mut BTreeMap<String, WatchChargingTracker>,
-) -> Vec<UnifiedDeviceSnapshot> {
+) -> (Vec<UnifiedDeviceSnapshot>, Vec<IdeviceOnboardingRecord>) {
     let addr = idevice::usbmuxd::UsbmuxdAddr::default();
     let raw_devices = match tokio::time::timeout(per_device_timeout, async {
         let mut conn = addr.connect(0).await?;
@@ -597,7 +829,7 @@ async fn poll_usbmuxd_once(
     .await
     {
         Ok(Ok(devs)) => devs,
-        Ok(Err(_)) | Err(_) => return Vec::new(),
+        Ok(Err(_)) | Err(_) => return (Vec::new(), Vec::new()),
     };
 
     let deduped = deduplicate_by_udid_prefer_usb(
@@ -608,13 +840,15 @@ async fn poll_usbmuxd_once(
 
     let bundles = poll_devices_with_timeout(deduped, per_device_timeout, move |dev| {
         let addr_clone = addr.clone();
-        async move { poll_single_usbmuxd_device(dev, addr_clone).await }
+        async move { poll_single_usbmuxd_device(dev, addr_clone, auto_enable_wifi_sync).await }
     })
     .await;
 
     let now_unix = unix_now();
     let mut snapshots = Vec::new();
+    let mut onboarding = Vec::new();
     for bundle in bundles {
+        onboarding.push(bundle.onboarding);
         if let Some(ios) = bundle.ios_device {
             snapshots.push(ios);
         }
@@ -623,7 +857,7 @@ async fn poll_usbmuxd_once(
             snapshots.push(build_watch_device_snapshot(watch, tracker, now_unix));
         }
     }
-    snapshots
+    (snapshots, onboarding)
 }
 
 /// Concurrently executes `poll_fn` across `devices` on the current Tokio runtime, wrapping each
@@ -666,6 +900,7 @@ where
 async fn poll_single_usbmuxd_device(
     device: idevice::usbmuxd::UsbmuxdDevice,
     addr: idevice::usbmuxd::UsbmuxdAddr,
+    auto_enable_wifi_sync: bool,
 ) -> Option<PolledIosBundle> {
     use idevice::companion_proxy::CompanionProxy;
     use idevice::diagnostics_relay::DiagnosticsRelayClient;
@@ -685,6 +920,42 @@ async fn poll_single_usbmuxd_device(
 
     let mut lockdown = LockdownClient::connect(&provider).await.ok()?;
     lockdown.start_session(&pairing_file).await.ok()?;
+
+    let wifi_outcome = match device.connection_type {
+        idevice::usbmuxd::Connection::Usb => {
+            let current_wifi = lockdown
+                .get_value(
+                    Some(ENABLE_WIFI_CONNECTIONS_KEY),
+                    Some(WIRELESS_LOCKDOWN_DOMAIN),
+                )
+                .await
+                .ok()
+                .and_then(|v| serde_json::to_value(&v).ok())
+                .and_then(|v| parse_plist_bool(&v));
+
+            if current_wifi == Some(true) || !auto_enable_wifi_sync {
+                resolve_usb_wifi_sync_enablement(current_wifi, auto_enable_wifi_sync, || {
+                    Ok::<(), ()>(())
+                })
+            } else {
+                // Silent degradation on PasswordProtected / lock-screen rejection so USB battery
+                // polling always proceeds uninterrupted.
+                let set_res = lockdown
+                    .set_value(
+                        ENABLE_WIFI_CONNECTIONS_KEY,
+                        true.into(),
+                        Some(WIRELESS_LOCKDOWN_DOMAIN),
+                    )
+                    .await;
+                resolve_usb_wifi_sync_enablement(current_wifi, auto_enable_wifi_sync, || set_res)
+            }
+        }
+        idevice::usbmuxd::Connection::Network(_) => WifiSyncEnablementOutcome {
+            wifi_sync_enabled: true,
+            wifi_sync_enable_attempted: false,
+        },
+        idevice::usbmuxd::Connection::Unknown(_) => return None,
+    };
 
     let display_name = lockdown
         .get_value(Some("DeviceName"), None)
@@ -806,13 +1077,33 @@ async fn poll_single_usbmuxd_device(
     .await
     .unwrap_or_default();
 
-    if ios_device.is_none() && watches.is_empty() {
-        return None;
-    }
+    let normalized_display_name = if display_name.trim().is_empty() {
+        match category {
+            DeviceCategory::Tablet => "iPad".to_string(),
+            DeviceCategory::Watch => "Apple Watch".to_string(),
+            _ => "iPhone".to_string(),
+        }
+    } else {
+        display_name.trim().to_string()
+    };
+
+    let onboarding = IdeviceOnboardingRecord {
+        udid: device.udid.clone(),
+        display_name: normalized_display_name,
+        product_type,
+        category,
+        last_transport: transport,
+        wifi_sync_enabled: wifi_outcome.wifi_sync_enabled,
+        wifi_sync_enable_attempted: wifi_outcome.wifi_sync_enable_attempted,
+        paired_watch_count: watches.len(),
+        last_seen_unix: now_unix,
+        presence: PresenceState::Online,
+    };
 
     Some(PolledIosBundle {
         ios_device,
         watches,
+        onboarding,
     })
 }
 
@@ -1016,6 +1307,100 @@ mod tests {
         assert_eq!(IDEVICE_PER_DEVICE_TIMEOUT_SECS, 4);
     }
 
+    #[test]
+    fn usb_wifi_sync_enablement_covers_already_enabled_disabled_success_and_lockscreen_reject() {
+        // 1) Already enabled -> no redundant Lockdown write.
+        let mut writes = 0usize;
+        let already = resolve_usb_wifi_sync_enablement(Some(true), true, || {
+            writes += 1;
+            Ok::<(), &str>(())
+        });
+        assert_eq!(
+            already,
+            WifiSyncEnablementOutcome {
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+            }
+        );
+        assert_eq!(writes, 0);
+
+        // 2) Auto-enable toggle off -> skips write even when disabled on device.
+        let skipped = resolve_usb_wifi_sync_enablement(Some(false), false, || {
+            writes += 1;
+            Ok::<(), &str>(())
+        });
+        assert_eq!(
+            skipped,
+            WifiSyncEnablementOutcome {
+                wifi_sync_enabled: false,
+                wifi_sync_enable_attempted: false,
+            }
+        );
+        assert_eq!(writes, 0);
+
+        // 3) Auto-enable on and unset/false -> performs Lockdown SetValue and succeeds.
+        let enabled = resolve_usb_wifi_sync_enablement(None, true, || {
+            writes += 1;
+            Ok::<(), &str>(())
+        });
+        assert_eq!(
+            enabled,
+            WifiSyncEnablementOutcome {
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: true,
+            }
+        );
+        assert_eq!(writes, 1);
+
+        // 4) Auto-enable on, device locked (`PasswordProtected`) -> silent degradation.
+        let rejected = resolve_usb_wifi_sync_enablement(Some(false), true, || {
+            writes += 1;
+            Err("PasswordProtected")
+        });
+        assert_eq!(
+            rejected,
+            WifiSyncEnablementOutcome {
+                wifi_sync_enabled: false,
+                wifi_sync_enable_attempted: true,
+            }
+        );
+        assert_eq!(writes, 2);
+    }
+
+    #[test]
+    fn idevice_status_response_serializes_expected_camel_case_wire_schema() {
+        let resp = IdeviceStatusResponse {
+            status: "ok".to_string(),
+            auto_enable_ios_wifi_sync: true,
+            devices: vec![IdeviceOnboardingRecord {
+                udid: "00008110-test".to_string(),
+                display_name: "Test iPhone".to_string(),
+                product_type: Some("iPhone14,3".to_string()),
+                category: DeviceCategory::Phone,
+                last_transport: TransportKind::UsbWired,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: true,
+                paired_watch_count: 1,
+                last_seen_unix: 1_797_930_000,
+                presence: PresenceState::Online,
+            }],
+        };
+
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(val["status"], "ok");
+        assert_eq!(val["autoEnableIosWifiSync"], true);
+        assert_eq!(val["devices"][0]["udid"], "00008110-test");
+        assert_eq!(val["devices"][0]["displayName"], "Test iPhone");
+        assert_eq!(val["devices"][0]["productType"], "iPhone14,3");
+        assert_eq!(val["devices"][0]["category"], "phone");
+        assert_eq!(val["devices"][0]["lastTransport"], "usb_wired");
+        assert_eq!(val["devices"][0]["wifiSyncEnabled"], true);
+        assert_eq!(val["devices"][0]["wifiSyncEnableAttempted"], true);
+        assert_eq!(val["devices"][0]["pairedWatchCount"], 1);
+        assert_eq!(val["devices"][0]["lastSeenUnix"], 1_797_930_000);
+        assert_eq!(val["devices"][0]["presence"], "online");
+    }
+
     #[cfg(feature = "idevice-backend")]
     #[test]
     fn idevice_worker_spawns_wakes_and_shuts_down_gracefully() {
@@ -1025,6 +1410,8 @@ mod tests {
             IdeviceWorkerConfig {
                 poll_interval: Duration::from_secs(60),
                 per_device_timeout: Duration::from_millis(200),
+                cache_path: None,
+                auto_enable_wifi_sync: true,
             },
             Arc::new(move |_devices| {
                 called_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1032,6 +1419,9 @@ mod tests {
         )
         .unwrap();
 
+        assert!(handle.auto_enable_wifi_sync());
+        handle.set_auto_enable_wifi_sync(false);
+        assert!(!handle.auto_enable_wifi_sync());
         handle.trigger_refresh();
         handle.shutdown();
     }

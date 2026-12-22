@@ -45,7 +45,8 @@ pub enum UnknownScanStatus {
 #[serde(rename_all = "camelCase")]
 pub struct UnknownScanCommand {
     /// Command verb: `"start"`, `"poll"`, `"step"`, `"status"`, `"stop"`, `"cancel"`, `"reset"`,
-    /// `"bind_rule"`, `"remove_rule"`, `"list_rules"`, or `"set_poll_interval"`.
+    /// `"bind_rule"`, `"remove_rule"`, `"list_rules"`, `"set_poll_interval"`,
+    /// `"idevice_status"`, or `"set_idevice_wifi_auto_enable"`.
     pub action: String,
     /// Optional countdown duration in seconds (clamped to `5..=120`, defaults to `30`).
     #[serde(default)]
@@ -68,6 +69,9 @@ pub struct UnknownScanCommand {
     /// Optional background polling interval in seconds for `"set_poll_interval"`.
     #[serde(default)]
     pub interval_sec: Option<u64>,
+    /// Optional boolean flag for `"set_idevice_wifi_auto_enable"`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// Unrecognized Vendor-Defined HID receiver candidate discovered during a scan window.
@@ -264,6 +268,7 @@ impl UnknownScanStateMachine {
                 profile: None,
                 rule_id: None,
                 interval_sec: None,
+                enabled: None,
             }),
             Some(raw) => serde_json::from_str::<UnknownScanCommand>(raw)
                 .map_err(|err| format!("invalid action json: {err}")),
