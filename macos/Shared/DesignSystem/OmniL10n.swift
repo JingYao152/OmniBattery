@@ -79,6 +79,13 @@ public enum OmniL10nStore: Sendable {
         let appLanguage: String
     }
 
+    /// Whether the current process runs inside an `.app` or `.appex` bundle (skipping implicit
+    /// `~/Library/Group Containers` file probes in unbundled CLI test binaries to avoid macOS 15 TCC modals).
+    private static var runsInsideAppOrExtensionBundle: Bool {
+        let path = Bundle.main.bundlePath
+        return path.hasSuffix(".app") || path.hasSuffix(".appex")
+    }
+
     /// Resolves the shared JSON language mirror URL inside `AppGroupStore.containerURL()`.
     public static func languageMirrorURL() -> URL {
         AppGroupStore.containerURL().appendingPathComponent(languageMirrorFileName, isDirectory: false)
@@ -101,8 +108,8 @@ public enum OmniL10nStore: Sendable {
            let parsed = AppLanguage(rawValue: raw) {
             return parsed
         }
-        let targetURL = mirrorURL ?? languageMirrorURL()
-        if let data = try? Data(contentsOf: targetURL),
+        if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil),
+           let data = try? Data(contentsOf: targetURL),
            let payload = try? JSONDecoder().decode(LanguageMirrorPayload.self, from: data),
            payload.schemaVersion == 1,
            let parsed = AppLanguage(rawValue: payload.appLanguage) {
@@ -135,12 +142,13 @@ public enum OmniL10nStore: Sendable {
         groupDefaults?.set(language.rawValue, forKey: defaultsKey)
         standardDefaults.set(language.rawValue, forKey: defaultsKey)
 
-        let targetURL = mirrorURL ?? languageMirrorURL()
-        let payload = LanguageMirrorPayload(schemaVersion: 1, appLanguage: language.rawValue)
-        if let encoded = try? JSONEncoder().encode(payload) {
-            let parent = targetURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            try? encoded.write(to: targetURL, options: .atomic)
+        if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil) {
+            let payload = LanguageMirrorPayload(schemaVersion: 1, appLanguage: language.rawValue)
+            if let encoded = try? JSONEncoder().encode(payload) {
+                let parent = targetURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                try? encoded.write(to: targetURL, options: .atomic)
+            }
         }
 
         if reloadWidgets,

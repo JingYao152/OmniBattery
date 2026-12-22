@@ -418,6 +418,10 @@ private enum OmniBatteryBehaviorTests {
     /// 6. Verifies `BatteryDashboardStore.updatePollInterval(seconds:)` clamps and synchronizes
     /// the polling interval to `RustCoreBridge`.
     private static func testDynamicPollIntervalSyncToRust() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-swift-poll-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
         let (defaults, suiteName) = makeIsolatedDefaults("poll-sync")
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -431,6 +435,8 @@ private enum OmniBatteryBehaviorTests {
             defaults: defaults,
             rustBridge: bridge,
             alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+            historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+            peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
             startBackgroundTasks: false
         )
         expect(store.pollIntervalSeconds == 60 && store.rustAppliedPollIntervalSeconds == 60,
@@ -475,6 +481,8 @@ private enum OmniBatteryBehaviorTests {
                 defaults: defaults,
                 rustBridge: bridge,
                 alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+                historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+                peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
                 startBackgroundTasks: false
             )
 
@@ -537,6 +545,8 @@ private enum OmniBatteryBehaviorTests {
                 defaults: defaults,
                 rustBridge: bridge2,
                 alertNotifier: BatteryAlertNotifier(poster: MockNotificationPoster(), defaults: defaults, languageDefaults: defaults),
+                historyStore: BatteryHistoryStore(fileURL: tempDir.appendingPathComponent(BatteryHistoryStore.historyFileName), autoPersist: false),
+                peripheralCacheStore: PeripheralBatteryCacheStore(fileURL: tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName), autoPersist: false),
                 startBackgroundTasks: false
             )
             let reloaded = store2.reloadCustomHIDRules()
