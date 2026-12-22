@@ -194,6 +194,10 @@ public final class BatteryDashboardStore {
         )
 
         let combined = macDevices + rustDevices + headsetDevices + btDevices + bleDevices
+        let btModelCatalog = await systemBTCollector.latestVIDPIDModelCatalog
+        if !btModelCatalog.isEmpty {
+            DevicePresentationPreferences.shared.mergeRecognizedHardwareNames(btModelCatalog)
+        }
         let deduplicated = Self.mergeAndDeduplicate(combined)
         let lowThreshold = Self.readLowBatteryThreshold(from: defaults)
         let ordered = deduplicated.sorted { lhs, rhs in

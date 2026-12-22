@@ -42,6 +42,10 @@ public actor SystemBTCollector {
     /// `IOPowerSourcesPrivate.h` `kIOPSSourceOnlyAccessories` selector (`4`).
     private static let iopsSourceOnlyAccessories: Int32 = 4
 
+    /// Latest unambiguous `"0xVID:0xPID" -> cleanModelName` catalog extracted from `SPBluetoothDataType -json`
+    /// for cross-transport 2.4GHz USB receiver model recognition.
+    public private(set) var latestVIDPIDModelCatalog: [String: String] = [:]
+
     /// Creates a new L0 zero-TCC `SystemBTCollector` actor instance.
     public init() {}
 
@@ -207,6 +211,12 @@ public actor SystemBTCollector {
         }
         let snapshots = Self.parseSystemProfilerJSON(result.stdout, nowUnix: nowUnix)
         let metadata = Self.extractConnectedBluetoothMetadata(result.stdout)
+        let vidPidCatalog = DeviceNameRecognizer.extractBluetoothVIDPIDCatalog(from: result.stdout)
+        if !vidPidCatalog.isEmpty {
+            for (k, v) in vidPidCatalog {
+                latestVIDPIDModelCatalog[k] = v
+            }
+        }
         return (snapshots, metadata)
     }
 

@@ -384,6 +384,12 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
     public var menuBarStyle: MenuBarDisplayStyle
     /// When `true` (default), offline pinned devices auto-hide from the menu bar strip.
     public var hideOfflinePinnedInMenuBar: Bool
+    /// When `true` (default), automatically normalizes raw Bluetooth/USB hardware strings and
+    /// cross-transport `0xVID:0xPID` descriptors into concise peripheral model names whenever no
+    /// manual custom alias is configured.
+    public var autoRecognizeDeviceNames: Bool
+    /// Persisted cross-transport hardware model catalog keyed by `device.id` or canonical `"0xVID:0xPID"`.
+    public var recognizedHardwareNames: [String: String]
 
     /// Creates a presentation preference snapshot.
     public init(
@@ -392,7 +398,9 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
         hiddenDeviceIDs: Set<String> = [],
         boundHIDRules: [BoundUnknownHIDRule] = [],
         menuBarStyle: MenuBarDisplayStyle = .smartCompact,
-        hideOfflinePinnedInMenuBar: Bool = true
+        hideOfflinePinnedInMenuBar: Bool = true,
+        autoRecognizeDeviceNames: Bool = true,
+        recognizedHardwareNames: [String: String] = [:]
     ) {
         self.pinnedDeviceIDs = pinnedDeviceIDs
         self.customAliases = customAliases
@@ -400,6 +408,8 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
         self.boundHIDRules = boundHIDRules
         self.menuBarStyle = menuBarStyle
         self.hideOfflinePinnedInMenuBar = hideOfflinePinnedInMenuBar
+        self.autoRecognizeDeviceNames = autoRecognizeDeviceNames
+        self.recognizedHardwareNames = recognizedHardwareNames
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -409,6 +419,8 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
         case boundHIDRules
         case menuBarStyle
         case hideOfflinePinnedInMenuBar
+        case autoRecognizeDeviceNames
+        case recognizedHardwareNames
     }
 
     /// Decodes `DevicePresentationSnapshot` with backward-compatible defaults for older saved files.
@@ -420,16 +432,25 @@ public struct DevicePresentationSnapshot: Codable, Equatable, Sendable {
         self.boundHIDRules = try c.decodeIfPresent([BoundUnknownHIDRule].self, forKey: .boundHIDRules) ?? []
         self.menuBarStyle = try c.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCompact
         self.hideOfflinePinnedInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .hideOfflinePinnedInMenuBar) ?? true
+        self.autoRecognizeDeviceNames = try c.decodeIfPresent(Bool.self, forKey: .autoRecognizeDeviceNames) ?? true
+        self.recognizedHardwareNames = try c.decodeIfPresent([String: String].self, forKey: .recognizedHardwareNames) ?? [:]
     }
 
-    /// Resolves the effective display name for `device`, preferring any non-empty custom alias.
+    /// Resolves the effective display name for `device`, preferring any non-empty custom alias,
+    /// followed by auto-recognized peripheral model naming when `autoRecognizeDeviceNames` is enabled.
     ///
     /// - Parameter device: Hardware battery snapshot.
-    /// - Returns: Trimmed custom alias if configured, otherwise `device.displayName`.
+    /// - Returns: Trimmed custom alias if configured, otherwise recognized or raw `device.displayName`.
     public func displayName(for device: UnifiedDeviceSnapshot) -> String {
         if let alias = customAliases[device.id]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !alias.isEmpty {
             return alias
+        }
+        if autoRecognizeDeviceNames {
+            return DeviceNameRecognizer.resolvedDisplayName(
+                for: device,
+                recognizedCatalog: recognizedHardwareNames
+            )
         }
         return device.displayName
     }
@@ -538,6 +559,16 @@ public final class DevicePresentationPreferences {
             }
         }
     }
+    /// Automatically recognizes and applies concise peripheral model names when no custom alias is set.
+    public var autoRecognizeDeviceNames: Bool {
+        didSet {
+            if autoRecognizeDeviceNames != oldValue {
+                persist(reloadWidgets: true)
+            }
+        }
+    }
+    /// Persisted cross-transport `"0xVID:0xPID"` and `device.id` model name catalog.
+    public private(set) var recognizedHardwareNames: [String: String]
 
     private let shouldPersist: Bool
 
@@ -554,6 +585,8 @@ public final class DevicePresentationPreferences {
         self.boundHIDRules = loaded.boundHIDRules
         self.menuBarStyle = loaded.menuBarStyle
         self.hideOfflinePinnedInMenuBar = loaded.hideOfflinePinnedInMenuBar
+        self.autoRecognizeDeviceNames = loaded.autoRecognizeDeviceNames
+        self.recognizedHardwareNames = loaded.recognizedHardwareNames
         self.shouldPersist = shouldPersist
     }
 
@@ -565,8 +598,39 @@ public final class DevicePresentationPreferences {
             hiddenDeviceIDs: hiddenDeviceIDs,
             boundHIDRules: boundHIDRules,
             menuBarStyle: menuBarStyle,
-            hideOfflinePinnedInMenuBar: hideOfflinePinnedInMenuBar
+            hideOfflinePinnedInMenuBar: hideOfflinePinnedInMenuBar,
+            autoRecognizeDeviceNames: autoRecognizeDeviceNames,
+            recognizedHardwareNames: recognizedHardwareNames
         )
+    }
+
+    /// Computes the auto-recognized clean peripheral model name for `device` (ignoring `autoRecognizeDeviceNames`
+    /// toggle state so inline rename and scanner auto-fill actions always offer the best suggestion).
+    public func recognizedNameSuggestion(for device: UnifiedDeviceSnapshot) -> String {
+        DeviceNameRecognizer.resolvedDisplayName(
+            for: device,
+            recognizedCatalog: recognizedHardwareNames
+        )
+    }
+
+    /// Merges newly discovered cross-transport `"0xVID:0xPID" -> modelName` entries into
+    /// `recognizedHardwareNames`, persisting only when at least one mapping changed.
+    ///
+    /// - Parameter discovered: Collision-free `"0xVID:0xPID"` or `device.id` model mappings.
+    public func mergeRecognizedHardwareNames(_ discovered: [String: String]) {
+        guard !discovered.isEmpty else { return }
+        var changed = false
+        for (key, rawValue) in discovered {
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !trimmed.isEmpty else { continue }
+            if recognizedHardwareNames[key] != trimmed {
+                recognizedHardwareNames[key] = trimmed
+                changed = true
+            }
+        }
+        if changed {
+            persist(reloadWidgets: true)
+        }
     }
 
     /// Resolves the effective display name for `device`, honoring any user-defined alias.

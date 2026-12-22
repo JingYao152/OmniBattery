@@ -119,6 +119,7 @@ swiftc \
   "${ROOT_DIR}/macos/Shared/DesignSystem/OmniL10n.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/AppleDesignTokens.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/AppleBatterySparkline.swift" \
+  "${ROOT_DIR}/macos/Shared/DesignSystem/DeviceNameRecognizer.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/DevicePresentationPreferences.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Bridge/RustCoreBridge.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/ContinuityBLECollector.swift" \

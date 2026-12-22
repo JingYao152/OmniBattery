@@ -464,6 +464,7 @@ struct MenuBarPopoverView: View {
                             actions: cardActions(for: dev, isHidden: false),
                             isRenaming: renamingDeviceID == dev.id,
                             currentAlias: preferences.customAlias(for: dev.id),
+                            recognizedName: preferences.recognizedNameSuggestion(for: dev),
                             onCommitRename: { newAlias in
                                 commitInlineRename(newAlias, for: dev)
                             },
@@ -549,6 +550,7 @@ struct MenuBarPopoverView: View {
                                     actions: cardActions(for: dev, isHidden: true),
                                     isRenaming: renamingDeviceID == dev.id,
                                     currentAlias: preferences.customAlias(for: dev.id),
+                                    recognizedName: preferences.recognizedNameSuggestion(for: dev),
                                     onCommitRename: { newAlias in
                                         commitInlineRename(newAlias, for: dev)
                                     },
