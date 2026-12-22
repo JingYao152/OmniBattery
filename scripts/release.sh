@@ -451,6 +451,16 @@ PLIST
       exit 1
     fi
   done
+
+  # Verify sandboxed ad-hoc widget carries non-restricted read-only snapshot container exceptions
+  WIDGET_ENT_DUMP="$(codesign -d --entitlements :- "${WIDGET_OUT}" 2>/dev/null || true)"
+  if ! grep -Fq "com.apple.security.app-sandbox" <<< "${WIDGET_ENT_DUMP}" \
+    || ! grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" <<< "${WIDGET_ENT_DUMP}" \
+    || ! grep -Fq "/Library/Group Containers/group.com.jingyao.omnibattery/" <<< "${WIDGET_ENT_DUMP}" \
+    || ! grep -Fq "/Library/Application Support/OmniBattery/" <<< "${WIDGET_ENT_DUMP}"; then
+    echo "Error: Unsigned widget extension missing required sandbox read-only exception entitlements!" >&2
+    exit 1
+  fi
 else
   WIDGET_ENT="${MACOS_DIR}/OmniBatteryWidget/OmniBatteryWidget.entitlements"
   APP_ENT="${MACOS_DIR}/OmniBatteryApp/OmniBatteryApp.entitlements"

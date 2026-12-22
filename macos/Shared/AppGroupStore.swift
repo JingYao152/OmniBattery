@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import Security
 import WidgetKit
 
 /// Atomic App Group persistence bridge connecting the unsandboxed `OmniBattery.app` host
@@ -13,13 +15,70 @@ public enum AppGroupStore {
     /// Minimum battery percentage delta (`2%`) required to trigger an immediate widget reload.
     public static let widgetReloadMinDeltaPct: Int = 2
 
-    /// Resolves the App Group directory URL, falling back to Application Support in unsigned dev runs.
+    /// Returns `true` only when the running Mach-O image carries a provisioned
+    /// `com.apple.security.application-groups` entitlement containing `groupID`.
+    ///
+    /// On macOS 15+ Sequoia, unsandboxed ad-hoc binaries without a Team-provisioned App Group
+    /// entitlement still receive a non-nil `~/Library/Group Containers/<groupID>` URL from
+    /// `FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)`, which triggers
+    /// `kTCCServiceSystemPolicyAppData` modal prompts across ad-hoc rebuilds while sandboxed
+    /// ad-hoc widget extensions receive `nil`. Checking the live code-signing entitlement ensures
+    /// Team-signed Developer ID builds use the native App Group container while ad-hoc `--unsigned`
+    /// builds deterministically share `<realHome>/Library/Application Support/OmniBattery/`.
+    ///
+    /// - Parameter groupID: Target App Group identifier (defaults to `appGroupIdentifier`).
+    /// - Returns: `true` if the current process entitlement explicitly authorizes `groupID`.
+    public static func hasProvisionedAppGroupEntitlement(_ groupID: String = appGroupIdentifier) -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let raw = SecTaskCopyValueForEntitlement(
+                  task,
+                  "com.apple.security.application-groups" as CFString,
+                  nil
+              )
+        else {
+            return false
+        }
+        if let groups = raw as? [String] {
+            return groups.contains(groupID)
+        }
+        return false
+    }
+
+    /// Resolves the real POSIX user home directory URL, stripping any App Sandbox container suffix
+    /// (`/Library/Containers/<bundle-id>/Data`) when called from inside `OmniBatteryWidgetExtension`.
+    ///
+    /// - Parameter homePath: Optional path override for deterministic unit testing (defaults to `NSHomeDirectory()`).
+    /// - Returns: Real user home directory URL (e.g. `/Users/<username>`).
+    public static func realUserHomeDirectoryURL(fromHomePath homePath: String = NSHomeDirectory()) -> URL {
+        if let containerRange = homePath.range(of: "/Library/Containers/") {
+            let prefix = String(homePath[..<containerRange.lowerBound])
+            if !prefix.isEmpty {
+                return URL(fileURLWithPath: prefix, isDirectory: true)
+            }
+        }
+        if homePath == NSHomeDirectory(),
+           let pw = getpwuid(getuid()),
+           let dirPtr = pw.pointee.pw_dir
+        {
+            let pwHome = String(cString: dirPtr)
+            if !pwHome.isEmpty {
+                return URL(fileURLWithPath: pwHome, isDirectory: true)
+            }
+        }
+        return URL(fileURLWithPath: homePath, isDirectory: true)
+    }
+
+    /// Resolves the shared data directory URL: native `~/Library/Group Containers/group.com.jingyao.omnibattery`
+    /// when signed with a provisioned App Group entitlement, or `<realHome>/Library/Application Support/OmniBattery`
+    /// in ad-hoc `--unsigned` builds (matching `UNSIGNED_WIDGET_ENT` read-only sandbox exceptions).
     public static func containerURL() -> URL {
-        if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) {
+        if hasProvisionedAppGroupEntitlement(),
+           let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+        {
             return groupURL
         }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("OmniBattery", isDirectory: true)
+        return realUserHomeDirectoryURL()
+            .appendingPathComponent("Library/Application Support/OmniBattery", isDirectory: true)
     }
 
     /// Resolves the full file URL of `snapshot.v1.json`.

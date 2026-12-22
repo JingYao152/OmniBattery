@@ -2646,6 +2646,51 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testIDeviceWiFiAutoSyncBridgeAndStoreState")
     }
 
+    /// 22. Verifies `AppGroupStore` macOS 15 Sequoia unsigned container resolution (stripping App Sandbox
+    /// `/Library/Containers/<bundle-id>/Data` prefixes so `OmniBattery.app` and `OmniBatteryWidgetExtension`
+    /// converge on `<realHome>/Library/Application Support/OmniBattery`) and `OmniL10nStore` direct
+    /// mirror file decoding.
+    private static func testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper() throws {
+        let sandboxedHome = "/Users/jingyao/Library/Containers/com.jingyao.omnibattery.widget/Data"
+        let stripped = AppGroupStore.realUserHomeDirectoryURL(fromHomePath: sandboxedHome)
+        expect(
+            stripped.path == "/Users/jingyao",
+            "realUserHomeDirectoryURL must strip App Sandbox /Library/Containers/... suffix, got \(stripped.path)"
+        )
+        let plainHome = AppGroupStore.realUserHomeDirectoryURL(fromHomePath: "/Users/jingyao")
+        expect(
+            plainHome.path == "/Users/jingyao",
+            "realUserHomeDirectoryURL must preserve unsandboxed home directory verbatim, got \(plainHome.path)"
+        )
+        expect(
+            AppGroupStore.hasProvisionedAppGroupEntitlement() == false,
+            "Unprovisioned CLI test binary must report hasProvisionedAppGroupEntitlement() == false"
+        )
+        expect(
+            AppGroupStore.containerURL().path.hasSuffix("/Library/Application Support/OmniBattery"),
+            "Unsigned containerURL() must resolve to <realHome>/Library/Application Support/OmniBattery, got \(AppGroupStore.containerURL().path)"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-mirror-helper-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mirrorURL = tempDir.appendingPathComponent(OmniL10nStore.languageFileName)
+        OmniL10nStore.mirrorLanguageToFile(.en, at: mirrorURL)
+        expect(
+            OmniL10nStore.loadLanguageFromMirrorFile(at: mirrorURL) == .en,
+            "loadLanguageFromMirrorFile must decode mirrored .en language payload"
+        )
+        try Data(#"{"schemaVersion":99,"appLanguage":"en"}"#.utf8).write(to: mirrorURL, options: .atomic)
+        expect(
+            OmniL10nStore.loadLanguageFromMirrorFile(at: mirrorURL) == nil,
+            "Unsupported ui-language.v1.json schemaVersion must return nil"
+        )
+
+        print("[PASS] testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -2669,11 +2714,12 @@ private enum OmniBatteryBehaviorTests {
             testAppleEcosystemDiscoveryAndReconciliation()
             testApplePencilCategoryFixAndAudioL0L1ComplementaryMerge()
             try testIDeviceWiFiAutoSyncBridgeAndStoreState()
+            try testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (21/21).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (22/22).")
     }
 }
 

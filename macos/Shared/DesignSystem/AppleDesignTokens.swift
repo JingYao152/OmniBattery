@@ -337,9 +337,7 @@ public enum AppleDesignTokens: Sendable {
             return true
         }
 
-        let normalized = device.displayName
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .lowercased()
+        let normalized = normalizedDeviceName(device.displayName)
         let appleTokens = [
             "airpods",
             "beats",
@@ -355,15 +353,13 @@ public enum AppleDesignTokens: Sendable {
     }
 
     /// Maps a specific `UnifiedDeviceSnapshot` to its most accurate SF Symbols 6 hierarchical glyph,
-    /// refining generic `.mac` or `.other` categories for `Mac mini`, `Mac Studio`, `iMac`, and
-    /// `Apple Pencil` while falling back to `symbolName(for: device.category)`.
+    /// refining generic `.mac` or `.other` categories for `Mac mini`, `Mac Studio`, `iMac`,
+    /// `Mac Pro`, and `Apple Pencil` while falling back to `symbolName(for: device.category)`.
     ///
     /// - Parameter device: Normalized hardware snapshot.
     /// - Returns: SF Symbol identifier available on macOS 14.0+.
     public static func symbolName(for device: UnifiedDeviceSnapshot) -> String {
-        let normalized = device.displayName
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .lowercased()
+        let normalized = normalizedDeviceName(device.displayName)
         if normalized.contains("pencil") || normalized.contains("stylus") || normalized.contains("手写笔") {
             return "pencil.and.outline"
         }
@@ -425,6 +421,7 @@ public enum AppleDesignTokens: Sendable {
     public static func compactRingLabel(for rawName: String) -> String {
         var cleaned = rawName
             .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let removableSuffixes = [
             " 2.4GHz Wireless Receiver",
@@ -450,6 +447,13 @@ public enum AppleDesignTokens: Sendable {
             cleaned = String(cleaned.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return cleaned.isEmpty ? rawName : cleaned
+    }
+
+    private static func normalizedDeviceName(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+            .lowercased()
     }
 
     /// Maps a `DeviceCategory` to a concise localized display label.

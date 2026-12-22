@@ -62,9 +62,9 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// Stateless, `Sendable` persistence bridge synchronizing the `"appLanguage"` preference across
-/// `UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)`, an atomic JSON mirror file
-/// (`ui-language.v1.json` inside `AppGroupStore.containerURL()` for unsigned sandboxed widgets),
-/// and `UserDefaults.standard`.
+/// `UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)`, the shared container JSON mirror
+/// (`ui-language.v1.json`, readable by ad-hoc unsigned sandboxed widgets without `cfprefsd` App Group
+/// authorization), and `UserDefaults.standard`.
 ///
 /// Safe to call from both `@MainActor` SwiftUI views and non-isolated `WidgetKit` timeline providers.
 public enum OmniL10nStore: Sendable {
@@ -73,6 +73,9 @@ public enum OmniL10nStore: Sendable {
     /// Shared container JSON mirror filename enabling read-only sandbox language sync without `cfprefsd`.
     public static let languageMirrorFileName = "ui-language.v1.json"
 
+    /// Alias for `languageMirrorFileName` (`"ui-language.v1.json"`).
+    public static let languageFileName = languageMirrorFileName
+
     /// Wire payload stored in `ui-language.v1.json`.
     private struct LanguageMirrorPayload: Codable, Sendable {
         let schemaVersion: Int
@@ -80,8 +83,8 @@ public enum OmniL10nStore: Sendable {
     }
 
     /// Whether the current process runs inside an `.app` or `.appex` bundle (skipping implicit
-    /// `~/Library/Group Containers` file probes in unbundled CLI test binaries to avoid macOS 15 TCC modals).
-    private static var runsInsideAppOrExtensionBundle: Bool {
+    /// shared-container file probes in unbundled CLI test binaries).
+    fileprivate static var runsInsideAppOrExtensionBundle: Bool {
         let path = Bundle.main.bundlePath
         return path.hasSuffix(".app") || path.hasSuffix(".appex")
     }
@@ -91,8 +94,16 @@ public enum OmniL10nStore: Sendable {
         AppGroupStore.containerURL().appendingPathComponent(languageMirrorFileName, isDirectory: false)
     }
 
-    /// Reads the persisted `AppLanguage`, checking the shared App Group suite first, then the atomic
-    /// `ui-language.v1.json` container mirror, and finally `.standard`.
+    /// Alias for `languageMirrorURL()` (`<container>/ui-language.v1.json`).
+    public static func languageFileURL() -> URL {
+        languageMirrorURL()
+    }
+
+    /// Reads the persisted `AppLanguage` using a deterministic fallback chain:
+    /// 1. `UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)`
+    /// 2. `AppGroupStore.containerURL()/ui-language.v1.json` (sandboxed unsigned widget fallback)
+    /// 3. `UserDefaults.standard`
+    /// 4. `.system`
     ///
     /// - Parameters:
     ///   - groupDefaults: Optional App Group `UserDefaults` override for isolated unit testing.
@@ -109,11 +120,8 @@ public enum OmniL10nStore: Sendable {
             return parsed
         }
         if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil),
-           let data = try? Data(contentsOf: targetURL),
-           let payload = try? JSONDecoder().decode(LanguageMirrorPayload.self, from: data),
-           payload.schemaVersion == 1,
-           let parsed = AppLanguage(rawValue: payload.appLanguage) {
-            return parsed
+           let mirrored = loadLanguageFromMirrorFile(at: targetURL) {
+            return mirrored
         }
         if let raw = standardDefaults.string(forKey: defaultsKey),
            let parsed = AppLanguage(rawValue: raw) {
@@ -122,8 +130,27 @@ public enum OmniL10nStore: Sendable {
         return .system
     }
 
-    /// Persists `language` to App Group `UserDefaults`, the atomic `ui-language.v1.json` container
-    /// mirror, and `UserDefaults.standard`, optionally triggering `WidgetCenter.shared.reloadAllTimelines()`.
+    /// Reads and decodes `AppLanguage` directly from the shared JSON mirror file (`ui-language.v1.json`).
+    ///
+    /// - Parameter fileURL: Target JSON mirror file URL (defaults to `languageFileURL()`).
+    /// - Returns: Decoded `AppLanguage` when valid schema v1 JSON is present, otherwise `nil`.
+    public static func loadLanguageFromMirrorFile(at fileURL: URL = languageFileURL()) -> AppLanguage? {
+        guard let data = try? Data(contentsOf: fileURL),
+              let payload = try? JSONDecoder().decode(LanguageMirrorPayload.self, from: data),
+              payload.schemaVersion == 1,
+              let parsed = AppLanguage(rawValue: payload.appLanguage)
+        else {
+            return nil
+        }
+        return parsed
+    }
+
+    /// Persists `language` to App Group `UserDefaults`, `UserDefaults.standard`, and atomically
+    /// mirrors `{"schemaVersion": 1, "appLanguage": "<rawValue>"}` to `ui-language.v1.json` inside
+    /// `AppGroupStore.containerURL()`, optionally triggering an immediate
+    /// `WidgetCenter.shared.reloadAllTimelines()`.
+    ///
+    /// Disk write errors are silently ignored so unit tests and Xcode Canvas previews never fail.
     ///
     /// - Parameters:
     ///   - language: New interface language selection.
@@ -143,17 +170,27 @@ public enum OmniL10nStore: Sendable {
         standardDefaults.set(language.rawValue, forKey: defaultsKey)
 
         if let targetURL = mirrorURL ?? (runsInsideAppOrExtensionBundle ? languageMirrorURL() : nil) {
-            let payload = LanguageMirrorPayload(schemaVersion: 1, appLanguage: language.rawValue)
-            if let encoded = try? JSONEncoder().encode(payload) {
-                let parent = targetURL.deletingLastPathComponent()
-                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                try? encoded.write(to: targetURL, options: .atomic)
-            }
+            mirrorLanguageToFile(language, at: targetURL)
         }
 
         if reloadWidgets,
            ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {
             WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    /// Atomically mirrors `language` to `ui-language.v1.json` without mutating `UserDefaults`
+    /// or reloading `WidgetKit` timelines.
+    ///
+    /// - Parameters:
+    ///   - language: Language preference to mirror for sandboxed unsigned widgets.
+    ///   - fileURL: Destination mirror URL (defaults to `languageFileURL()`).
+    public static func mirrorLanguageToFile(_ language: AppLanguage, at fileURL: URL = languageFileURL()) {
+        let payload = LanguageMirrorPayload(schemaVersion: 1, appLanguage: language.rawValue)
+        if let data = try? JSONEncoder().encode(payload) {
+            let dir = fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
 
@@ -170,7 +207,8 @@ public enum OmniL10nStore: Sendable {
         language.resolved(preferredLanguages: preferredLanguages)
     }
 
-    /// Loads and resolves the active `ResolvedLanguage` directly from shared `UserDefaults`.
+    /// Loads and resolves the active `ResolvedLanguage` via the shared `UserDefaults` and
+    /// `ui-language.v1.json` fallback chain.
     ///
     /// - Parameter preferredLanguages: Ordered BCP-47 language identifiers.
     /// - Returns: Resolved `.zhHans` or `.en`.
@@ -212,7 +250,15 @@ public final class OmniL10n {
     ///   - shouldPersist: Set to `false` in SwiftUI `#Preview` blocks to avoid mutating `UserDefaults`.
     public init(initial: AppLanguage? = nil, shouldPersist: Bool = true) {
         self.shouldPersist = shouldPersist
-        self.language = initial ?? (shouldPersist ? OmniL10nStore.loadLanguage() : .system)
+        let loaded = initial ?? (shouldPersist ? OmniL10nStore.loadLanguage() : .system)
+        self.language = loaded
+        if shouldPersist,
+           OmniL10nStore.runsInsideAppOrExtensionBundle,
+           ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1",
+           !FileManager.default.fileExists(atPath: OmniL10nStore.languageFileURL().path)
+        {
+            OmniL10nStore.mirrorLanguageToFile(loaded)
+        }
     }
 
     /// Concrete resolved language (`zhHans` or `en`) derived from `language` and macOS preferences.

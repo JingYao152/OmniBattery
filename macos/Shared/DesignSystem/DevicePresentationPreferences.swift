@@ -12,7 +12,8 @@ public enum DeviceFilterCategory: String, CaseIterable, Identifiable, Sendable {
     case peripherals
     /// Split earbuds and wireless headsets.
     case audio
-    /// Apple ecosystem devices (Mac, iPhone, iPad, Apple Watch).
+    /// Apple ecosystem hosts & first-party accessories (Mac, iPhone, iPad, Apple Watch, AirPods,
+    /// Beats, Magic Mouse/Keyboard/Trackpad, Apple Pencil, and HomePod).
     case appleEcosystem
     /// Online discharging devices at or below the low-battery threshold (`<= 20%`).
     case lowBattery
@@ -237,7 +238,7 @@ public enum MenuBarLayoutPlanner: Sendable {
             return MenuBarResolvedItem(
                 id: dev.id,
                 displayName: preferences.displayName(for: dev),
-                symbolName: AppleDesignTokens.symbolName(for: dev.category),
+                symbolName: AppleDesignTokens.symbolName(for: dev),
                 readoutText: readout,
                 isCharging: charging,
                 isDimmed: dimmed,
@@ -487,13 +488,18 @@ public enum DevicePresentationStore: Sendable {
 
     /// Loads the latest persisted presentation preferences, returning an empty default if absent.
     public static func load() -> DevicePresentationSnapshot {
-        if let data = try? Data(contentsOf: fileURL()),
+        let path = Bundle.main.bundlePath
+        if (path.hasSuffix(".app") || path.hasSuffix(".appex")),
+           let data = try? Data(contentsOf: fileURL()),
            let decoded = try? JSONDecoder().decode(DevicePresentationSnapshot.self, from: data) {
             return decoded
         }
-        let defaults = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier) ?? .standard
-        if let data = defaults.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode(DevicePresentationSnapshot.self, from: data) {
+        if let groupData = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)?.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode(DevicePresentationSnapshot.self, from: groupData) {
+            return decoded
+        }
+        if let stdData = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode(DevicePresentationSnapshot.self, from: stdData) {
             return decoded
         }
         return DevicePresentationSnapshot()
@@ -508,12 +514,15 @@ public enum DevicePresentationStore: Sendable {
     public static func save(_ snapshot: DevicePresentationSnapshot, reloadWidgets: Bool = true) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
 
-        let defaults = UserDefaults(suiteName: AppGroupStore.appGroupIdentifier) ?? .standard
-        defaults.set(data, forKey: defaultsKey)
+        UserDefaults(suiteName: AppGroupStore.appGroupIdentifier)?.set(data, forKey: defaultsKey)
+        UserDefaults.standard.set(data, forKey: defaultsKey)
 
-        let dir = AppGroupStore.containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: fileURL(), options: .atomic)
+        let path = Bundle.main.bundlePath
+        if path.hasSuffix(".app") || path.hasSuffix(".appex") {
+            let dir = AppGroupStore.containerURL()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: fileURL(), options: .atomic)
+        }
 
         if reloadWidgets,
            ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" {
@@ -583,6 +592,14 @@ public final class DevicePresentationPreferences {
         self.autoRecognizeDeviceNames = loaded.autoRecognizeDeviceNames
         self.recognizedHardwareNames = loaded.recognizedHardwareNames
         self.shouldPersist = shouldPersist
+        let bundlePath = Bundle.main.bundlePath
+        if shouldPersist,
+           (bundlePath.hasSuffix(".app") || bundlePath.hasSuffix(".appex")),
+           ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1",
+           !FileManager.default.fileExists(atPath: DevicePresentationStore.fileURL().path)
+        {
+            DevicePresentationStore.save(loaded, reloadWidgets: false)
+        }
     }
 
     /// Value-type snapshot of the current presentation preferences.

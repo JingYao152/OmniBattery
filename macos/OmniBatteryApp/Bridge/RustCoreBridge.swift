@@ -489,30 +489,39 @@ public final class RustCoreBridge: @unchecked Sendable {
         return defaults.bool(forKey: autoEnableIOSWiFiSyncDefaultsKey)
     }
 
+    /// Resolves `fileName` inside `AppGroupStore.containerURL()` when running inside an `.app` or
+    /// `.appex` bundle, or returns `nil` in unbundled CLI unit-test binaries.
+    ///
+    /// - Parameter fileName: Persistence JSON filename inside the shared container.
+    /// - Returns: Absolute path string inside `.app`/`.appex` bundles, or `nil` in CLI tests.
+    public static func defaultBundledContainerFilePath(_ fileName: String) -> String? {
+        let bundlePath = Bundle.main.bundlePath
+        guard bundlePath.hasSuffix(".app") || bundlePath.hasSuffix(".appex") else {
+            return nil
+        }
+        return AppGroupStore.containerURL()
+            .appendingPathComponent(fileName, isDirectory: false)
+            .path
+    }
+
     /// Creates and starts the native Rust background polling engine.
     ///
     /// - Parameters:
     ///   - hostName: Localized Mac host name embedded into emitted `UnifiedSnapshot` payloads.
     ///   - cachePath: Optional local JSON path (`hid-cache.v1.json`) for persisting 2.4GHz HID
-    ///     battery readings across restarts. Defaults to the shared App Group container path.
+    ///     battery readings across restarts. Defaults to the shared App Group container path inside `.app` bundles.
     ///   - customProfilesPath: Optional local JSON path (`custom-profiles.v1.json`) for persisting
-    ///     user-bound `Generic` HID rules. Defaults to the shared App Group container path.
+    ///     user-bound `Generic` HID rules. Defaults to the shared App Group container path inside `.app` bundles.
     ///   - ideviceCachePath: Optional local JSON path (`idevice-cache.v1.json`) for persisting
-    ///     iOS/watchOS sleep-resilient battery caches. Defaults to the shared App Group container path.
+    ///     iOS/watchOS sleep-resilient battery caches. Defaults to the shared App Group container path inside `.app` bundles.
     ///   - autoEnableIosWifiSync: Whether trusted USB iOS/iPadOS sessions should automatically
     ///     enable `com.apple.mobile.wireless_lockdown` Wi-Fi Sync. Defaults to persisted preference (`true`).
     ///   - startWorkers: Set to `false` in offline unit tests to skip spawning live hardware threads.
     public init(
         hostName: String = Host.current().localizedName ?? "Mac",
-        cachePath: String? = AppGroupStore.containerURL()
-            .appendingPathComponent("hid-cache.v1.json", isDirectory: false)
-            .path,
-        customProfilesPath: String? = AppGroupStore.containerURL()
-            .appendingPathComponent("custom-profiles.v1.json", isDirectory: false)
-            .path,
-        ideviceCachePath: String? = AppGroupStore.containerURL()
-            .appendingPathComponent("idevice-cache.v1.json", isDirectory: false)
-            .path,
+        cachePath: String? = RustCoreBridge.defaultBundledContainerFilePath("hid-cache.v1.json"),
+        customProfilesPath: String? = RustCoreBridge.defaultBundledContainerFilePath("custom-profiles.v1.json"),
+        ideviceCachePath: String? = RustCoreBridge.defaultBundledContainerFilePath("idevice-cache.v1.json"),
         autoEnableIosWifiSync: Bool = RustCoreBridge.defaultAutoEnableIOSWiFiSync(),
         startWorkers: Bool = true
     ) {

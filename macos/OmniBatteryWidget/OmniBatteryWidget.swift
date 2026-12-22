@@ -430,12 +430,13 @@ struct OmniBatteryTimelineProvider: AppIntentTimelineProvider, Sendable {
                 }
             }
         } else if !filtered.isEmpty {
+            let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
             let historyStore = BatteryHistoryStore(autoPersist: false)
             for dev in filtered {
-                let samples = historyStore.samples(for: dev.id)
+                let samples = historyStore.samples(for: dev.id, nowUnix: nowUnix)
                 if !samples.isEmpty {
                     historyMap[dev.id] = samples
-                    if let est = historyStore.estimateDischarge(for: dev.id) {
+                    if let est = historyStore.estimateDischarge(for: dev.id, nowUnix: nowUnix) {
                         estimateMap[dev.id] = est
                     }
                 }
@@ -1286,26 +1287,27 @@ struct OmniBatteryWidgetEntryView: View {
                 }
 
                 if showPartPills, let parts = dev.parts, (parts.left != nil || parts.right != nil || parts.case != nil) {
+                    let partsDimmed = !dev.hasKnownReading || dev.presence == .offline || dev.isStale || dev.presence == .asleep
                     HStack(spacing: 3.5) {
                         if let l = parts.left {
                             AppleMicroPill(
                                 "L \(l)%",
-                                tint: AppleDesignTokens.partPillTint(for: l),
-                                isTintedBackground: l <= 20 && !isVibrantWallpaperMode
+                                tint: partsDimmed ? .secondary : AppleDesignTokens.partPillTint(for: l),
+                                isTintedBackground: !partsDimmed && l <= 20 && !isVibrantWallpaperMode
                             )
                         }
                         if let r = parts.right {
                             AppleMicroPill(
                                 "R \(r)%",
-                                tint: AppleDesignTokens.partPillTint(for: r),
-                                isTintedBackground: r <= 20 && !isVibrantWallpaperMode
+                                tint: partsDimmed ? .secondary : AppleDesignTokens.partPillTint(for: r),
+                                isTintedBackground: !partsDimmed && r <= 20 && !isVibrantWallpaperMode
                             )
                         }
                         if let c = parts.case {
                             AppleMicroPill(
                                 OmniL10n.text(zh: "盒 \(c)%", en: "Case \(c)%", language: entry.language),
-                                tint: AppleDesignTokens.partPillTint(for: c),
-                                isTintedBackground: c <= 20 && !isVibrantWallpaperMode
+                                tint: partsDimmed ? .secondary : AppleDesignTokens.partPillTint(for: c),
+                                isTintedBackground: !partsDimmed && c <= 20 && !isVibrantWallpaperMode
                             )
                         }
                     }

@@ -142,10 +142,27 @@ ruby -e '
 "${ROOT_DIR}/scripts/update-cask.sh" --self-test || fail "update-cask.sh --self-test failed"
 grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" "${ROOT_DIR}/scripts/install-local.sh" || fail "install-local.sh missing unsigned widget read-only home-relative-path exception"
 grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" "${ROOT_DIR}/scripts/release.sh" || fail "release.sh missing unsigned widget read-only home-relative-path exception"
-if grep -Fq "com.apple.security.application-groups" "${ROOT_DIR}/scripts/install-local.sh"; then
-  fail "install-local.sh must never embed restricted com.apple.security.application-groups"
-fi
-pass "Homebrew Cask, workflows, signing doc, unsigned widget sandbox bridge & script self-tests passed"
+
+/usr/bin/python3 - "${ROOT_DIR}/scripts/install-local.sh" "${ROOT_DIR}/scripts/release.sh" <<'PY' || fail "Unsigned widget entitlement template validation failed"
+import plistlib, re, sys
+
+EXPECTED_PATHS = {
+    "/Library/Group Containers/group.com.jingyao.omnibattery/",
+    "/Library/Application Support/OmniBattery/",
+}
+EXC_KEY = "com.apple.security.temporary-exception.files.home-relative-path.read-only"
+
+for script_path in sys.argv[1:]:
+    text = open(script_path, "r", encoding="utf-8").read()
+    m = re.search(r'cat\s*>\s*"\$\{UNSIGNED_WIDGET_ENT\}"\s*<<\'PLIST\'\n(.*?)\nPLIST', text, re.S)
+    assert m, f"Missing UNSIGNED_WIDGET_ENT plist heredoc in {script_path}"
+    data = plistlib.loads(m.group(1).encode("utf-8"))
+    assert data.get("com.apple.security.app-sandbox") is True, f"app-sandbox must be true in {script_path}"
+    assert "com.apple.security.application-groups" not in data, f"Forbidden application-groups in unsigned template {script_path}"
+    paths = set(data.get(EXC_KEY) or [])
+    assert EXPECTED_PATHS.issubset(paths), f"Missing read-only exception paths in {script_path}: {paths}"
+PY
+pass "Homebrew Cask, workflows, signing doc, unsigned widget entitlements & script self-tests passed"
 
 if [[ "${QUICK}" -eq 1 ]]; then
   echo "=== Preflight (quick) PASSED ==="
@@ -165,7 +182,7 @@ assert_universal_archs "${RUST_LIB}" "libomnibattery_core.a"
 assert_universal_archs "${APP_BIN}" "OmniBattery.app"
 assert_universal_archs "${WIDGET_BIN}" "OmniBatteryWidgetExtension.appex"
 
-# Code signature & Hardened Runtime checks
+# Code signature, Hardened Runtime & unsigned sandbox entitlement checks
 codesign --verify --deep --strict "${APP_OUT}" || fail "codesign --verify --deep --strict failed"
 for signed_target in "${WIDGET_OUT}" "${APP_OUT}"; do
   CS_INFO="$(codesign -dvv "${signed_target}" 2>&1)"
@@ -174,7 +191,24 @@ for signed_target in "${WIDGET_OUT}" "${APP_OUT}"; do
     fail "Hardened Runtime flag missing on ${signed_target}"
   fi
 done
-pass "codesign strict verification & Hardened Runtime confirmed on .app and .appex"
+WIDGET_CS_INFO="$(codesign -dvv "${WIDGET_OUT}" 2>&1)"
+WIDGET_ENT_DUMP="$(codesign -d --entitlements :- "${WIDGET_OUT}" 2>/dev/null || true)"
+APP_ENT_DUMP="$(codesign -d --entitlements :- "${APP_OUT}" 2>/dev/null || true)"
+grep -Fq "com.apple.security.app-sandbox" <<< "${WIDGET_ENT_DUMP}" || fail "Sandbox entitlement missing on ${WIDGET_OUT}"
+if grep -Fq "Signature=adhoc" <<< "${WIDGET_CS_INFO}"; then
+  if grep -Fq "com.apple.security.application-groups" <<< "${WIDGET_ENT_DUMP}" \
+    || grep -Fq "com.apple.security.application-groups" <<< "${APP_ENT_DUMP}"; then
+    fail "Restricted com.apple.security.application-groups entitlement detected on ad-hoc signed bundle!"
+  fi
+  if ! grep -Fq "com.apple.security.temporary-exception.files.home-relative-path.read-only" <<< "${WIDGET_ENT_DUMP}" \
+    || ! grep -Fq "/Library/Group Containers/group.com.jingyao.omnibattery/" <<< "${WIDGET_ENT_DUMP}" \
+    || ! grep -Fq "/Library/Application Support/OmniBattery/" <<< "${WIDGET_ENT_DUMP}"; then
+    fail "Unsigned ${WIDGET_OUT} missing read-only temporary-exception entitlements for shared snapshot access"
+  fi
+  pass "codesign strict verification, Hardened Runtime & unsigned widget read-only sandbox bridge confirmed"
+else
+  pass "codesign strict verification & Hardened Runtime confirmed on .app and .appex"
+fi
 
 # Built Info.plist & compiled AppIcon.icns check
 BUILT_PLIST="${APP_OUT}/Contents/Info.plist"
