@@ -176,8 +176,8 @@ OmniBattery/
 
 经本机 `ioreg -r -c IOHIDDevice` 实测确认：
 
-1. **`Compx VGN Mouse 2.4G Receiver`（`VID=0x3554`, `PID=0xF503`）**：已暴露独立厂商集合 `UsagePage=0xFF02, Usage=0x0002` 与 `0xFF04/0x0002`，被 `hub-core/src/drivers/kysona.rs` 原生匹配（`KNOWN_VENDOR_IDS = [0x3554]` 且含 `0xFF02/0x0002`）。轮询时先发 17 字节在线检测帧 `[0x08, 0x03, 0..0, 0x4a]`（回包 Byte 6 为 `0` 代表鼠标闲置 10 秒进入浅休眠，直接复用缓存电量），在线时再发电量查询帧 `[0x08, 0x04, 0..0, 0x49]`，一步拿到精确百分比、充电标志与大端序毫伏电压（`mV`）。
-2. **`2.4G Wireless Device`（`VID=0x1A2C`, `PID=0x7FFF`）**：已暴露独立免权限厂商集合 `UsagePage=0xFF01, Usage=0x0001`（独立于同接收器上的 `0x01:0x06` 键盘接口）。在 Phase 0 直接运行保留下来的 `hub-core::drivers::inspector` 30 秒开关机特征扫描向导，捕获其上电广播帧或 Feature Report 偏移量后，既可作为用户自定义规则持久化到本地配置，也可沉淀一条新表项写入 `drivers/table/`。
+1. **`Compx VGN Mouse 2.4G Receiver`（`VID=0x3554`, `PID=0xF503`，有线充电伴生 `VGN F1 PRO MAX` `PID=0xF506`）**：已暴露独立厂商集合 `UsagePage=0xFF02, Usage=0x0002` 与 `0xFF04/0x0002`，被 `hub-core/src/drivers/kysona.rs` 原生匹配（`KNOWN_VENDOR_IDS = [0x3554]` 且含 `0xFF02/0x0002`）。轮询时先发 17 字节在线检测帧 `[0x08, 0x03, 0..0, 0x4a]`（回包 Byte 6 为 `0` 代表鼠标闲置 10 秒进入浅休眠或已切至有线充电，直接复用缓存电量），在线时再发电量查询帧 `[0x08, 0x04, 0..0, 0x49]`，一步拿到精确百分比、充电标志与大端序毫伏电压（`mV`）；当 `0x3554:0xF506` 有线充电端点同时接入时自动折叠入 `hid:3554:f503` 单卡并同步回写最新充入电量缓存。
+2. **`2.4G Wireless Device`（`VID=0x1A2C`, `PID=0x7FFF`，狼蛛 `AULA S99` 等中微爱芯 Semico 公版 2.4G 键盘接收器）**：已暴露免权限厂商集合 `UsagePage=0xFF01, Usage=0x0001`（Interface 2，64 字节无编号 Input/Output Report，`MaxFeatureReportSize = 0`）。**2026-12-22 实验室真机验证定论（归入硬件固件支持边界表）**：该公版接收器的 `0xFF01:0x0001` 为纯单向下发灯效/握手通道，固件层面不实现 2.4G HID 电量查询与回传（发送 Semico `AA 55 CC 33 0E` 查询及 `GetReport` 均零回包，官方驱动在 2.4G 模式下同样无百分比电量）；该系列键盘仅在切至蓝牙模式（如 `AULA-S99-5.2-1` / `AULA-F87Pro 5.0`）时通过标准蓝牙电量服务上报电量。
 
 ### 3.2 `jkcoxson/idevice` (`=0.1.68`) 最小化裁剪方案
 
