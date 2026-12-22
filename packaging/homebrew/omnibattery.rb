@@ -1,5 +1,5 @@
 cask "omnibattery" do
-  version "0.1.2"
+  version "0.1.3"
   sha256 "2afc9abc377b52e20a26b6799283dcfe4f2e4924df24a1f681c3ad0496b4395e"
 
   url "https://github.com/JingYao152/OmniBattery/releases/download/v#{version}/OmniBattery-#{version}-macos.zip"
