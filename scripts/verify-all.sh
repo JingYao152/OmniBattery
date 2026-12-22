@@ -121,6 +121,7 @@ swiftc \
   "${ROOT_DIR}/macos/Shared/DesignSystem/AppleBatterySparkline.swift" \
   "${ROOT_DIR}/macos/Shared/DesignSystem/DevicePresentationPreferences.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Bridge/RustCoreBridge.swift" \
+  "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/AppleEcosystemDiscovery.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/ContinuityBLECollector.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/HeadsetCLIBridge.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/MacPowerCollector.swift" \

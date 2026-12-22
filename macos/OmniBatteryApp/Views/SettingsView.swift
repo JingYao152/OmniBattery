@@ -205,6 +205,11 @@ struct SettingsView: View {
                 }
             }
 
+            AppleEcosystemSettingsSection(
+                store: store,
+                l10n: l10n
+            )
+
             Section(l10n.text(zh: "可选增强通道（按需授权）", en: "Optional Collectors (Opt-In)")) {
                 Toggle(
                     l10n.text(
