@@ -14,6 +14,7 @@
 mod cable_merge;
 pub mod custom_profiles;
 pub mod hid_cache;
+pub mod idevice_cache;
 pub mod idevice_worker;
 pub mod snapshot;
 pub mod unknown_scan;
@@ -40,12 +41,14 @@ use hub_core_fork::drivers::inspector::{ReportKind, UnknownDeviceInspector};
 use hub_core_fork::hid::Hid;
 use hub_core_fork::poller::{CachedDeviceReading, PollOutcome};
 use hub_core_fork::DriverRegistry;
+use idevice_cache::{IdeviceCacheStore, IDEVICE_SLEEP_GRACE_SECS};
 use idevice_worker::{
-    spawn_idevice_worker, IdeviceWorkerConfig, IdeviceWorkerHandle,
-    IDEVICE_DEFAULT_POLL_INTERVAL_SECS, IDEVICE_PER_DEVICE_TIMEOUT_SECS,
+    spawn_idevice_worker_with_shared, IdeviceOnboardingRecord, IdeviceStatusResponse,
+    IdeviceWorkerConfig, IdeviceWorkerHandle, IDEVICE_DEFAULT_POLL_INTERVAL_SECS,
+    IDEVICE_PER_DEVICE_TIMEOUT_SECS,
 };
 use serde::Deserialize;
-use snapshot::{DeviceCategory, SnapshotAccumulator};
+use snapshot::{DeviceCategory, PresenceState, SnapshotAccumulator};
 use unknown_scan::{ScanByteCandidate, UnknownScanStateMachine, UnknownScanStatus};
 
 /// Minimum cooldown (`5` seconds) between consecutive manual refresh wakeups issued via
@@ -155,6 +158,14 @@ pub struct EngineConfigPayload {
     /// Optional local JSON path (`custom-profiles.v1.json`) for persisting custom `Generic` HID rules.
     #[serde(default, rename = "customProfilesPath")]
     pub custom_profiles_path: Option<String>,
+    /// Optional local JSON path (`idevice-cache.v1.json`) for persisting iOS / iPadOS / watchOS
+    /// battery snapshots across restarts and lock-screen Wi-Fi sleep windows.
+    #[serde(default, rename = "ideviceCachePath")]
+    pub idevice_cache_path: Option<String>,
+    /// When `true` (default), automatically activates Lockdown `EnableWifiConnections` on already
+    /// trusted USB-connected iPhones and iPads so LAN Wi-Fi Sync stays enabled after unplugging.
+    #[serde(default, rename = "autoEnableIosWifiSync")]
+    pub auto_enable_ios_wifi_sync: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +249,8 @@ struct EngineSharedState {
     observed_vendor_devices: Mutex<Vec<LogicalDevice>>,
     custom_profiles: Mutex<CustomProfilesStore>,
     poll_interval_sec: AtomicU64,
+    auto_enable_ios_wifi_sync: Arc<AtomicBool>,
+    idevice_onboarding: Arc<Mutex<BTreeMap<String, IdeviceOnboardingRecord>>>,
 }
 
 /// Opaque background polling coordinator owning the single-threaded `hid-poller` OS thread,
@@ -889,16 +902,43 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let idevice_cache_path = cfg
+            .idevice_cache_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let auto_enable_ios_wifi_sync = cfg.auto_enable_ios_wifi_sync.unwrap_or(true);
 
+        let now = unix_now();
         let custom_profiles = CustomProfilesStore::load(custom_profiles_path);
+        let idevice_cache_store = IdeviceCacheStore::load(idevice_cache_path.clone());
+        let preloaded_idevices = idevice_cache_store.preload_snapshots(now);
+        let mut preloaded_onboarding = idevice_cache_store.onboarding_entries().clone();
+        for (udid, rec) in &mut preloaded_onboarding {
+            let ios_key = format!("idevice:ios:{udid}");
+            if let Some(snap) = preloaded_idevices.iter().find(|d| d.id == ios_key) {
+                rec.presence = snap.presence;
+            } else if now.saturating_sub(rec.last_seen_unix) > IDEVICE_SLEEP_GRACE_SECS {
+                rec.presence = PresenceState::Offline;
+            } else {
+                rec.presence = PresenceState::Asleep;
+            }
+        }
+
+        let mut accumulator = SnapshotAccumulator::new(host_name, now);
+        if !preloaded_idevices.is_empty() {
+            accumulator.update_idevice_devices(preloaded_idevices, now);
+        }
 
         let shared = Arc::new(EngineSharedState {
-            accumulator: Mutex::new(SnapshotAccumulator::new(host_name, unix_now())),
+            accumulator: Mutex::new(accumulator),
             debounce: Mutex::new(RefreshDebounceGate::default()),
             unknown_scan: Mutex::new(UnknownScanStateMachine::new()),
             observed_vendor_devices: Mutex::new(Vec::new()),
             custom_profiles: Mutex::new(custom_profiles),
             poll_interval_sec: AtomicU64::new(hid_poll_sec),
+            auto_enable_ios_wifi_sync: Arc::new(AtomicBool::new(auto_enable_ios_wifi_sync)),
+            idevice_onboarding: Arc::new(Mutex::new(preloaded_onboarding)),
         });
 
         let hid_worker = if start_workers {
@@ -909,11 +949,16 @@ pub unsafe extern "C" fn ob_engine_create(config_json: *const c_char) -> *mut Om
 
         let idevice_worker = if start_workers {
             let shared_for_idevice = Arc::clone(&shared);
-            spawn_idevice_worker(
+            spawn_idevice_worker_with_shared(
                 IdeviceWorkerConfig {
                     poll_interval: idevice_poll_interval,
                     per_device_timeout: Duration::from_secs(IDEVICE_PER_DEVICE_TIMEOUT_SECS),
+                    cache_path: idevice_cache_path,
+                    auto_enable_wifi_sync: auto_enable_ios_wifi_sync,
                 },
+                idevice_cache_store,
+                Arc::clone(&shared.auto_enable_ios_wifi_sync),
+                Arc::clone(&shared.idevice_onboarding),
                 Arc::new(move |devices| {
                     if let Ok(mut acc) = shared_for_idevice.accumulator.lock() {
                         acc.update_idevice_devices(devices, unix_now());
@@ -1003,8 +1048,45 @@ pub unsafe extern "C" fn ob_engine_trigger_refresh(
     }));
 }
 
+fn build_idevice_status_response(shared: &EngineSharedState, now_unix: u64) -> IdeviceStatusResponse {
+    let auto_enable = shared.auto_enable_ios_wifi_sync.load(Ordering::Acquire);
+    let snapshot_presence: BTreeMap<String, PresenceState> = shared
+        .accumulator
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .build_snapshot()
+        .devices
+        .into_iter()
+        .map(|d| (d.id, d.presence))
+        .collect();
+
+    let devices = shared
+        .idevice_onboarding
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .map(|mut rec| {
+            let ios_key = format!("idevice:ios:{}", rec.udid);
+            if let Some(&presence) = snapshot_presence.get(&ios_key) {
+                rec.presence = presence;
+            } else if now_unix.saturating_sub(rec.last_seen_unix) > IDEVICE_SLEEP_GRACE_SECS {
+                rec.presence = PresenceState::Offline;
+            }
+            rec
+        })
+        .collect();
+
+    IdeviceStatusResponse {
+        status: "ok".to_string(),
+        auto_enable_ios_wifi_sync: auto_enable,
+        devices,
+    }
+}
+
 /// Advances or inspects the 30-second unknown 2.4GHz HID scanner state machine, manages custom
-/// `Generic` HID rules (`custom-profiles.v1.json`), and updates dynamic polling intervals.
+/// `Generic` HID rules (`custom-profiles.v1.json`), updates dynamic polling intervals, and queries
+/// or configures Apple iOS / iPadOS Wi-Fi Sync onboarding diagnostics.
 ///
 /// Accepts optional JSON commands:
 /// - `{"action":"start"|"poll"|"step"|"status"|"stop"|"cancel"|"reset"}` (or `NULL` for status)
@@ -1012,6 +1094,8 @@ pub unsafe extern "C" fn ob_engine_trigger_refresh(
 /// - `{"action":"remove_rule","ruleId":"hid:..."}` or `{"action":"remove_rule","vendorId":...,"productId":...}`
 /// - `{"action":"list_rules"}`
 /// - `{"action":"set_poll_interval","intervalSec":30}`
+/// - `{"action":"idevice_status"}`
+/// - `{"action":"set_idevice_wifi_auto_enable","enabled":true|false}`
 ///
 /// # Safety
 /// `engine` must either be `NULL` or a live pointer returned by [`ob_engine_create`];
@@ -1058,6 +1142,46 @@ pub unsafe extern "C" fn ob_engine_unknown_scan_step_json(
         };
 
         let verb = command.action.trim().to_ascii_lowercase();
+        if verb == "idevice_status" {
+            let status = build_idevice_status_response(&eng.shared, now);
+            let json = serde_json::to_string(&status)
+                .unwrap_or_else(|_| r#"{"status":"error","candidates":[]}"#.to_string());
+            return into_c_string_ptr(json);
+        }
+        if verb == "set_idevice_wifi_auto_enable" {
+            if let Some(enabled) = command.enabled {
+                if let Some(idevice) = eng.idevice_worker.as_ref() {
+                    idevice.set_auto_enable_wifi_sync(enabled);
+                } else {
+                    eng.shared
+                        .auto_enable_ios_wifi_sync
+                        .store(enabled, Ordering::Release);
+                }
+                let status = build_idevice_status_response(&eng.shared, now);
+                let json = serde_json::to_string(&status)
+                    .unwrap_or_else(|_| r#"{"status":"error","candidates":[]}"#.to_string());
+                return into_c_string_ptr(json);
+            }
+            let rules = eng
+                .shared
+                .custom_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_rules();
+            let resp = eng
+                .shared
+                .unknown_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .error_response(
+                    "set_idevice_wifi_auto_enable requires enabled".to_string(),
+                    rules,
+                );
+            let json = serde_json::to_string(&resp)
+                .unwrap_or_else(|_| r#"{"status":"error","candidates":[]}"#.to_string());
+            return into_c_string_ptr(json);
+        }
+
         let response = match verb.as_str() {
             "bind_rule" => {
                 let (vendor_id, product_id, profile) =
@@ -1944,5 +2068,176 @@ mod tests {
         assert!(!serde_json::to_string(logi_recovered)
             .unwrap()
             .contains("conflictProcess"));
+    }
+
+    #[test]
+    fn ffi_idevice_status_and_set_wifi_auto_enable_roundtrip() {
+        let cfg = CString::new(r#"{"hostName":"Mac-mini-M4","startWorkers":false}"#).unwrap();
+        unsafe {
+            let eng = ob_engine_create(cfg.as_ptr());
+            assert!(!eng.is_null());
+
+            // Default autoEnableIosWifiSync is true.
+            let status_cmd = CString::new(r#"{"action":"idevice_status"}"#).unwrap();
+            let ptr1 = ob_engine_unknown_scan_step_json(eng, status_cmd.as_ptr());
+            let resp1: IdeviceStatusResponse =
+                serde_json::from_str(&CStr::from_ptr(ptr1).to_string_lossy()).unwrap();
+            assert_eq!(resp1.status, "ok");
+            assert!(resp1.auto_enable_ios_wifi_sync);
+            assert!(resp1.devices.is_empty());
+            ob_string_free(ptr1);
+
+            // Inject an observed iPhone onboarding record to verify diagnostic serialization.
+            let now = unix_now();
+            {
+                let eng_ref = &*eng;
+                eng_ref
+                    .shared
+                    .idevice_onboarding
+                    .lock()
+                    .unwrap()
+                    .insert(
+                        "00008110-test".to_string(),
+                        IdeviceOnboardingRecord {
+                            udid: "00008110-test".to_string(),
+                            display_name: "Test iPhone".to_string(),
+                            product_type: Some("iPhone14,3".to_string()),
+                            category: DeviceCategory::Phone,
+                            last_transport: TransportKind::UsbWired,
+                            wifi_sync_enabled: true,
+                            wifi_sync_enable_attempted: true,
+                            paired_watch_count: 1,
+                            last_seen_unix: now,
+                            presence: PresenceState::Online,
+                        },
+                    );
+            }
+
+            // Disable autoEnableIosWifiSync via JSON action and confirm immediate return payload.
+            let disable_cmd =
+                CString::new(r#"{"action":"set_idevice_wifi_auto_enable","enabled":false}"#)
+                    .unwrap();
+            let ptr2 = ob_engine_unknown_scan_step_json(eng, disable_cmd.as_ptr());
+            let resp2: IdeviceStatusResponse =
+                serde_json::from_str(&CStr::from_ptr(ptr2).to_string_lossy()).unwrap();
+            assert_eq!(resp2.status, "ok");
+            assert!(!resp2.auto_enable_ios_wifi_sync);
+            assert_eq!(resp2.devices.len(), 1);
+            assert_eq!(resp2.devices[0].udid, "00008110-test");
+            assert_eq!(resp2.devices[0].product_type.as_deref(), Some("iPhone14,3"));
+            assert!(resp2.devices[0].wifi_sync_enabled);
+            assert_eq!(resp2.devices[0].paired_watch_count, 1);
+            ob_string_free(ptr2);
+
+            // Follow-up idevice_status reflects updated false toggle.
+            let ptr3 = ob_engine_unknown_scan_step_json(eng, status_cmd.as_ptr());
+            let resp3: IdeviceStatusResponse =
+                serde_json::from_str(&CStr::from_ptr(ptr3).to_string_lossy()).unwrap();
+            assert!(!resp3.auto_enable_ios_wifi_sync);
+            assert_eq!(resp3.devices.len(), 1);
+            ob_string_free(ptr3);
+
+            // Missing `enabled` field returns structured non-panicking error JSON.
+            let bad_cmd = CString::new(r#"{"action":"set_idevice_wifi_auto_enable"}"#).unwrap();
+            let bad_ptr = ob_engine_unknown_scan_step_json(eng, bad_cmd.as_ptr());
+            let bad_resp: UnknownScanResponse =
+                serde_json::from_str(&CStr::from_ptr(bad_ptr).to_string_lossy()).unwrap();
+            assert_eq!(bad_resp.status, UnknownScanStatus::Error);
+            assert!(bad_resp.error.unwrap().contains("enabled"));
+            ob_string_free(bad_ptr);
+
+            ob_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn ffi_create_preloads_persisted_idevice_cache_and_toggle_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnibattery-ffi-idevice-cache-test-{}",
+            std::process::id()
+        ));
+        let idevice_cache_path = dir.join("idevice-cache.v1.json");
+        let now = unix_now();
+        let seen_at = now.saturating_sub(300);
+
+        // Persist an online iPhone + Watch snapshot and onboarding record prior to engine restart.
+        {
+            let mut store = IdeviceCacheStore::load(Some(idevice_cache_path.clone()));
+            store.merge_onboarding_records(vec![IdeviceOnboardingRecord {
+                udid: "00008110-test".to_string(),
+                display_name: "Test iPhone".to_string(),
+                product_type: Some("iPhone14,3".to_string()),
+                category: DeviceCategory::Phone,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 1,
+                last_seen_unix: seen_at,
+                presence: PresenceState::Online,
+            }]);
+            store.resolve_cached_idevice_snapshots(
+                vec![UnifiedDeviceSnapshot {
+                    id: "idevice:ios:00008110-test".to_string(),
+                    display_name: "Test iPhone".to_string(),
+                    category: DeviceCategory::Phone,
+                    transport: TransportKind::WifiLockdown,
+                    source_driver: "idevice::diagnostics_relay".to_string(),
+                    capacity_pct: 88,
+                    voltage_mv: Some(4090),
+                    parts: None,
+                    charging_state: ChargingState::Charging,
+                    charging_confirmed_at_unix: Some(seen_at),
+                    presence: PresenceState::Online,
+                    last_updated_unix: seen_at,
+                    is_stale: false,
+                    has_known_reading: true,
+                    conflict_process: None,
+                }],
+                seen_at,
+            );
+        }
+
+        let cfg_str = format!(
+            r#"{{"hostName":"Mac-mini-M4","startWorkers":false,"ideviceCachePath":"{}","autoEnableIosWifiSync":false}}"#,
+            idevice_cache_path.display()
+        );
+        let cfg = CString::new(cfg_str).unwrap();
+
+        unsafe {
+            let eng = ob_engine_create(cfg.as_ptr());
+            assert!(!eng.is_null());
+
+            // Snapshot immediately preloads cached iPhone in Asleep state with >180s charging degraded.
+            let snap_ptr = ob_engine_read_snapshot_json(eng);
+            let snap: UnifiedSnapshot =
+                serde_json::from_str(&CStr::from_ptr(snap_ptr).to_string_lossy()).unwrap();
+            ob_string_free(snap_ptr);
+
+            assert_eq!(snap.devices.len(), 1);
+            let iphone = &snap.devices[0];
+            assert_eq!(iphone.id, "idevice:ios:00008110-test");
+            assert_eq!(iphone.capacity_pct, 88);
+            assert_eq!(iphone.last_updated_unix, seen_at);
+            assert_eq!(iphone.presence, PresenceState::Asleep);
+            assert!(!iphone.is_stale);
+            assert_eq!(iphone.charging_state, ChargingState::Discharging);
+
+            // idevice_status reflects autoEnableIosWifiSync=false and preloaded Asleep device.
+            let status_cmd = CString::new(r#"{"action":"idevice_status"}"#).unwrap();
+            let status_ptr = ob_engine_unknown_scan_step_json(eng, status_cmd.as_ptr());
+            let status: IdeviceStatusResponse =
+                serde_json::from_str(&CStr::from_ptr(status_ptr).to_string_lossy()).unwrap();
+            ob_string_free(status_ptr);
+
+            assert!(!status.auto_enable_ios_wifi_sync);
+            assert_eq!(status.devices.len(), 1);
+            assert_eq!(status.devices[0].udid, "00008110-test");
+            assert_eq!(status.devices[0].presence, PresenceState::Asleep);
+            assert!(status.devices[0].wifi_sync_enabled);
+
+            ob_engine_destroy(eng);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
