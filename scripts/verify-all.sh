@@ -128,7 +128,9 @@ swiftc \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/SubprocessRunner.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Collectors/SystemBTCollector.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Notifications/BatteryAlertNotifier.swift" \
+  "${ROOT_DIR}/macos/OmniBatteryApp/Store/PeripheralBatteryCacheStore.swift" \
   "${ROOT_DIR}/macos/OmniBatteryApp/Store/BatteryDashboardStore.swift" \
+  "${ROOT_DIR}/macos/OmniBatteryApp/Views/SettingsWindowController.swift" \
   "${ROOT_DIR}/macos/Tests/OmniBatteryBehaviorTests.swift" \
   -o "${SWIFT_TEST_BIN}"
 "${SWIFT_TEST_BIN}"

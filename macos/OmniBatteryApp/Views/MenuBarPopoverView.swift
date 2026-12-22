@@ -8,6 +8,7 @@ import SwiftUI
 /// Remains strictly sheet-free at `340pt` Control Center width, runs on `@MainActor` as a SwiftUI
 /// `View`, and coordinates with `DevicePresentationPreferences` and `PinnedMenuBarStatusController`.
 struct MenuBarPopoverView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -574,7 +575,9 @@ struct MenuBarPopoverView: View {
 
     private var footerBar: some View {
         HStack {
-            SettingsLink {
+            Button {
+                openPreferencesWindow()
+            } label: {
                 Label(l10n.text(zh: "偏好设置…", en: "Settings…"), systemImage: "gearshape")
                     .font(.system(size: 11.5))
             }
@@ -687,9 +690,25 @@ struct MenuBarPopoverView: View {
                     }
                 }
                 return true
+            },
+            onOpenSettings: {
+                openPreferencesWindow()
+                return true
             }
         )
         keyEventMonitor = monitor
+    }
+
+    private func openPreferencesWindow() {
+        exitInlineRename()
+        let dismissAction = dismiss
+        SettingsWindowController.shared.show(
+            rootView: SettingsView(store: store, preferences: preferences, l10n: l10n),
+            l10n: l10n,
+            dismissPopover: {
+                dismissAction()
+            }
+        )
     }
 
     private func beginInlineRename(for device: UnifiedDeviceSnapshot) {
@@ -924,33 +943,43 @@ struct MenuBarPopoverView: View {
 
 /// Scoped `@MainActor` AppKit local keyboard monitor active solely while `MenuBarPopoverView` is open.
 ///
-/// Tracks `⌥` (`Option`) modifier holds for zero-click telemetry peeking and handles `Esc` (`keyCode == 53`)
-/// in priority order: exit active inline alias editing first, then collapse expanded drawers and hidden
-/// section, before allowing `MenuBarExtra` to dismiss the window.
+/// Tracks `⌥` (`Option`) modifier holds for zero-click telemetry peeking, routes `⌘,` to
+/// `SettingsWindowController` even when no control holds first-responder focus, and handles `Esc`
+/// (`keyCode == 53`) in priority order: exit active inline alias editing first, then collapse
+/// expanded drawers and hidden section, before allowing `MenuBarExtra` to dismiss the window.
 @MainActor
 private final class PopoverKeyboardMonitor {
     private var token: Any?
 
     func start(
         onOptionChanged: @escaping @MainActor (Bool) -> Void,
-        onEscapePressed: @escaping @MainActor () -> Bool
+        onEscapePressed: @escaping @MainActor () -> Bool,
+        onOpenSettings: @escaping @MainActor () -> Bool
     ) {
         stop()
         token = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
             let eventType = event.type
-            let optionDown = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option)
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let optionDown = modifiers.contains(.option)
+            let isPureCommand = modifiers == .command
+            let charsIgnoringMods = event.charactersIgnoringModifiers
             let keyCode = event.keyCode
             let consumed: Bool = MainActor.assumeIsolated {
                 if eventType == .flagsChanged {
                     onOptionChanged(optionDown)
                     return false
                 }
-                if eventType == .keyDown && keyCode == 53 {
+                if eventType == .keyDown {
                     if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
                        textView.hasMarkedText() {
                         return false
                     }
-                    return onEscapePressed()
+                    if isPureCommand && charsIgnoringMods == "," {
+                        return onOpenSettings()
+                    }
+                    if keyCode == 53 {
+                        return onEscapePressed()
+                    }
                 }
                 return false
             }

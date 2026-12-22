@@ -66,7 +66,9 @@ private final class MockNotificationPoster: NotificationPosting, @unchecked Send
 /// 13. Rust FFI `conflictProcess` JSON decoding, cross-channel merge preservation, and showcase sparkline wiring.
 /// 14. L0 `SystemBTCollector` BLE Accessory Power Sources (`IOPSCopyPowerSourcesByType(4)` & `pmset -g accps` fallback),
 ///     composite-HID keyboard category correction via `SPBluetoothDataType`, and AirPods `parts` preservation.
-/// 15. `DeviceNameRecognizer` & `DevicePresentationPreferences` automatic peripheral model-name recognition,
+/// 15. `LSUIElement` Preferences window presentation policy and 4-channel `powerd` accessory notifications.
+/// 16. MAC-indexed empty-name `IOPowerSources` headset recovery and `PeripheralBatteryCacheStore` disconnect retention.
+/// 17. `DeviceNameRecognizer` & `DevicePresentationPreferences` automatic peripheral model-name recognition,
 ///     BLE protocol/slot suffix stripping, cross-transport `SPBluetoothDataType` `0xVID:0xPID` resolution,
 ///     scanner candidate auto-fill naming, and custom alias precedence.
 @MainActor
@@ -1390,13 +1392,374 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testBLEAccessoryPowerSourceAndCategoryCorrection")
     }
 
-    /// 15. Verifies `DeviceNameRecognizer` BLE suffix normalization (`AULA-S99-5.2-1` -> `AULA S99`,
+    /// 15. Verifies `LSUIElement` Preferences window presentation policy (active-Space + full-screen
+    /// auxiliary collection behavior, bilingual title switching, `NSStatusBarWindow` protection)
+    /// and complete 4-channel `powerd` accessory Darwin notification registration.
+    private static func testSettingsWindowPresentationPolicyAndFourChannelPowerNotifications() {
+        expect(
+            SettingsWindowPresentationPolicy.windowTitle(for: .zhHans) == "OmniBattery 偏好设置"
+                && SettingsWindowPresentationPolicy.windowTitle(for: .en) == "OmniBattery Settings",
+            "SettingsWindowPresentationPolicy must resolve bilingual Chinese and English window titles"
+        )
+        let behavior = SettingsWindowPresentationPolicy.collectionBehavior
+        expect(
+            behavior.contains(.moveToActiveSpace) && behavior.contains(.fullScreenAuxiliary),
+            "Settings window collectionBehavior must move to active Space and support full-screen Spaces"
+        )
+        let mask = SettingsWindowPresentationPolicy.styleMask
+        expect(
+            mask.contains(.titled) && mask.contains(.closable) && mask.contains(.miniaturizable),
+            "Settings window styleMask must include titled, closable, and miniaturizable"
+        )
+
+        // Never orderOut NSStatusBarWindow (which hosts the menu bar status icon itself) or target window.
+        expect(
+            !SettingsWindowPresentationPolicy.shouldOrderOutTransientPopoverWindow(
+                windowClassName: "NSStatusBarWindow",
+                isVisible: true,
+                isTargetSettingsWindow: false
+            ),
+            "NSStatusBarWindow must NEVER be ordered out when opening Settings"
+        )
+        expect(
+            !SettingsWindowPresentationPolicy.shouldOrderOutTransientPopoverWindow(
+                windowClassName: "_NSPopoverWindow",
+                isVisible: true,
+                isTargetSettingsWindow: true
+            ),
+            "Target Settings window itself must never be ordered out"
+        )
+        expect(
+            !SettingsWindowPresentationPolicy.shouldOrderOutTransientPopoverWindow(
+                windowClassName: "SwiftUI.MenuBarExtraWindow",
+                isVisible: false,
+                isTargetSettingsWindow: false
+            ),
+            "Already-hidden popover windows must not be ordered out redundantly"
+        )
+        expect(
+            SettingsWindowPresentationPolicy.shouldOrderOutTransientPopoverWindow(
+                windowClassName: "SwiftUI.MenuBarExtraWindow",
+                isVisible: true,
+                isTargetSettingsWindow: false
+            )
+                && SettingsWindowPresentationPolicy.shouldOrderOutTransientPopoverWindow(
+                    windowClassName: "_NSPopoverWindow",
+                    isVisible: true,
+                    isTargetSettingsWindow: false
+                ),
+            "Visible MenuBarExtraWindow and _NSPopoverWindow panels must be ordered out cleanly"
+        )
+
+        let powerChannels = Set(MacPowerCollector.accessoryPowerNotificationChannels)
+        expect(
+            powerChannels.contains("com.apple.system.accpowersources.attach")
+                && powerChannels.contains("com.apple.system.accpowersources.source")
+                && powerChannels.contains("com.apple.system.accpowersources.percent")
+                && powerChannels.contains("com.apple.system.accpowersources.timeremaining"),
+            "MacPowerCollector must subscribe to all 4 macOS powerd accessory Darwin channels: \(powerChannels)"
+        )
+
+        print("[PASS] testSettingsWindowPresentationPolicyAndFourChannelPowerNotifications")
+    }
+
+    /// 16. Verifies MAC-indexed empty-name `IOPowerSources` headset recovery, `system_profiler`
+    /// timeout metadata degradation, 2.4G `headsetcontrol` `BATTERY_UNAVAILABLE` standby tracking,
+    /// and `PeripheralBatteryCacheStore` three-tier disconnect retention + atomic disk persistence.
+    private static func testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle() throws {
+        let baseUnix: UInt64 = 1_797_930_000
+        let profilerConnectedJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "AULA-S99-5.2-1": {
+                    "device_address": "DE:8B:59:5B:70:CF",
+                    "device_minorType": "Keyboard"
+                  }
+                },
+                {
+                  "EDIFIER W820NB 双金标版": {
+                    "device_address": "CC:14:BC:D0:62:47",
+                    "device_minorType": "Headset"
+                  }
+                },
+                {
+                  "鏡妖的AirPods Pro": {
+                    "device_address": "20:E2:A8:4A:93:D6",
+                    "device_minorType": "Headphones"
+                  }
+                }
+              ],
+              "device_not_connected": []
+            }
+          ]
+        }
+        """#.utf8)
+
+        let inventory = SystemBTCollector.extractBluetoothInventory(profilerConnectedJSON)
+        expect(
+            inventory.isAuthoritativeProfilerRead
+                && inventory.connectedCanonicalIDs.contains("bt:cc:14:bc:d0:62:47")
+                && inventory.connectedCanonicalIDs.contains("bt:20:e2:a8:4a:93:d6")
+                && inventory.byCanonicalID["bt:cc:14:bc:d0:62:47"]?.displayName == "EDIFIER W820NB 双金标版",
+            "extractBluetoothInventory must index connected headsets by canonical MAC"
+        )
+
+        // 16a. Empty Name in IOPSCopyPowerSourcesByType(4) recovered via Accessory Identifier MAC.
+        let emptyNameEdifierDesc: [String: Any] = [
+            "Power Source ID": 10_425_228,
+            "Power Source State": "Battery Power",
+            "Transport Type": "Bluetooth",
+            "Type": "Accessory Source",
+            "Name": "",
+            "Accessory Category": "Headphone",
+            "Accessory Identifier": "CC:14:BC:D0:62:47",
+            "Max Capacity": 100,
+            "Current Capacity": 90,
+        ]
+        guard let recoveredEdifier = SystemBTCollector.parseAccessoryPowerSourceDescription(
+            emptyNameEdifierDesc,
+            inventory: inventory,
+            nowUnix: baseUnix
+        ) else {
+            expect(false, "Empty-name IOPowerSources headset with valid MAC must be recovered via Bluetooth inventory")
+            return
+        }
+        expect(
+            recoveredEdifier.id == "bt:cc:14:bc:d0:62:47"
+                && recoveredEdifier.displayName == "EDIFIER W820NB 双金标版"
+                && recoveredEdifier.category == .headset
+                && recoveredEdifier.transport == .bluetoothClassic
+                && recoveredEdifier.capacityPct == 90,
+            "Recovered empty-name headset mismatch: \(recoveredEdifier)"
+        )
+
+        // 16b. Timeout-degraded inventory retains MAC/name tables without asserting live connection or unpair authority.
+        let timeoutInventory = inventory.degradedForTimeoutFallback()
+        expect(
+            !timeoutInventory.isAuthoritativeProfilerRead
+                && timeoutInventory.connectedCanonicalIDs.isEmpty
+                && timeoutInventory.byCanonicalID["bt:cc:14:bc:d0:62:47"]?.displayName == "EDIFIER W820NB 双金标版",
+            "Timeout-degraded inventory must keep MAC lookup while disabling unpair pruning"
+        )
+        let recoveredDuringTimeout = SystemBTCollector.parseAccessoryPowerSourceDescription(
+            emptyNameEdifierDesc,
+            inventory: timeoutInventory,
+            nowUnix: baseUnix + 10
+        )
+        expect(
+            recoveredDuringTimeout?.id == "bt:cc:14:bc:d0:62:47" && recoveredDuringTimeout?.category == .headset,
+            "Timeout-degraded inventory must still recover headset ID and category"
+        )
+
+        // 16c. HeadsetCLIBridge distinguishes live readings vs attached 2.4G standby receivers (BATTERY_UNAVAILABLE).
+        let headsetStandbyJSON = Data(#"""
+        {
+          "devices": [
+            {
+              "status": "success",
+              "device": "SteelSeries Arctis Nova 7",
+              "id_vendor": "0x1038",
+              "id_product": "0x2202",
+              "battery": {
+                "status": "BATTERY_UNAVAILABLE",
+                "level": -1
+              }
+            }
+          ]
+        }
+        """#.utf8)
+        let standbyCLIResult = HeadsetCLIBridge.parseHeadsetControlResult(headsetStandbyJSON, nowUnix: baseUnix)
+        let expectedArctisID = "headset:1038:2202:steelseries-arctis-nova-7"
+        expect(
+            standbyCLIResult.devices.isEmpty
+                && standbyCLIResult.standbyReceiverIDs == [expectedArctisID],
+            "BATTERY_UNAVAILABLE must not emit a 0% card and must record standbyReceiverIDs: \(standbyCLIResult)"
+        )
+
+        // 16d. PeripheralBatteryCacheStore 3-tier disconnect retention, charging reset, persistence & unpair pruning.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-periph-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName)
+        let cacheStore = PeripheralBatteryCacheStore(fileURL: cacheURL, autoPersist: true)
+
+        var edifierCharging = recoveredEdifier
+        edifierCharging.chargingState = .charging
+        edifierCharging.chargingConfirmedAtUnix = baseUnix
+
+        let airPodsOnline = UnifiedDeviceSnapshot(
+            id: "bt:20:e2:a8:4a:93:d6",
+            displayName: "鏡妖的AirPods Pro",
+            category: .earbuds,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::SPBluetoothDataType",
+            capacityPct: 78,
+            voltageMv: nil,
+            parts: EarbudParts(left: 78, right: 84, caseLevel: 92),
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: baseUnix,
+            isStale: false
+        )
+        let arctisOnline = UnifiedDeviceSnapshot(
+            id: expectedArctisID,
+            displayName: "SteelSeries Arctis Nova 7",
+            category: .headset,
+            transport: .usb24g,
+            sourceDriver: "external::headsetcontrol",
+            capacityPct: 65,
+            voltageMv: 3890,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: baseUnix,
+            isStale: false
+        )
+
+        let seeded = cacheStore.reconcile(
+            liveDevices: [edifierCharging, airPodsOnline, arctisOnline],
+            bluetoothInventory: inventory,
+            standbyHeadsetIDs: [],
+            enableHeadsetCLI: true,
+            nowUnix: baseUnix
+        )
+        expect(seeded.count == 3, "Initial live pass must preserve 3 online devices")
+        expect(FileManager.default.fileExists(atPath: cacheURL.path), "peripheral-cache.v1.json must be persisted")
+        let residualTemps = (try FileManager.default.contentsOfDirectory(atPath: tempDir.path))
+            .filter { $0 != PeripheralBatteryCacheStore.defaultFileName }
+        expect(residualTemps.isEmpty, "Atomic cache write must leave zero .tmp files, found \(residualTemps)")
+
+        // Multipoint HFP drop (EDIFIER still in device_connected), AirPods in closed case (device_not_connected),
+        // and 2.4G Arctis dongle in standby (BATTERY_UNAVAILABLE):
+        let disconnectedAirPodsJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "EDIFIER W820NB 双金标版": {
+                    "device_address": "CC:14:BC:D0:62:47",
+                    "device_minorType": "Headset"
+                  }
+                }
+              ],
+              "device_not_connected": [
+                {
+                  "鏡妖的AirPods Pro": {
+                    "device_address": "20:E2:A8:4A:93:D6",
+                    "device_minorType": "Headphones"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let partialInventory = SystemBTCollector.extractBluetoothInventory(disconnectedAirPodsJSON)
+
+        // At +120s (<= 300s active ACL grace): EDIFIER stays .online (90%, discharging), Arctis is .asleep (65%),
+        // AirPods is .offline (78% + parts intact).
+        let at120 = cacheStore.reconcile(
+            liveDevices: [],
+            bluetoothInventory: partialInventory,
+            standbyHeadsetIDs: standbyCLIResult.standbyReceiverIDs,
+            enableHeadsetCLI: true,
+            nowUnix: baseUnix + 120
+        )
+        let edifier120 = at120.first(where: { $0.id == "bt:cc:14:bc:d0:62:47" })
+        let airPods120 = at120.first(where: { $0.id == "bt:20:e2:a8:4a:93:d6" })
+        let arctis120 = at120.first(where: { $0.id == expectedArctisID })
+        expect(
+            edifier120?.presence == .online
+                && edifier120?.capacityPct == 90
+                && edifier120?.chargingState == .discharging
+                && edifier120?.isStale == false,
+            "ACL-connected headset within 300s grace must remain .online with cleared charging flag: \(String(describing: edifier120))"
+        )
+        expect(
+            arctis120?.presence == .asleep && arctis120?.capacityPct == 65,
+            "2.4G standby receiver headset must retain 65% in .asleep state: \(String(describing: arctis120))"
+        )
+        expect(
+            airPods120?.presence == .offline
+                && airPods120?.capacityPct == 78
+                && airPods120?.parts == EarbudParts(left: 78, right: 84, caseLevel: 92)
+                && airPods120?.hasKnownReading == true,
+            "Disconnected AirPods must retain 78% and L/R/Case parts in .offline state: \(String(describing: airPods120))"
+        )
+
+        // At +4000s (> 300s grace & > 3600s stale threshold): ACL-connected EDIFIER transitions to .asleep + isStale.
+        let at4000 = cacheStore.reconcile(
+            liveDevices: [],
+            bluetoothInventory: partialInventory,
+            standbyHeadsetIDs: [],
+            enableHeadsetCLI: false,
+            nowUnix: baseUnix + 4_000
+        )
+        let edifier4000 = at4000.first(where: { $0.id == "bt:cc:14:bc:d0:62:47" })
+        expect(
+            edifier4000?.presence == .asleep && edifier4000?.isStale == true,
+            "ACL-connected headset past 300s/3600s without HFP frame must be .asleep + isStale"
+        )
+        expect(
+            at4000.first(where: { $0.id == expectedArctisID }) == nil,
+            "Disabling enableExternalHeadsetCLI must hide cached headsetcontrol entries"
+        )
+
+        // Cold-start reload from disk + explicit unpair pruning (EDIFIER removed from system Bluetooth):
+        let reloadedStore = PeripheralBatteryCacheStore(fileURL: cacheURL, autoPersist: true)
+        expect(reloadedStore.allEntries().count == 3, "Reloaded cache must restore 3 persisted entries")
+
+        let unpairedEdifierJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [],
+              "device_not_connected": [
+                {
+                  "鏡妖的AirPods Pro": {
+                    "device_address": "20:E2:A8:4A:93:D6",
+                    "device_minorType": "Headphones"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let afterUnpair = reloadedStore.reconcile(
+            liveDevices: [],
+            bluetoothInventory: SystemBTCollector.extractBluetoothInventory(unpairedEdifierJSON),
+            nowUnix: baseUnix + 600
+        )
+        expect(
+            afterUnpair.count == 1 && afterUnpair.first?.id == "bt:20:e2:a8:4a:93:d6",
+            "Explicitly unpaired Bluetooth MAC headset must be pruned while paired AirPods remain cached: \(afterUnpair)"
+        )
+
+        // Corrupt JSON recovery must degrade gracefully without throwing.
+        try Data("{corrupt-json".utf8).write(to: cacheURL, options: .atomic)
+        let recoveredCorruptStore = PeripheralBatteryCacheStore(fileURL: cacheURL, autoPersist: true)
+        expect(
+            recoveredCorruptStore.allEntries().isEmpty,
+            "Corrupt peripheral-cache.v1.json must degrade gracefully to an empty cache"
+        )
+
+        print("[PASS] testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle")
+    }
+
+    /// 17. Verifies `DeviceNameRecognizer` BLE suffix normalization (`AULA-S99-5.2-1` -> `AULA S99`,
     /// `AULA-F87Pro 5.0` -> `AULA F87Pro`), personalized & edition name preservation
     /// (`EDIFIER W820NB 双金标版`, `鏡妖的AirPods Pro`, `WH-1000XM5`), cross-transport `SPBluetoothDataType`
     /// `0xVID:0xPID` catalog extraction (`0x1A2C:0x7FFF` -> `AULA S99`), unknown 2.4GHz scanner candidate
     /// auto-fill naming, and `DevicePresentationPreferences` toggle & custom-alias precedence.
     private static func testAutomaticDeviceNameRecognitionAndScannerAutoFill() throws {
-        // 15a. BLE multi-host slot / protocol suffixes and OEM chip vendor prefixes.
+        // 17a. BLE multi-host slot / protocol suffixes and OEM chip vendor prefixes.
         expect(
             DeviceNameRecognizer.cleanHardwareName("AULA-S99-5.2-1") == "AULA S99",
             "Expected AULA-S99-5.2-1 -> AULA S99, got \(DeviceNameRecognizer.cleanHardwareName("AULA-S99-5.2-1"))"
@@ -1422,7 +1785,7 @@ private enum OmniBatteryBehaviorTests {
             "Expected compx VGN F1 PRO MAX -> VGN F1 PRO MAX"
         )
 
-        // 15b. Preserves clean product editions, hyphenated model codes, and personalized Apple names.
+        // 17b. Preserves clean product editions, hyphenated model codes, and personalized Apple names.
         expect(
             DeviceNameRecognizer.cleanHardwareName("EDIFIER W820NB 双金标版") == "EDIFIER W820NB 双金标版",
             "Must preserve localized product edition name verbatim"
@@ -1436,7 +1799,7 @@ private enum OmniBatteryBehaviorTests {
             "Must preserve user-personalized Apple peripheral names"
         )
 
-        // 15c. Cross-transport SPBluetoothDataType 0xVID:0xPID extraction & collision rejection.
+        // 17c. Cross-transport SPBluetoothDataType 0xVID:0xPID extraction & collision rejection.
         let profilerJSON = Data(#"""
         {
           "SPBluetoothDataType": [
@@ -1485,7 +1848,7 @@ private enum OmniBatteryBehaviorTests {
             "Apple shared VID 0x05AC and ambiguous colliding VID:PIDs must be excluded from catalog"
         )
 
-        // 15d. Unknown 2.4GHz scanner candidate auto-fill naming (cross-transport + vendor fallback).
+        // 17d. Unknown 2.4GHz scanner candidate auto-fill naming (cross-transport + vendor fallback).
         let recognizedAula = DeviceNameRecognizer.recognizeScannerCandidateName(
             rawProductName: "2.4G Wireless Device",
             vidPidHex: "0x1A2C:0x7FFF",
@@ -1510,7 +1873,7 @@ private enum OmniBatteryBehaviorTests {
             "Generic 0x3434 receiver must synthesize Keychron brand fallback, got \(keychronFallback)"
         )
 
-        // 15e. DevicePresentationPreferences auto-recognition toggle, backward-compatible JSON decode,
+        // 17e. DevicePresentationPreferences auto-recognition toggle, backward-compatible JSON decode,
         // and custom user alias supremacy.
         let legacyData = Data(#"{"pinnedDeviceIDs":[],"customAliases":{}}"#.utf8)
         let legacySnap = try JSONDecoder().decode(DevicePresentationSnapshot.self, from: legacyData)
@@ -1592,12 +1955,14 @@ private enum OmniBatteryBehaviorTests {
             try testHistoryAtomicPersistenceAndCorruptRecovery()
             try testConflictProcessDecodeMergeAndStoreHistoryWiring()
             testBLEAccessoryPowerSourceAndCategoryCorrection()
+            testSettingsWindowPresentationPolicyAndFourChannelPowerNotifications()
+            try testHeadsetEmptyNameMACRecoveryAndPeripheralDisconnectCacheLifecycle()
             try testAutomaticDeviceNameRecognitionAndScannerAutoFill()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (15/15).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (17/17).")
     }
 }
 

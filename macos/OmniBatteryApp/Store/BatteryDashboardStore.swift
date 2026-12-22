@@ -39,6 +39,8 @@ public final class BatteryDashboardStore {
     public private(set) var customHIDRules: [CustomHIDRule] = []
     /// Local ring-buffer battery history store powering 24–72h sparklines and discharge estimates.
     public let historyStore: BatteryHistoryStore
+    /// Persistent cache retaining last known battery readings for wireless Bluetooth & 2.4G headsets.
+    public let peripheralCacheStore: PeripheralBatteryCacheStore
 
     /// Enables the Apple HIG visual showcase dataset when previewing UI without live peripherals.
     public var useShowcasePreview: Bool = false {
@@ -81,6 +83,7 @@ public final class BatteryDashboardStore {
         rustBridge: RustCoreBridge = RustCoreBridge(),
         alertNotifier: BatteryAlertNotifier? = nil,
         historyStore: BatteryHistoryStore? = nil,
+        peripheralCacheStore: PeripheralBatteryCacheStore? = nil,
         startBackgroundTasks: Bool = true
     ) {
         self.defaults = defaults
@@ -88,6 +91,7 @@ public final class BatteryDashboardStore {
         self.rustBridge = rustBridge
         self.alertNotifier = alertNotifier ?? BatteryAlertNotifier(defaults: defaults)
         self.historyStore = historyStore ?? BatteryHistoryStore(autoPersist: startBackgroundTasks)
+        self.peripheralCacheStore = peripheralCacheStore ?? PeripheralBatteryCacheStore(autoPersist: startBackgroundTasks)
         self.pollIntervalSeconds = Self.readClampedPollInterval(from: defaults)
         self.appliedEnableL1BLE = defaults.bool(forKey: PreferenceKey.enableL1ContinuityBLE)
         self.appliedEnableHeadsetCLI = defaults.bool(forKey: PreferenceKey.enableExternalHeadsetCLI)
@@ -168,22 +172,24 @@ public final class BatteryDashboardStore {
         }
         appliedEnableHeadsetCLI = enableHeadsetCLI
 
-        let (macDevices, rustDevices, headsetDevices, btDevices, bleDevices) = await Self.collectRefreshPassInOrder(
+        let (macDevices, rustDevices, headsetResult, btResult, bleDevices) = await Self.collectEnrichedRefreshPassInOrder(
             triggerRustRefresh: { [rustBridge] in
                 rustBridge.triggerRefresh(includeIDevice: userInitiated)
             },
             collectAsyncCollectors: { [macPowerCollector, systemBTCollector, continuityBLECollector, headsetCLIBridge] in
                 async let macDevicesTask = macPowerCollector.collect()
-                async let btDevicesTask = systemBTCollector.collect()
+                async let btResultTask = systemBTCollector.collectWithInventory()
                 async let bleDevicesTask = enableL1BLE ? continuityBLECollector.collect(nowUnix: nowUnix) : []
-                async let headsetDevicesTask = enableHeadsetCLI ? headsetCLIBridge.collect(enabled: true) : []
+                async let headsetResultTask = enableHeadsetCLI
+                    ? headsetCLIBridge.collectWithPresence(enabled: true)
+                    : HeadsetCLICollectionResult(devices: [], standbyReceiverIDs: [])
 
                 let macDevices = await macDevicesTask
-                let btDevices = await btDevicesTask
+                let btResult = await btResultTask
                 let bleDevices = await bleDevicesTask
-                let headsetDevices = await headsetDevicesTask
+                let headsetResult = await headsetResultTask
                 let diagnostics = await macPowerCollector.latestDiagnostics
-                return (macDevices, btDevices, bleDevices, headsetDevices, diagnostics)
+                return (macDevices, btResult, bleDevices, headsetResult, diagnostics)
             },
             readRustSnapshot: { [rustBridge] in
                 rustBridge.readSnapshot()?.devices ?? []
@@ -193,12 +199,20 @@ public final class BatteryDashboardStore {
             }
         )
 
-        let combined = macDevices + rustDevices + headsetDevices + btDevices + bleDevices
         let btModelCatalog = await systemBTCollector.latestVIDPIDModelCatalog
         if !btModelCatalog.isEmpty {
             DevicePresentationPreferences.shared.mergeRecognizedHardwareNames(btModelCatalog)
         }
-        let deduplicated = Self.mergeAndDeduplicate(combined)
+        let combined = macDevices + rustDevices + headsetResult.devices + btResult.devices + bleDevices
+        let liveDeduplicated = Self.mergeAndDeduplicate(combined)
+        let withRetainedPeripherals = peripheralCacheStore.reconcile(
+            liveDevices: liveDeduplicated,
+            bluetoothInventory: btResult.inventory,
+            standbyHeadsetIDs: headsetResult.standbyReceiverIDs,
+            enableHeadsetCLI: enableHeadsetCLI,
+            nowUnix: nowUnix
+        )
+        let deduplicated = Self.mergeAndDeduplicate(withRetainedPeripherals)
         let lowThreshold = Self.readLowBatteryThreshold(from: defaults)
         let ordered = deduplicated.sorted { lhs, rhs in
             let lhsLow = lhs.hasKnownReading
@@ -214,6 +228,11 @@ public final class BatteryDashboardStore {
             }
             if lhsLow && rhsLow && lhs.capacityPct != rhs.capacityPct {
                 return lhs.capacityPct < rhs.capacityPct
+            }
+            let lhsOffline = lhs.presence == .offline
+            let rhsOffline = rhs.presence == .offline
+            if lhsOffline != rhsOffline {
+                return !lhsOffline
             }
             return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
         }
@@ -269,6 +288,37 @@ public final class BatteryDashboardStore {
             rustDevices: rustDevices,
             headsetDevices: collected.headsetDevices,
             btDevices: collected.btDevices,
+            bleDevices: collected.bleDevices
+        )
+    }
+
+    private static func collectEnrichedRefreshPassInOrder(
+        triggerRustRefresh: () -> Void,
+        collectAsyncCollectors: () async -> (
+            macDevices: [UnifiedDeviceSnapshot],
+            btResult: L0BluetoothCollectionResult,
+            bleDevices: [UnifiedDeviceSnapshot],
+            headsetResult: HeadsetCLICollectionResult,
+            diagnostics: MacBatteryDiagnostics?
+        ),
+        readRustSnapshot: () -> [UnifiedDeviceSnapshot],
+        applyMacDiagnostics: (MacBatteryDiagnostics?) -> Void
+    ) async -> (
+        macDevices: [UnifiedDeviceSnapshot],
+        rustDevices: [UnifiedDeviceSnapshot],
+        headsetResult: HeadsetCLICollectionResult,
+        btResult: L0BluetoothCollectionResult,
+        bleDevices: [UnifiedDeviceSnapshot]
+    ) {
+        triggerRustRefresh()
+        let collected = await collectAsyncCollectors()
+        applyMacDiagnostics(collected.diagnostics)
+        let rustDevices = readRustSnapshot()
+        return (
+            macDevices: collected.macDevices,
+            rustDevices: rustDevices,
+            headsetResult: collected.headsetResult,
+            btResult: collected.btResult,
             bleDevices: collected.bleDevices
         )
     }
