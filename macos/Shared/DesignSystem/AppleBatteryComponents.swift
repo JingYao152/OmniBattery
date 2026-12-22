@@ -944,6 +944,13 @@ public struct AppleGlassDeviceCard: View {
             if let casePct = parts.case {
                 segments.append(OmniL10n.text(zh: "盒 \(casePct)%", en: "Case \(casePct)%", language: lang))
             }
+            if device.presence == .offline {
+                segments.append("\(OmniL10n.text(zh: "离线缓存", en: "Offline", language: lang)) · \(age)")
+            } else if device.isStale {
+                segments.append("\(OmniL10n.text(zh: "数据过期", en: "Stale", language: lang)) · \(age)")
+            } else if device.presence == .asleep {
+                segments.append("\(OmniL10n.text(zh: "浅休眠缓存", en: "Asleep", language: lang)) · \(age)")
+            }
             detailText = segments.joined(separator: " · ")
             detailColor = .secondary
         } else if device.category == .mac, let diag = macDiagnostics {
