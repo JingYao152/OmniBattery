@@ -11,6 +11,7 @@
 //! 3. **Panic-Free C ABI Boundary**: Every `extern "C"` entrypoint wraps its body in
 //!    `std::panic::catch_unwind` so Rust panics never unwind across FFI into Swift.
 
+pub mod bonjour_discovery;
 mod cable_merge;
 pub mod custom_profiles;
 pub mod device_naming;
@@ -2097,6 +2098,7 @@ mod tests {
                             udid: "00008110-test".to_string(),
                             display_name: "Test iPhone".to_string(),
                             product_type: Some("iPhone14,3".to_string()),
+                            wifi_mac: None,
                             category: DeviceCategory::Phone,
                             last_transport: TransportKind::UsbWired,
                             wifi_sync_enabled: true,
@@ -2162,6 +2164,7 @@ mod tests {
                 udid: "00008110-test".to_string(),
                 display_name: "Test iPhone".to_string(),
                 product_type: Some("iPhone14,3".to_string()),
+                wifi_mac: None,
                 category: DeviceCategory::Phone,
                 last_transport: TransportKind::WifiLockdown,
                 wifi_sync_enabled: true,

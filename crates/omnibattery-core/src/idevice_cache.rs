@@ -211,16 +211,27 @@ impl IdeviceCacheStore {
     /// store dirty whenever diagnostic metadata changed.
     pub fn merge_onboarding_records(&mut self, records: Vec<IdeviceOnboardingRecord>) {
         self.pending_live_onboarding_udids.clear();
-        for rec in records {
+        for mut rec in records {
             if rec.udid.trim().is_empty() {
                 continue;
             }
             self.pending_live_onboarding_udids.insert(rec.udid.clone());
+            if let Some(prev) = self.onboarding.get(&rec.udid) {
+                // Preserve previously learned hardware model / LAN Wi-Fi MAC metadata when a
+                // subsequent USB or partial poll omits those optional fields.
+                if rec.product_type.is_none() {
+                    rec.product_type = prev.product_type.clone();
+                }
+                if rec.wifi_mac.is_none() {
+                    rec.wifi_mac = prev.wifi_mac.clone();
+                }
+            }
             let changed = match self.onboarding.get(&rec.udid) {
                 None => true,
                 Some(prev) => {
                     prev.display_name != rec.display_name
                         || prev.product_type != rec.product_type
+                        || prev.wifi_mac != rec.wifi_mac
                         || prev.category != rec.category
                         || prev.last_transport != rec.last_transport
                         || prev.wifi_sync_enabled != rec.wifi_sync_enabled
@@ -682,5 +693,50 @@ mod tests {
         // Both evict cleanly past 21600s.
         let evicted = store.resolve_cached_idevice_snapshots(Vec::new(), 27_000);
         assert!(evicted.is_empty());
+    }
+
+    #[test]
+    fn onboarding_merge_persists_and_preserves_wifi_mac_across_partial_updates() {
+        let (dir, path) = unique_temp_cache_path("wifi-mac");
+        let mut store = IdeviceCacheStore::load(Some(path.clone()));
+
+        store.merge_onboarding_records(vec![IdeviceOnboardingRecord {
+            udid: "00008103-ipad".to_string(),
+            display_name: "iPad Air".to_string(),
+            product_type: Some("iPad13,16".to_string()),
+            wifi_mac: Some("b6:48:27:ca:73:f8".to_string()),
+            category: DeviceCategory::Tablet,
+            last_transport: TransportKind::WifiLockdown,
+            wifi_sync_enabled: true,
+            wifi_sync_enable_attempted: false,
+            paired_watch_count: 0,
+            last_seen_unix: 1_000,
+            presence: PresenceState::Online,
+        }]);
+        store.resolve_cached_idevice_snapshots(Vec::new(), 1_000);
+
+        // Subsequent USB poll omits `wifi_mac` and `product_type`; both MUST be preserved.
+        store.merge_onboarding_records(vec![IdeviceOnboardingRecord {
+            udid: "00008103-ipad".to_string(),
+            display_name: "iPad Air".to_string(),
+            product_type: None,
+            wifi_mac: None,
+            category: DeviceCategory::Tablet,
+            last_transport: TransportKind::UsbWired,
+            wifi_sync_enabled: true,
+            wifi_sync_enable_attempted: false,
+            paired_watch_count: 0,
+            last_seen_unix: 1_100,
+            presence: PresenceState::Online,
+        }]);
+        store.resolve_cached_idevice_snapshots(Vec::new(), 1_100);
+
+        let reloaded = IdeviceCacheStore::load(Some(path));
+        let rec = reloaded.onboarding_entries().get("00008103-ipad").unwrap();
+        assert_eq!(rec.wifi_mac.as_deref(), Some("b6:48:27:ca:73:f8"));
+        assert_eq!(rec.product_type.as_deref(), Some("iPad13,16"));
+        assert_eq!(rec.last_transport, TransportKind::UsbWired);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

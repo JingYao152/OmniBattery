@@ -14,7 +14,8 @@
 //!   [`IDEVICE_PER_DEVICE_TIMEOUT_SECS`] (`4` second) timeout so offline or sleeping LAN devices
 //!   degrade silently without blocking online devices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bonjour_discovery::{
+    BonjourMobileEndpoint, extract_wifi_mac_from_service_name, order_and_dedup_ip_candidates,
+};
+#[cfg(feature = "idevice-backend")]
+use crate::bonjour_discovery::BonjourWatcherHandle;
 use crate::idevice_cache::IdeviceCacheStore;
 use crate::snapshot::{
     ChargingState, DeviceCategory, PresenceState, TransportKind, UnifiedDeviceSnapshot,
@@ -141,6 +147,10 @@ pub struct IdeviceOnboardingRecord {
     /// Optional hardware model identifier (e.g. `"iPhone14,3"`, `"iPad13,16"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_type: Option<String>,
+    /// Optional lowercase LAN Wi-Fi MAC extracted from `_apple-mobdev2._tcp` Bonjour metadata
+    /// (used for direct pair-record lookup when `usbmuxd` drops locked Wi-Fi devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_mac: Option<String>,
     /// Semantic hardware category (`phone`, `tablet`, or `watch`).
     pub category: DeviceCategory,
     /// Most recently observed `usbmuxd` transport (`usb_wired` or `wifi_lockdown`).
@@ -515,13 +525,24 @@ pub fn resolve_candidate_connect_budget(
     (remaining / divisor).min(Duration::from_millis(1_500))
 }
 
-/// Extracts a `DeviceID -> InterfaceIndex` map from a raw macOS `usbmuxd` XML plist `ListDevices`
-/// response so IPv6 link-local (`fe80::/10`) Wi-Fi devices receive a valid BSD `scope_id`.
+/// Parsed LAN metadata extracted from a raw macOS `usbmuxd` XML plist `ListDevices` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsbmuxdListMetadata {
+    /// Positive BSD `InterfaceIndex` values keyed by `DeviceID` (required as IPv6 `scope_id`).
+    pub scopes: BTreeMap<u32, u32>,
+    /// Lowercase LAN Wi-Fi MAC addresses keyed by `DeviceID`, parsed from `EscapedFullServiceName`.
+    pub wifi_macs_by_device_id: BTreeMap<u32, String>,
+    /// Lowercase LAN Wi-Fi MAC addresses keyed by device UDID (`SerialNumber`).
+    pub wifi_macs_by_udid: BTreeMap<String, String>,
+}
+
+/// Extracts `InterfaceIndex` scopes and LAN Wi-Fi MAC mappings from a raw macOS `usbmuxd` XML
+/// plist `ListDevices` response.
 ///
 /// Tolerates arbitrary XML whitespace, key ordering, nested `<dict>` structures, and malformed
-/// payloads (returning only complete positive `(device_id, interface_index)` pairs).
-pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
-    let mut scopes = BTreeMap::new();
+/// payloads.
+pub fn parse_usbmuxd_list_devices_metadata(xml: &str) -> UsbmuxdListMetadata {
+    let mut meta = UsbmuxdListMetadata::default();
     let bytes = xml.as_bytes();
     let mut pos = 0usize;
 
@@ -533,6 +554,8 @@ pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
 
     let mut cur_device_id: Option<u32> = None;
     let mut cur_interface_index: Option<u32> = None;
+    let mut cur_udid: Option<String> = None;
+    let mut cur_wifi_mac: Option<String> = None;
 
     while pos < bytes.len() {
         let Some(rel_open) = xml[pos..].find('<') else {
@@ -602,6 +625,8 @@ pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
             if array_depth == 1 && dict_depth == 1 {
                 cur_device_id = None;
                 cur_interface_index = None;
+                cur_udid = None;
+                cur_wifi_mac = None;
             }
             pending_key = None;
             continue;
@@ -612,10 +637,19 @@ pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
                 if let (Some(dev_id), Some(if_idx)) = (cur_device_id, cur_interface_index)
                     && if_idx > 0
                 {
-                    scopes.insert(dev_id, if_idx);
+                    meta.scopes.insert(dev_id, if_idx);
+                }
+                if let Some(mac) = cur_wifi_mac.take() {
+                    if let Some(dev_id) = cur_device_id {
+                        meta.wifi_macs_by_device_id.insert(dev_id, mac.clone());
+                    }
+                    if let Some(udid) = cur_udid.take() {
+                        meta.wifi_macs_by_udid.insert(udid, mac);
+                    }
                 }
                 cur_device_id = None;
                 cur_interface_index = None;
+                cur_udid = None;
             }
             dict_depth = dict_depth.saturating_sub(1);
             pending_key = None;
@@ -644,12 +678,226 @@ pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
             continue;
         }
 
+        if tag == "string" {
+            if let Some(rel_end) = xml[pos..].find("</string>") {
+                let raw_str = xml[pos..pos + rel_end].trim();
+                if array_depth == 1 && (dict_depth == 1 || dict_depth == 2) {
+                    match pending_key {
+                        Some("SerialNumber") if !raw_str.is_empty() => {
+                            cur_udid = Some(raw_str.to_string());
+                        }
+                        Some("EscapedFullServiceName") => {
+                            if let Some(mac) = extract_wifi_mac_from_service_name(raw_str) {
+                                cur_wifi_mac = Some(mac);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pos += rel_end + "</string>".len();
+            }
+            pending_key = None;
+            continue;
+        }
+
         if !tag.starts_with('/') {
             pending_key = None;
         }
     }
 
-    scopes
+    meta
+}
+
+/// Extracts a `DeviceID -> InterfaceIndex` map from a raw macOS `usbmuxd` XML plist `ListDevices`
+/// response so IPv6 link-local (`fe80::/10`) Wi-Fi devices receive a valid BSD `scope_id`.
+///
+/// Tolerates arbitrary XML whitespace, key ordering, nested `<dict>` structures, and malformed
+/// payloads (returning only complete positive `(device_id, interface_index)` pairs).
+pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
+    parse_usbmuxd_list_devices_metadata(xml).scopes
+}
+
+/// Ranks candidate paired Apple device UDIDs for an unauthenticated Bonjour `_apple-mobdev2._tcp`
+/// endpoint using deterministic tiers:
+/// 1. Exact case-insensitive `wifi_mac` match against `known_records`.
+/// 2. Exact match on both normalized `display_name` and `product_type`.
+/// 3. Exact match on `product_type`.
+/// 4. Exact match on normalized `display_name`.
+/// 5. Remaining known records sharing the semantic [`DeviceCategory`] inferred from
+///    `pre_session_product_type`.
+///
+/// Excludes any UDID already present in `already_polled_udids` and preserves deterministic order.
+pub fn resolve_candidate_udids_for_bonjour(
+    wifi_mac: Option<&str>,
+    pre_session_name: Option<&str>,
+    pre_session_product_type: Option<&str>,
+    known_records: &[IdeviceOnboardingRecord],
+    already_polled_udids: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut ranked: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let mut push_unique = |udid: &str| {
+        if !udid.trim().is_empty()
+            && !already_polled_udids.contains(udid)
+            && seen.insert(udid.to_string())
+        {
+            ranked.push(udid.to_string());
+        }
+    };
+
+    let target_mac = wifi_mac
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let target_name = pre_session_name
+        .map(normalize_apple_display_name)
+        .filter(|n| !n.is_empty());
+    let target_product = pre_session_product_type
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    // Tier 1: Exact LAN Wi-Fi MAC match.
+    if let Some(ref mac) = target_mac {
+        for rec in known_records {
+            if rec
+                .wifi_mac
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(mac))
+            {
+                push_unique(&rec.udid);
+            }
+        }
+    }
+
+    // Tier 2: Exact match on both normalized display name and product type.
+    if let (Some(name), Some(pt)) = (target_name.as_deref(), target_product) {
+        for rec in known_records {
+            if normalize_apple_display_name(&rec.display_name) == name
+                && rec.product_type.as_deref() == Some(pt)
+            {
+                push_unique(&rec.udid);
+            }
+        }
+    }
+
+    // Tier 3: Exact match on hardware product type.
+    if let Some(pt) = target_product {
+        for rec in known_records {
+            if rec.product_type.as_deref() == Some(pt) {
+                push_unique(&rec.udid);
+            }
+        }
+    }
+
+    // Tier 4: Exact match on normalized display name.
+    if let Some(name) = target_name.as_deref() {
+        for rec in known_records {
+            if normalize_apple_display_name(&rec.display_name) == name {
+                push_unique(&rec.udid);
+            }
+        }
+    }
+
+    // Tier 5: Remaining paired devices in the same semantic hardware category.
+    if let Some(pt) = target_product {
+        let inferred_category = classify_apple_product(Some(pt), None);
+        for rec in known_records {
+            if rec.category == inferred_category {
+                push_unique(&rec.udid);
+            }
+        }
+    }
+
+    ranked
+}
+
+/// Filters Bonjour `_apple-mobdev2._tcp` endpoints down to devices not already represented in the
+/// current `usbmuxd` `ListDevices` snapshot (for example locked iPads rejected by `usbmuxd`'s
+/// `heartbeat` preflight with `kAMDPasswordProtectedError`), merging duplicate multi-interface
+/// advertisements for the same device.
+pub fn filter_unpolled_bonjour_endpoints(
+    endpoints: Vec<BonjourMobileEndpoint>,
+    usbmuxd_ips: &BTreeSet<IpAddr>,
+    usbmuxd_wifi_macs: &BTreeSet<String>,
+    usbmuxd_udids: &BTreeSet<String>,
+    known_onboarding: &BTreeMap<String, IdeviceOnboardingRecord>,
+) -> Vec<BonjourMobileEndpoint> {
+    let mut covered_macs: BTreeSet<String> = usbmuxd_wifi_macs
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+    for udid in usbmuxd_udids {
+        if let Some(mac) = known_onboarding
+            .get(udid)
+            .and_then(|rec| rec.wifi_mac.as_deref())
+        {
+            covered_macs.insert(mac.to_ascii_lowercase());
+        }
+    }
+
+    let mut merged: BTreeMap<(String, u32), BonjourMobileEndpoint> = BTreeMap::new();
+    for ep in endpoints {
+        let clean_addrs = order_and_dedup_ip_candidates(ep.addresses);
+        if clean_addrs.is_empty() {
+            continue;
+        }
+        let mac_norm = ep.wifi_mac.as_deref().map(str::to_ascii_lowercase);
+        if mac_norm
+            .as_deref()
+            .is_some_and(|m| covered_macs.contains(m))
+        {
+            continue;
+        }
+        if clean_addrs.iter().any(|ip| usbmuxd_ips.contains(ip)) {
+            continue;
+        }
+
+        let base_key = mac_norm
+            .clone()
+            .unwrap_or_else(|| ep.service_name.to_ascii_lowercase());
+        // Merge duplicate advertisements on the same interface (or when one entry has `if_idx == 0`),
+        // while keeping distinct positive interfaces separate so IPv6 link-local addresses never
+        // inherit the wrong BSD `scope_id`.
+        let merge_target_key = if ep.interface_index == 0 {
+            merged
+                .keys()
+                .find(|(k, _)| k == &base_key)
+                .cloned()
+                .unwrap_or_else(|| (base_key.clone(), 0))
+        } else if merged.contains_key(&(base_key.clone(), ep.interface_index)) {
+            (base_key.clone(), ep.interface_index)
+        } else if let Some(zero_entry) = merged.remove(&(base_key.clone(), 0)) {
+            let promoted_key = (base_key.clone(), ep.interface_index);
+            merged.insert(promoted_key.clone(), zero_entry);
+            promoted_key
+        } else {
+            (base_key.clone(), ep.interface_index)
+        };
+
+        match merged.get_mut(&merge_target_key) {
+            Some(existing) => {
+                let mut combined = existing.addresses.clone();
+                combined.extend(clean_addrs);
+                existing.addresses = order_and_dedup_ip_candidates(combined);
+                if existing.interface_index == 0 && ep.interface_index > 0 {
+                    existing.interface_index = ep.interface_index;
+                }
+            }
+            None => {
+                merged.insert(
+                    merge_target_key,
+                    BonjourMobileEndpoint {
+                        service_name: ep.service_name,
+                        wifi_mac: mac_norm,
+                        interface_index: ep.interface_index,
+                        addresses: clean_addrs,
+                    },
+                );
+            }
+        }
+    }
+
+    merged.into_values().collect()
 }
 
 /// Returns `true` when a raw `usbmuxd` `Listen` XML plist message represents a `MessageType`
@@ -925,6 +1173,7 @@ pub fn spawn_idevice_worker_with_shared(
                     Arc::clone(&wake_for_thread),
                     shutdown_rx.clone(),
                 ));
+                let mut bonjour_watcher = BonjourWatcherHandle::spawn(Arc::clone(&wake_for_thread));
 
                 loop {
                     if *shutdown_rx.borrow() {
@@ -932,6 +1181,11 @@ pub fn spawn_idevice_worker_with_shared(
                     }
 
                     let auto_enable = auto_enable_for_thread.load(Ordering::Acquire);
+                    let bonjour_endpoints = bonjour_watcher
+                        .as_ref()
+                        .map(BonjourWatcherHandle::snapshot_endpoints)
+                        .unwrap_or_default();
+                    let known_onboarding = cache_store.onboarding_entries().clone();
                     let polled_opt = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => None,
@@ -940,6 +1194,8 @@ pub fn spawn_idevice_worker_with_shared(
                             auto_enable,
                             &mut watch_trackers,
                             Arc::clone(&watch_names),
+                            bonjour_endpoints,
+                            known_onboarding,
                         ) => Some(polled),
                     };
 
@@ -969,6 +1225,9 @@ pub fn spawn_idevice_worker_with_shared(
                 }
 
                 listen_handle.abort();
+                if let Some(ref mut watcher) = bonjour_watcher {
+                    watcher.shutdown();
+                }
             });
         })?;
 
@@ -1228,7 +1487,7 @@ async fn watch_usbmuxd_attachments(
 }
 
 #[cfg(feature = "idevice-backend")]
-async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> BTreeMap<u32, u32> {
+async fn fetch_usbmuxd_list_metadata(addr: &idevice::usbmuxd::UsbmuxdAddr) -> UsbmuxdListMetadata {
     use tokio::io::AsyncWriteExt;
 
     const LIST_DEVICES_PLIST: &[u8] = concat!(
@@ -1245,7 +1504,7 @@ async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> B
     .as_bytes();
 
     let Ok(mut sock) = addr.to_socket().await else {
-        return BTreeMap::new();
+        return UsbmuxdListMetadata::default();
     };
     let total_len = (16 + LIST_DEVICES_PLIST.len()) as u32;
     let mut header = [0u8; 16];
@@ -1255,13 +1514,35 @@ async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> B
     header[12..16].copy_from_slice(&0u32.to_le_bytes());
 
     if sock.write_all(&header).await.is_err() || sock.write_all(LIST_DEVICES_PLIST).await.is_err() {
-        return BTreeMap::new();
+        return UsbmuxdListMetadata::default();
     }
 
     let Some(xml) = read_usbmuxd_plist_xml(&mut sock).await else {
-        return BTreeMap::new();
+        return UsbmuxdListMetadata::default();
     };
-    parse_usbmuxd_list_devices_scopes(&xml)
+    parse_usbmuxd_list_devices_metadata(&xml)
+}
+
+#[cfg(feature = "idevice-backend")]
+enum PollTarget {
+    Usbmuxd {
+        candidates: Vec<idevice::usbmuxd::UsbmuxdDevice>,
+        extra_network_addrs: Vec<(IpAddr, Option<u32>)>,
+    },
+    Bonjour(BonjourMobileEndpoint),
+}
+
+#[cfg(feature = "idevice-backend")]
+fn bundle_priority(bundle: &PolledIosBundle) -> (u8, u8, u8) {
+    let usb_rank = u8::from(bundle.onboarding.last_transport == TransportKind::UsbWired);
+    let reading_rank = u8::from(bundle.ios_device.is_some());
+    let voltage_rank = u8::from(
+        bundle
+            .ios_device
+            .as_ref()
+            .is_some_and(|d| d.voltage_mv.is_some()),
+    );
+    (usb_rank, reading_rank, voltage_rank)
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -1270,6 +1551,8 @@ async fn poll_usbmuxd_once(
     auto_enable_wifi_sync: bool,
     watch_trackers: &mut BTreeMap<String, WatchChargingTracker>,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    bonjour_endpoints: Vec<BonjourMobileEndpoint>,
+    known_onboarding: BTreeMap<String, IdeviceOnboardingRecord>,
 ) -> (Vec<UnifiedDeviceSnapshot>, Vec<IdeviceOnboardingRecord>) {
     let addr = idevice::usbmuxd::UsbmuxdAddr::default();
     let raw_devices = match tokio::time::timeout(per_device_timeout, async {
@@ -1279,7 +1562,7 @@ async fn poll_usbmuxd_once(
     .await
     {
         Ok(Ok(devs)) => devs,
-        Ok(Err(_)) | Err(_) => return (Vec::new(), Vec::new()),
+        Ok(Err(_)) | Err(_) => Vec::new(),
     };
 
     let known_devices: Vec<idevice::usbmuxd::UsbmuxdDevice> = raw_devices
@@ -1292,49 +1575,169 @@ async fn poll_usbmuxd_once(
         |d| usbmuxd_transport_priority(&d.connection_type),
     );
 
-    let needs_link_local_scope = grouped.iter().flatten().any(|dev| {
+    let has_network_usbmuxd = grouped.iter().flatten().any(|dev| {
         matches!(
             dev.connection_type,
-            idevice::usbmuxd::Connection::Network(std::net::IpAddr::V6(v6))
-                if is_ipv6_link_local(v6)
+            idevice::usbmuxd::Connection::Network(_)
         )
     });
-    let network_scopes = if needs_link_local_scope {
+    let usbmuxd_meta = if has_network_usbmuxd {
         Arc::new(
             tokio::time::timeout(
                 Duration::from_millis(1_000),
-                fetch_usbmuxd_network_scopes(&addr),
+                fetch_usbmuxd_list_metadata(&addr),
             )
             .await
             .unwrap_or_default(),
         )
     } else {
-        Arc::new(BTreeMap::new())
+        Arc::new(UsbmuxdListMetadata::default())
     };
 
-    let bundles = poll_devices_with_timeout(grouped, per_device_timeout, move |candidates| {
+    let mut usbmuxd_ips: BTreeSet<IpAddr> = BTreeSet::new();
+    let mut usbmuxd_udids: BTreeSet<String> = BTreeSet::new();
+    for group in &grouped {
+        for dev in group {
+            usbmuxd_udids.insert(dev.udid.clone());
+            if let idevice::usbmuxd::Connection::Network(ip) = dev.connection_type {
+                usbmuxd_ips.insert(ip);
+            }
+        }
+    }
+    let usbmuxd_wifi_macs: BTreeSet<String> = usbmuxd_meta
+        .wifi_macs_by_udid
+        .values()
+        .chain(usbmuxd_meta.wifi_macs_by_device_id.values())
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+
+    let mut targets: Vec<PollTarget> = Vec::new();
+    for candidates in grouped {
+        let mut extra_network_addrs: Vec<(IpAddr, Option<u32>)> = Vec::new();
+        let is_usb_group = candidates
+            .first()
+            .is_some_and(|d| matches!(d.connection_type, idevice::usbmuxd::Connection::Usb));
+        if !is_usb_group {
+            let group_udid = candidates.first().map(|d| d.udid.as_str()).unwrap_or("");
+            let group_mac = usbmuxd_meta
+                .wifi_macs_by_udid
+                .get(group_udid)
+                .cloned()
+                .or_else(|| {
+                    candidates.iter().find_map(|d| {
+                        usbmuxd_meta.wifi_macs_by_device_id.get(&d.device_id).cloned()
+                    })
+                });
+            let group_ips: BTreeSet<IpAddr> = candidates
+                .iter()
+                .filter_map(|d| match d.connection_type {
+                    idevice::usbmuxd::Connection::Network(ip) => Some(ip),
+                    _ => None,
+                })
+                .collect();
+
+            // Augment `usbmuxd` Wi-Fi devices with any additional Bonjour-resolved LAN addresses
+            // (for example IPv4 alongside an IPv6 link-local `usbmuxd` entry) for faster connect.
+            for ep in &bonjour_endpoints {
+                let mac_match = group_mac.as_deref().is_some_and(|gm| {
+                    ep.wifi_mac
+                        .as_deref()
+                        .is_some_and(|em| em.eq_ignore_ascii_case(gm))
+                });
+                let ip_match = ep.addresses.iter().any(|ip| group_ips.contains(ip));
+                if mac_match || ip_match {
+                    let scope = (ep.interface_index > 0).then_some(ep.interface_index);
+                    for &ip in &ep.addresses {
+                        if !group_ips.contains(&ip)
+                            && !extra_network_addrs.iter().any(|(existing, _)| *existing == ip)
+                        {
+                            extra_network_addrs.push((ip, scope));
+                        }
+                    }
+                }
+            }
+            extra_network_addrs.sort_by_key(|(ip, _)| match ip {
+                IpAddr::V4(_) => 1u8,
+                IpAddr::V6(v6) if !is_ipv6_link_local(*v6) => 2u8,
+                IpAddr::V6(_) => 3u8,
+            });
+        }
+        targets.push(PollTarget::Usbmuxd {
+            candidates,
+            extra_network_addrs,
+        });
+    }
+
+    let unpolled_bonjour = filter_unpolled_bonjour_endpoints(
+        bonjour_endpoints,
+        &usbmuxd_ips,
+        &usbmuxd_wifi_macs,
+        &usbmuxd_udids,
+        &known_onboarding,
+    );
+    for ep in unpolled_bonjour {
+        targets.push(PollTarget::Bonjour(ep));
+    }
+
+    let known_records_vec: Arc<Vec<IdeviceOnboardingRecord>> =
+        Arc::new(known_onboarding.values().cloned().collect());
+    let usbmuxd_udids_arc = Arc::new(usbmuxd_udids);
+
+    let bundles = poll_devices_with_timeout(targets, per_device_timeout, move |target| {
         let addr_clone = addr.clone();
-        let scopes_clone = Arc::clone(&network_scopes);
+        let meta_clone = Arc::clone(&usbmuxd_meta);
         let watch_names_clone = Arc::clone(&watch_names);
+        let known_records_clone = Arc::clone(&known_records_vec);
+        let usbmuxd_udids_clone = Arc::clone(&usbmuxd_udids_arc);
         async move {
             let device_deadline = tokio::time::Instant::now() + per_device_timeout;
-            poll_usbmuxd_device_candidates(
-                candidates,
-                addr_clone,
-                &scopes_clone,
-                auto_enable_wifi_sync,
-                device_deadline,
-                watch_names_clone,
-            )
-            .await
+            match target {
+                PollTarget::Usbmuxd {
+                    candidates,
+                    extra_network_addrs,
+                } => {
+                    poll_usbmuxd_device_candidates(
+                        candidates,
+                        extra_network_addrs,
+                        addr_clone,
+                        &meta_clone,
+                        auto_enable_wifi_sync,
+                        device_deadline,
+                        watch_names_clone,
+                    )
+                    .await
+                }
+                PollTarget::Bonjour(endpoint) => {
+                    poll_bonjour_device_endpoint(
+                        endpoint,
+                        addr_clone,
+                        &known_records_clone,
+                        &usbmuxd_udids_clone,
+                        device_deadline,
+                        watch_names_clone,
+                    )
+                    .await
+                }
+            }
         }
     })
     .await;
 
+    let mut deduped_bundles: BTreeMap<String, PolledIosBundle> = BTreeMap::new();
+    for bundle in bundles {
+        let udid = bundle.onboarding.udid.clone();
+        match deduped_bundles.get(&udid) {
+            Some(existing) if bundle_priority(existing) >= bundle_priority(&bundle) => {}
+            _ => {
+                deduped_bundles.insert(udid, bundle);
+            }
+        }
+    }
+
     let now_unix = unix_now();
     let mut snapshots = Vec::new();
     let mut onboarding = Vec::new();
-    for bundle in bundles {
+    for bundle in deduped_bundles.into_values() {
         onboarding.push(bundle.onboarding);
         if let Some(ios) = bundle.ios_device {
             snapshots.push(ios);
@@ -1350,14 +1753,63 @@ async fn poll_usbmuxd_once(
 #[cfg(feature = "idevice-backend")]
 async fn poll_usbmuxd_device_candidates(
     candidates: Vec<idevice::usbmuxd::UsbmuxdDevice>,
+    extra_network_addrs: Vec<(IpAddr, Option<u32>)>,
     addr: idevice::usbmuxd::UsbmuxdAddr,
-    network_scopes: &BTreeMap<u32, u32>,
+    usbmuxd_meta: &UsbmuxdListMetadata,
     auto_enable_wifi_sync: bool,
     device_deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Option<PolledIosBundle> {
-    let total = candidates.len();
-    for (idx, device) in candidates.into_iter().enumerate() {
+    // Build a unified ordered list of transport candidates, placing Bonjour-resolved IPv4
+    // endpoints ahead of IPv6 link-local `usbmuxd` entries when available.
+    let mut ordered_candidates: Vec<(idevice::usbmuxd::UsbmuxdDevice, Option<u32>, Option<String>)> =
+        Vec::new();
+
+    if let Some(template) = candidates.first() {
+        let base_mac = usbmuxd_meta
+            .wifi_macs_by_udid
+            .get(&template.udid)
+            .cloned()
+            .or_else(|| {
+                candidates.iter().find_map(|d| {
+                    usbmuxd_meta.wifi_macs_by_device_id.get(&d.device_id).cloned()
+                })
+            });
+
+        for (ip, scope) in extra_network_addrs {
+            ordered_candidates.push((
+                idevice::usbmuxd::UsbmuxdDevice {
+                    connection_type: idevice::usbmuxd::Connection::Network(ip),
+                    udid: template.udid.clone(),
+                    device_id: template.device_id,
+                },
+                scope,
+                base_mac.clone(),
+            ));
+        }
+        for device in candidates {
+            let scope = usbmuxd_meta.scopes.get(&device.device_id).copied();
+            let mac = usbmuxd_meta
+                .wifi_macs_by_device_id
+                .get(&device.device_id)
+                .cloned()
+                .or_else(|| base_mac.clone());
+            ordered_candidates.push((device, scope, mac));
+        }
+        ordered_candidates.sort_by_key(|(dev, _, _)| usbmuxd_transport_priority(&dev.connection_type));
+        let mut seen_conns: Vec<idevice::usbmuxd::Connection> = Vec::new();
+        ordered_candidates.retain(|(dev, _, _)| {
+            if seen_conns.contains(&dev.connection_type) {
+                false
+            } else {
+                seen_conns.push(dev.connection_type.clone());
+                true
+            }
+        });
+    }
+
+    let total = ordered_candidates.len();
+    for (idx, (device, scope_id, wifi_mac)) in ordered_candidates.into_iter().enumerate() {
         let now = tokio::time::Instant::now();
         let remaining = device_deadline.saturating_duration_since(now);
         if remaining.is_zero() {
@@ -1365,11 +1817,11 @@ async fn poll_usbmuxd_device_candidates(
         }
         let remaining_candidates = total - idx;
         let connect_budget = resolve_candidate_connect_budget(remaining, remaining_candidates);
-        let scope_id = network_scopes.get(&device.device_id).copied();
         if let Some(bundle) = poll_single_usbmuxd_device(
             device,
             addr.clone(),
             scope_id,
+            wifi_mac,
             auto_enable_wifi_sync,
             connect_budget,
             device_deadline,
@@ -1497,18 +1949,221 @@ where
 }
 
 #[cfg(feature = "idevice-backend")]
+async fn fetch_pairing_file_from_usbmuxd(
+    addr: &idevice::usbmuxd::UsbmuxdAddr,
+    udid: &str,
+) -> Option<idevice::pairing_file::PairingFile> {
+    let mut conn = addr.connect(0).await.ok()?;
+    conn.get_pair_record(udid).await.ok()
+}
+
+/// Polls a Bonjour-discovered `_apple-mobdev2._tcp` endpoint directly over TCP Lockdown (`62078`),
+/// bypassing macOS `usbmuxd`'s `heartbeat` preflight which discards locked iPads with
+/// `kAMDPasswordProtectedError` (`0xe800001a`).
+///
+/// Only uses existing host pairing records read from `/var/run/usbmuxd` (`ReadPairRecord`) and
+/// never initiates interactive pairing prompts.
+#[cfg(feature = "idevice-backend")]
+async fn poll_bonjour_device_endpoint(
+    endpoint: BonjourMobileEndpoint,
+    addr: idevice::usbmuxd::UsbmuxdAddr,
+    known_records: &[IdeviceOnboardingRecord],
+    already_polled_udids: &BTreeSet<String>,
+    deadline: tokio::time::Instant,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+) -> Option<PolledIosBundle> {
+    use idevice::IdeviceService;
+    use idevice::lockdown::LockdownClient;
+    use idevice::provider::{IdeviceProvider, TcpProvider};
+
+    if endpoint.addresses.is_empty() || known_records.is_empty() {
+        return None;
+    }
+
+    // Fast path: if `endpoint.wifi_mac` already maps to a known paired UDID, fetch that exact
+    // pair record once and skip pre-session metadata probing.
+    let direct_udid = endpoint.wifi_mac.as_deref().and_then(|mac| {
+        known_records
+            .iter()
+            .find(|rec| {
+                !already_polled_udids.contains(&rec.udid)
+                    && rec
+                        .wifi_mac
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(mac))
+            })
+            .map(|rec| rec.udid.clone())
+    });
+
+    let mut bootstrap_udids: Vec<String> = Vec::new();
+    if let Some(ref udid) = direct_udid {
+        bootstrap_udids.push(udid.clone());
+    } else {
+        for rec in known_records {
+            if !already_polled_udids.contains(&rec.udid) {
+                bootstrap_udids.push(rec.udid.clone());
+            }
+        }
+    }
+
+    let mut bootstrap_pair: Option<(String, idevice::pairing_file::PairingFile)> = None;
+    for udid in bootstrap_udids {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(Some(pf)) = tokio::time::timeout(
+            Duration::from_millis(400).min(remaining),
+            fetch_pairing_file_from_usbmuxd(&addr, &udid),
+        )
+        .await
+        {
+            bootstrap_pair = Some((udid, pf));
+            break;
+        }
+    }
+    let (bootstrap_udid, bootstrap_pairing) = bootstrap_pair?;
+
+    let total_ips = endpoint.addresses.len();
+    for (idx, ip) in endpoint.addresses.iter().copied().enumerate() {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        let connect_budget = resolve_candidate_connect_budget(remaining, total_ips - idx);
+        let scope_id = match ip {
+            IpAddr::V6(v6) if is_ipv6_link_local(v6) && endpoint.interface_index > 0 => {
+                Some(endpoint.interface_index)
+            }
+            _ => None,
+        };
+
+        let probe_provider = TcpProvider {
+            addr: ip,
+            scope_id,
+            pairing_file: bootstrap_pairing.clone(),
+            label: IDEVICE_CONNECTION_LABEL.to_string(),
+        };
+
+        let auth_attempt: Option<(
+            String,
+            idevice::pairing_file::PairingFile,
+            Box<dyn IdeviceProvider>,
+            LockdownClient,
+            bool,
+        )> = tokio::time::timeout(connect_budget, async {
+            let mut lockdown = LockdownClient::connect(&probe_provider).await.ok()?;
+
+            if let Some(ref udid) = direct_udid {
+                let legacy = lockdown.start_session(&bootstrap_pairing).await.ok()?;
+                return Some((
+                    udid.clone(),
+                    bootstrap_pairing.clone(),
+                    Box::new(probe_provider) as Box<dyn IdeviceProvider>,
+                    lockdown,
+                    legacy,
+                ));
+            }
+
+            // Unmapped MAC (first run after upgrade or rotated Private Wi-Fi Address): inspect
+            // unauthenticated Lockdown `DeviceName` / `ProductType` to select the exact pair record.
+            let pre_name = lockdown
+                .get_value(Some("DeviceName"), None)
+                .await
+                .ok()
+                .and_then(|v| serde_json::to_value(&v).ok())
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let pre_product = lockdown
+                .get_value(Some("ProductType"), None)
+                .await
+                .ok()
+                .and_then(|v| serde_json::to_value(&v).ok())
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+
+            let candidate_udids = resolve_candidate_udids_for_bonjour(
+                endpoint.wifi_mac.as_deref(),
+                pre_name.as_deref(),
+                pre_product.as_deref(),
+                known_records,
+                already_polled_udids,
+            );
+
+            let mut open_lockdown = Some(lockdown);
+            for cand_udid in candidate_udids {
+                let pair_file = if cand_udid == bootstrap_udid {
+                    bootstrap_pairing.clone()
+                } else {
+                    match fetch_pairing_file_from_usbmuxd(&addr, &cand_udid).await {
+                        Some(pf) => pf,
+                        None => continue,
+                    }
+                };
+                let cand_provider = TcpProvider {
+                    addr: ip,
+                    scope_id,
+                    pairing_file: pair_file.clone(),
+                    label: IDEVICE_CONNECTION_LABEL.to_string(),
+                };
+                let mut cand_lockdown = match open_lockdown.take() {
+                    Some(existing) => existing,
+                    None => match LockdownClient::connect(&cand_provider).await {
+                        Ok(l) => l,
+                        Err(_) => return None,
+                    },
+                };
+                if let Ok(legacy) = cand_lockdown.start_session(&pair_file).await {
+                    return Some((
+                        cand_udid,
+                        pair_file,
+                        Box::new(cand_provider) as Box<dyn IdeviceProvider>,
+                        cand_lockdown,
+                        legacy,
+                    ));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((udid, pairing_file, provider, lockdown, legacy)) = auth_attempt {
+            let wifi_outcome = WifiSyncEnablementOutcome {
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+            };
+            return query_authenticated_lockdown_bundle(
+                udid,
+                TransportKind::WifiLockdown,
+                endpoint.wifi_mac,
+                wifi_outcome,
+                pairing_file,
+                provider,
+                lockdown,
+                legacy,
+                deadline,
+                watch_names,
+            )
+            .await;
+        }
+    }
+
+    None
+}
+
+#[cfg(feature = "idevice-backend")]
 async fn poll_single_usbmuxd_device(
     device: idevice::usbmuxd::UsbmuxdDevice,
     addr: idevice::usbmuxd::UsbmuxdAddr,
     network_scope_id: Option<u32>,
+    wifi_mac: Option<String>,
     auto_enable_wifi_sync: bool,
     connect_budget: Duration,
     deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Option<PolledIosBundle> {
     use idevice::IdeviceService;
-    use idevice::companion_proxy::CompanionProxy;
-    use idevice::diagnostics_relay::DiagnosticsRelayClient;
     use idevice::lockdown::LockdownClient;
     use idevice::provider::{IdeviceProvider, TcpProvider};
 
@@ -1609,6 +2264,38 @@ async fn poll_single_usbmuxd_device(
         },
         _ => return None,
     };
+
+    query_authenticated_lockdown_bundle(
+        udid,
+        transport,
+        wifi_mac,
+        wifi_outcome,
+        pairing_file,
+        provider,
+        lockdown,
+        legacy,
+        deadline,
+        watch_names,
+    )
+    .await
+}
+
+#[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
+async fn query_authenticated_lockdown_bundle(
+    udid: String,
+    transport: TransportKind,
+    wifi_mac: Option<String>,
+    wifi_outcome: WifiSyncEnablementOutcome,
+    pairing_file: idevice::pairing_file::PairingFile,
+    provider: Box<dyn idevice::provider::IdeviceProvider>,
+    mut lockdown: idevice::lockdown::LockdownClient,
+    legacy: bool,
+    deadline: tokio::time::Instant,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+) -> Option<PolledIosBundle> {
+    use idevice::companion_proxy::CompanionProxy;
+    use idevice::diagnostics_relay::DiagnosticsRelayClient;
 
     let display_name = lockdown
         .get_value(Some("DeviceName"), None)
@@ -1900,6 +2587,7 @@ async fn poll_single_usbmuxd_device(
         udid,
         display_name: normalized_display_name,
         product_type,
+        wifi_mac,
         category,
         last_transport: transport,
         wifi_sync_enabled: wifi_outcome.wifi_sync_enabled,
@@ -2185,6 +2873,7 @@ mod tests {
                 udid: "00008110-test".to_string(),
                 display_name: "Test iPhone".to_string(),
                 product_type: Some("iPhone14,3".to_string()),
+                wifi_mac: None,
                 category: DeviceCategory::Phone,
                 last_transport: TransportKind::UsbWired,
                 wifi_sync_enabled: true,
@@ -2431,5 +3120,183 @@ mod tests {
             resolve_candidate_connect_budget(Duration::from_millis(900), 2),
             Duration::from_millis(450)
         );
+    }
+
+    #[test]
+    fn parses_usbmuxd_list_devices_metadata_scopes_and_wifi_macs() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>DeviceList</key>
+  <array>
+    <dict>
+      <key>DeviceID</key>
+      <integer>109</integer>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key>
+        <string>Network</string>
+        <key>EscapedFullServiceName</key>
+        <string>AA:E4:F2:B5:32:9E@fe80::a8e4:f2ff:feb5:329e-supportsRP-26._apple-mobdev2._tcp.local.</string>
+        <key>InterfaceIndex</key>
+        <integer>16</integer>
+        <key>SerialNumber</key>
+        <string>00008110-001C5D9C0A46801E</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>DeviceID</key>
+      <integer>12</integer>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key>
+        <string>USB</string>
+        <key>SerialNumber</key>
+        <string>00008103-001E193214D0801E</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>"#;
+
+        let meta = parse_usbmuxd_list_devices_metadata(xml);
+        assert_eq!(meta.scopes.get(&109), Some(&16));
+        assert_eq!(
+            meta.wifi_macs_by_device_id.get(&109).map(String::as_str),
+            Some("aa:e4:f2:b5:32:9e")
+        );
+        assert_eq!(
+            meta.wifi_macs_by_udid
+                .get("00008110-001C5D9C0A46801E")
+                .map(String::as_str),
+            Some("aa:e4:f2:b5:32:9e")
+        );
+        assert!(!meta.wifi_macs_by_device_id.contains_key(&12));
+    }
+
+    #[test]
+    fn resolves_bonjour_candidate_udids_across_mac_and_metadata_tiers() {
+        let records = vec![
+            IdeviceOnboardingRecord {
+                udid: "00008110-iphone".to_string(),
+                display_name: "鏡妖的iPhone".to_string(),
+                product_type: Some("iPhone14,3".to_string()),
+                wifi_mac: Some("aa:e4:f2:b5:32:9e".to_string()),
+                category: DeviceCategory::Phone,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 1,
+                last_seen_unix: 1_000,
+                presence: PresenceState::Online,
+            },
+            IdeviceOnboardingRecord {
+                udid: "00008103-ipad-air".to_string(),
+                display_name: "鏡妖的iPad Air".to_string(),
+                product_type: Some("iPad13,16".to_string()),
+                wifi_mac: None,
+                category: DeviceCategory::Tablet,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 0,
+                last_seen_unix: 900,
+                presence: PresenceState::Asleep,
+            },
+            IdeviceOnboardingRecord {
+                udid: "00008120-ipad-pro".to_string(),
+                display_name: "Studio iPad".to_string(),
+                product_type: Some("iPad14,3".to_string()),
+                wifi_mac: None,
+                category: DeviceCategory::Tablet,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 0,
+                last_seen_unix: 800,
+                presence: PresenceState::Asleep,
+            },
+        ];
+
+        let mut already_polled = BTreeSet::new();
+        already_polled.insert("00008110-iphone".to_string());
+
+        // Legacy cache entry without `wifi_mac` matches exact `(DeviceName, ProductType)` first
+        // even when the device reports a non-breaking space in `DeviceName`, and excludes iPhone.
+        let ipad_ranked = resolve_candidate_udids_for_bonjour(
+            Some("b6:48:27:ca:73:f8"),
+            Some("鏡妖的iPad\u{00A0}Air"),
+            Some("iPad13,16"),
+            &records,
+            &already_polled,
+        );
+        assert_eq!(
+            ipad_ranked,
+            vec![
+                "00008103-ipad-air".to_string(),
+                "00008120-ipad-pro".to_string()
+            ]
+        );
+
+        // Exact MAC match takes Tier 1 precedence over metadata.
+        let mac_ranked = resolve_candidate_udids_for_bonjour(
+            Some("AA:E4:F2:B5:32:9E"),
+            None,
+            None,
+            &records,
+            &BTreeSet::new(),
+        );
+        assert_eq!(mac_ranked, vec!["00008110-iphone".to_string()]);
+    }
+
+    #[test]
+    fn filters_unpolled_bonjour_endpoints_and_keeps_locked_ipad_only() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let iphone_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 118, 5));
+        let iphone_v6 = IpAddr::V6("fe80::3:adf7:3543:1207".parse::<Ipv6Addr>().unwrap());
+        let ipad_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 118, 90));
+        let ipad_v6 = IpAddr::V6("fe80::8ab:df6d:23dc:43ef".parse::<Ipv6Addr>().unwrap());
+
+        let endpoints = vec![
+            BonjourMobileEndpoint {
+                service_name: "aa:e4:f2:b5:32:9e@fe80::1".to_string(),
+                wifi_mac: Some("aa:e4:f2:b5:32:9e".to_string()),
+                interface_index: 16,
+                addresses: vec![iphone_v4, iphone_v6],
+            },
+            BonjourMobileEndpoint {
+                service_name: "b6:48:27:ca:73:f8@fe80::2".to_string(),
+                wifi_mac: Some("b6:48:27:ca:73:f8".to_string()),
+                interface_index: 16,
+                addresses: vec![ipad_v6],
+            },
+            BonjourMobileEndpoint {
+                service_name: "b6:48:27:ca:73:f8@fe80::2".to_string(),
+                wifi_mac: Some("B6:48:27:CA:73:F8".to_string()),
+                interface_index: 0,
+                addresses: vec![ipad_v4],
+            },
+        ];
+
+        let mut usbmuxd_ips = BTreeSet::new();
+        usbmuxd_ips.insert(iphone_v6);
+        let mut usbmuxd_macs = BTreeSet::new();
+        usbmuxd_macs.insert("aa:e4:f2:b5:32:9e".to_string());
+        let mut usbmuxd_udids = BTreeSet::new();
+        usbmuxd_udids.insert("00008110-iphone".to_string());
+
+        let filtered = filter_unpolled_bonjour_endpoints(
+            endpoints,
+            &usbmuxd_ips,
+            &usbmuxd_macs,
+            &usbmuxd_udids,
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].wifi_mac.as_deref(), Some("b6:48:27:ca:73:f8"));
+        assert_eq!(filtered[0].interface_index, 16);
+        assert_eq!(filtered[0].addresses, vec![ipad_v4, ipad_v6]);
     }
 }
