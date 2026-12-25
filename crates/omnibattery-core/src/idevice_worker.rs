@@ -151,6 +151,11 @@ pub struct IdeviceOnboardingRecord {
     /// (used for direct pair-record lookup when `usbmuxd` drops locked Wi-Fi devices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_mac: Option<String>,
+    /// Optional last verified unicast LAN IP address (IPv4 or non-link-local IPv6) used as a
+    /// direct Lockdown fallback when a locked device temporarily disappears from mDNS/Bonjour
+    /// `_apple-mobdev2._tcp` advertisements while still answering TCP port `62078`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_ip: Option<String>,
     /// Semantic hardware category (`phone`, `tablet`, or `watch`).
     pub category: DeviceCategory,
     /// Most recently observed `usbmuxd` transport (`usb_wired` or `wifi_lockdown`).
@@ -921,6 +926,117 @@ pub fn resolve_candidate_udids_for_bonjour(
     ranked
 }
 
+/// Unicast cached-IP fallback target for a known Wi-Fi Sync device that is temporarily absent
+/// from both `usbmuxd` and Bonjour `_apple-mobdev2._tcp` advertisements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedIpFallbackTarget {
+    /// Apple device UDID whose host pairing record will authenticate the direct Lockdown session.
+    pub udid: String,
+    /// Last verified unicast LAN IP address (IPv4 or non-link-local IPv6).
+    pub ip: IpAddr,
+    /// Optional lowercase LAN Wi-Fi MAC preserved from onboarding metadata.
+    pub wifi_mac: Option<String>,
+}
+
+/// Per-device exponential backoff state for [`CachedIpFallbackTarget`] probes so truly off-LAN
+/// or deep-radio-off devices do not repeatedly block polling sweeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CachedIpBackoffState {
+    /// Number of consecutive failed cached-IP probes since the last live reading.
+    pub consecutive_failures: u32,
+    /// Earliest Unix timestamp (seconds) at which the next cached-IP probe is allowed.
+    pub next_retry_unix: u64,
+}
+
+/// Returns `true` when `ip` is a routable unicast LAN address safe to persist and probe across
+/// sweeps without an interface-specific BSD `scope_id`.
+pub fn is_cacheable_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ipv6_link_local(v6)
+        }
+    }
+}
+
+/// Computes the cooldown duration (in seconds) after `consecutive_failures` cached-IP misses:
+/// 1st miss -> `0s` (retry on next sweep to mask transient DTIM/mDNS drops), 2nd -> `120s`,
+/// 3rd -> `300s`, 4th+ -> `600s`.
+pub fn cached_ip_backoff_cooldown_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => 0,
+        2 => 120,
+        3 => 300,
+        _ => 600,
+    }
+}
+
+/// Records a failed cached-IP probe for `udid` at `now_unix`, advancing its cooldown schedule.
+pub fn record_cached_ip_failure(
+    backoff: &mut BTreeMap<String, CachedIpBackoffState>,
+    udid: String,
+    now_unix: u64,
+) {
+    let entry = backoff.entry(udid).or_default();
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    let cooldown = cached_ip_backoff_cooldown_secs(entry.consecutive_failures);
+    entry.next_retry_unix = now_unix.saturating_add(cooldown);
+}
+
+/// Selects known Wi-Fi Sync devices eligible for direct unicast Lockdown probing on their last
+/// verified LAN IP when temporarily absent from both `usbmuxd` and Bonjour discovery.
+pub fn select_cached_ip_fallback_targets(
+    known_onboarding: &BTreeMap<String, IdeviceOnboardingRecord>,
+    covered_udids: &BTreeSet<String>,
+    covered_ips: &BTreeSet<IpAddr>,
+    backoff: &BTreeMap<String, CachedIpBackoffState>,
+    now_unix: u64,
+) -> Vec<CachedIpFallbackTarget> {
+    let mut targets = Vec::new();
+    for (udid, rec) in known_onboarding {
+        if udid.trim().is_empty() || covered_udids.contains(udid) || !rec.wifi_sync_enabled {
+            continue;
+        }
+        if rec.last_seen_unix > 0
+            && now_unix.saturating_sub(rec.last_seen_unix)
+                > crate::idevice_cache::IDEVICE_STALE_EXPIRY_SECS
+        {
+            continue;
+        }
+        let Some(ip) = rec
+            .last_known_ip
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            .filter(|&ip| is_cacheable_lan_ip(ip))
+        else {
+            continue;
+        };
+        if covered_ips.contains(&ip) {
+            continue;
+        }
+        if let Some(state) = backoff.get(udid)
+            && now_unix < state.next_retry_unix
+        {
+            continue;
+        }
+        targets.push(CachedIpFallbackTarget {
+            udid: udid.clone(),
+            ip,
+            wifi_mac: rec.wifi_mac.clone(),
+        });
+    }
+    targets
+}
+
 /// Filters Bonjour `_apple-mobdev2._tcp` endpoints down to devices not already represented in the
 /// current `usbmuxd` `ListDevices` snapshot (for example locked iPads rejected by `usbmuxd`'s
 /// `heartbeat` preflight with `kAMDPasswordProtectedError`), merging duplicate multi-interface
@@ -1268,6 +1384,7 @@ pub fn spawn_idevice_worker_with_shared(
             runtime.block_on(async move {
                 let mut watch_trackers: BTreeMap<String, WatchChargingTracker> = BTreeMap::new();
                 let mut stale_watch_proxy_udids: BTreeSet<String> = BTreeSet::new();
+                let mut cached_ip_backoff: BTreeMap<String, CachedIpBackoffState> = BTreeMap::new();
                 let watch_names: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(
                     cache_store
                         .entries()
@@ -1299,6 +1416,7 @@ pub fn spawn_idevice_worker_with_shared(
                     let known_onboarding = cache_store.onboarding_entries().clone();
                     let known_watch_proxies = cache_store.watch_proxy_entries().clone();
                     let stale_proxies_snapshot = stale_watch_proxy_udids.clone();
+                    let sweep_now = unix_now();
                     let polled_opt = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => None,
@@ -1311,6 +1429,8 @@ pub fn spawn_idevice_worker_with_shared(
                             known_onboarding,
                             known_watch_proxies,
                             stale_proxies_snapshot,
+                            &cached_ip_backoff,
+                            sweep_now,
                         ) => Some(polled),
                     };
 
@@ -1320,8 +1440,21 @@ pub fn spawn_idevice_worker_with_shared(
                             live_onboarding,
                             learned_watch_proxies,
                             newly_stale_proxies,
+                            attempted_cached_ip_udids,
                         )) => {
                             let now = unix_now();
+                            let polled_udids: BTreeSet<String> = live_onboarding
+                                .iter()
+                                .map(|rec| rec.udid.clone())
+                                .collect();
+                            for udid in &polled_udids {
+                                cached_ip_backoff.remove(udid);
+                            }
+                            for udid in attempted_cached_ip_udids {
+                                if !polled_udids.contains(&udid) {
+                                    record_cached_ip_failure(&mut cached_ip_backoff, udid, now);
+                                }
+                            }
                             for udid in newly_stale_proxies {
                                 stale_watch_proxy_udids.insert(udid);
                             }
@@ -1332,6 +1465,8 @@ pub fn spawn_idevice_worker_with_shared(
                             cache_store.merge_onboarding_records(live_onboarding);
                             let resolved =
                                 cache_store.resolve_cached_idevice_snapshots(live_devices, now);
+                            cached_ip_backoff
+                                .retain(|udid, _| cache_store.onboarding_entries().contains_key(udid));
                             if let Ok(mut guard) = onboarding_for_thread.lock() {
                                 *guard = cache_store.onboarding_entries().clone();
                             }
@@ -1670,6 +1805,7 @@ enum PollTarget {
         extra_network_addrs: Vec<(IpAddr, Option<u32>)>,
     },
     Bonjour(BonjourMobileEndpoint),
+    CachedIp(CachedIpFallbackTarget),
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -1697,10 +1833,13 @@ async fn poll_usbmuxd_once(
     known_onboarding: BTreeMap<String, IdeviceOnboardingRecord>,
     known_watch_proxies: BTreeMap<String, WatchProxyEndpoint>,
     stale_watch_proxy_udids: BTreeSet<String>,
+    cached_ip_backoff: &BTreeMap<String, CachedIpBackoffState>,
+    sweep_now_unix: u64,
 ) -> (
     Vec<UnifiedDeviceSnapshot>,
     Vec<IdeviceOnboardingRecord>,
     Vec<WatchProxyEndpoint>,
+    Vec<String>,
     Vec<String>,
 ) {
     let addr = idevice::usbmuxd::UsbmuxdAddr::default();
@@ -1824,8 +1963,41 @@ async fn poll_usbmuxd_once(
         &usbmuxd_udids,
         &known_onboarding,
     );
+    let mut covered_udids = usbmuxd_udids.clone();
+    let mut covered_ips = usbmuxd_ips.clone();
+    for ep in &unpolled_bonjour {
+        for &ip in &ep.addresses {
+            covered_ips.insert(ip);
+        }
+        if let Some(mac) = ep.wifi_mac.as_deref() {
+            for (udid, rec) in &known_onboarding {
+                if rec
+                    .wifi_mac
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(mac))
+                {
+                    covered_udids.insert(udid.clone());
+                }
+            }
+        }
+    }
     for ep in unpolled_bonjour {
         targets.push(PollTarget::Bonjour(ep));
+    }
+
+    let cached_ip_targets = select_cached_ip_fallback_targets(
+        &known_onboarding,
+        &covered_udids,
+        &covered_ips,
+        cached_ip_backoff,
+        sweep_now_unix,
+    );
+    let attempted_cached_ip_udids: Vec<String> = cached_ip_targets
+        .iter()
+        .map(|target| target.udid.clone())
+        .collect();
+    for target in cached_ip_targets {
+        targets.push(PollTarget::CachedIp(target));
     }
 
     let known_records_vec: Arc<Vec<IdeviceOnboardingRecord>> =
@@ -1868,6 +2040,17 @@ async fn poll_usbmuxd_once(
                         addr_clone,
                         &known_records_clone,
                         &usbmuxd_udids_clone,
+                        device_deadline,
+                        watch_names_clone,
+                        &known_watch_proxies_clone,
+                        &stale_watch_proxies_clone,
+                    )
+                    .await
+                }
+                PollTarget::CachedIp(cached_target) => {
+                    poll_cached_ip_device(
+                        cached_target,
+                        addr_clone,
                         device_deadline,
                         watch_names_clone,
                         &known_watch_proxies_clone,
@@ -1926,7 +2109,13 @@ async fn poll_usbmuxd_once(
             }
         }
     }
-    (snapshots, onboarding, learned_watch_proxies, stale_proxies)
+    (
+        snapshots,
+        onboarding,
+        learned_watch_proxies,
+        stale_proxies,
+        attempted_cached_ip_udids,
+    )
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -2574,10 +2763,12 @@ async fn poll_bonjour_device_endpoint(
                 wifi_sync_enabled: true,
                 wifi_sync_enable_attempted: false,
             };
+            let last_known_ip = is_cacheable_lan_ip(ip).then(|| ip.to_string());
             return query_authenticated_lockdown_bundle(
                 udid,
                 TransportKind::WifiLockdown,
                 endpoint.wifi_mac,
+                last_known_ip,
                 wifi_outcome,
                 &addr,
                 pairing_file,
@@ -2594,6 +2785,85 @@ async fn poll_bonjour_device_endpoint(
     }
 
     None
+}
+
+#[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
+async fn poll_cached_ip_device(
+    target: CachedIpFallbackTarget,
+    addr: idevice::usbmuxd::UsbmuxdAddr,
+    deadline: tokio::time::Instant,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    known_watch_proxies: &BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: &BTreeSet<String>,
+) -> Option<PolledIosBundle> {
+    use idevice::IdeviceService;
+    use idevice::lockdown::LockdownClient;
+    use idevice::provider::{IdeviceProvider, TcpProvider};
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+
+    let pairing_file = tokio::time::timeout(
+        Duration::from_millis(400).min(remaining),
+        fetch_pairing_file_from_usbmuxd(&addr, &target.udid),
+    )
+    .await
+    .ok()??;
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+
+    let tcp_provider = TcpProvider {
+        addr: target.ip,
+        scope_id: None,
+        pairing_file: pairing_file.clone(),
+        label: IDEVICE_CONNECTION_LABEL.to_string(),
+    };
+
+    // Keep the unicast connect + TLS StartSession budget tight so off-LAN or deep-sleep devices
+    // fail quickly while still allowing locked Wi-Fi DTIM wakeups (typically ~10-200ms). Mutual
+    // TLS authentication against `target.udid`'s pairing file guarantees DHCP IP reassignment can
+    // never misattribute another device's battery reading.
+    let connect_budget = Duration::from_millis(1_500).min(remaining);
+    let (provider, lockdown, legacy): (Box<dyn IdeviceProvider>, LockdownClient, bool) =
+        tokio::time::timeout(connect_budget, async {
+            let mut lockdown = LockdownClient::connect(&tcp_provider).await.ok()?;
+            let legacy = lockdown.start_session(&pairing_file).await.ok()?;
+            Some((
+                Box::new(tcp_provider) as Box<dyn IdeviceProvider>,
+                lockdown,
+                legacy,
+            ))
+        })
+        .await
+        .ok()??;
+
+    let wifi_outcome = WifiSyncEnablementOutcome {
+        wifi_sync_enabled: true,
+        wifi_sync_enable_attempted: false,
+    };
+    query_authenticated_lockdown_bundle(
+        target.udid,
+        TransportKind::WifiLockdown,
+        target.wifi_mac,
+        Some(target.ip.to_string()),
+        wifi_outcome,
+        &addr,
+        pairing_file,
+        provider,
+        lockdown,
+        legacy,
+        deadline,
+        watch_names,
+        known_watch_proxies,
+        stale_watch_proxy_udids,
+    )
+    .await
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -2621,6 +2891,12 @@ async fn poll_single_usbmuxd_device(
     };
 
     let connection_type = device.connection_type.clone();
+    let last_known_ip = match &connection_type {
+        idevice::usbmuxd::Connection::Network(ip) if is_cacheable_lan_ip(*ip) => {
+            Some(ip.to_string())
+        }
+        _ => None,
+    };
     let udid = device.udid.clone();
 
     // Bound only the initial pair-record + TCP/USB Lockdown handshake by `connect_budget` so
@@ -2717,6 +2993,7 @@ async fn poll_single_usbmuxd_device(
         udid,
         transport,
         wifi_mac,
+        last_known_ip,
         wifi_outcome,
         &addr,
         pairing_file,
@@ -2737,6 +3014,7 @@ async fn query_authenticated_lockdown_bundle(
     udid: String,
     transport: TransportKind,
     wifi_mac: Option<String>,
+    last_known_ip: Option<String>,
     wifi_outcome: WifiSyncEnablementOutcome,
     usbmuxd_addr: &idevice::usbmuxd::UsbmuxdAddr,
     pairing_file: idevice::pairing_file::PairingFile,
@@ -3263,6 +3541,7 @@ async fn query_authenticated_lockdown_bundle(
         display_name: normalized_display_name,
         product_type,
         wifi_mac,
+        last_known_ip,
         category,
         last_transport: transport,
         wifi_sync_enabled: wifi_outcome.wifi_sync_enabled,
@@ -3551,6 +3830,7 @@ mod tests {
                 display_name: "Test iPhone".to_string(),
                 product_type: Some("iPhone14,3".to_string()),
                 wifi_mac: None,
+                last_known_ip: None,
                 category: DeviceCategory::Phone,
                 last_transport: TransportKind::UsbWired,
                 wifi_sync_enabled: true,
@@ -3859,6 +4139,7 @@ mod tests {
                 display_name: "鏡妖的iPhone".to_string(),
                 product_type: Some("iPhone14,3".to_string()),
                 wifi_mac: Some("aa:e4:f2:b5:32:9e".to_string()),
+                last_known_ip: Some("192.168.118.5".to_string()),
                 category: DeviceCategory::Phone,
                 last_transport: TransportKind::WifiLockdown,
                 wifi_sync_enabled: true,
@@ -3872,6 +4153,7 @@ mod tests {
                 display_name: "鏡妖的iPad Air".to_string(),
                 product_type: Some("iPad13,16".to_string()),
                 wifi_mac: None,
+                last_known_ip: None,
                 category: DeviceCategory::Tablet,
                 last_transport: TransportKind::WifiLockdown,
                 wifi_sync_enabled: true,
@@ -3885,6 +4167,7 @@ mod tests {
                 display_name: "Studio iPad".to_string(),
                 product_type: Some("iPad14,3".to_string()),
                 wifi_mac: None,
+                last_known_ip: None,
                 category: DeviceCategory::Tablet,
                 last_transport: TransportKind::WifiLockdown,
                 wifi_sync_enabled: true,
@@ -4092,5 +4375,142 @@ mod tests {
         assert_eq!(discharging.display_name, "Apple Watch");
         assert_eq!(discharging.charging_state, ChargingState::Discharging);
         assert_eq!(discharging.charging_confirmed_at_unix, None);
+    }
+
+    #[test]
+    fn validates_cacheable_lan_ips_and_rejects_link_local_or_loopback() {
+        assert!(is_cacheable_lan_ip("192.168.118.90".parse().unwrap()));
+        assert!(is_cacheable_lan_ip("10.0.0.42".parse().unwrap()));
+        assert!(is_cacheable_lan_ip("fd00::1234".parse().unwrap()));
+
+        assert!(!is_cacheable_lan_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("0.0.0.0".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("169.254.10.20".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("255.255.255.255".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("224.0.0.251".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("fe80::b448:27ff:feca:73f8".parse().unwrap()));
+        assert!(!is_cacheable_lan_ip("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn selects_cached_ip_fallback_targets_and_enforces_exponential_backoff() {
+        let now = 50_000u64;
+        let mut onboarding = BTreeMap::new();
+        onboarding.insert(
+            "00008103-ipad".to_string(),
+            IdeviceOnboardingRecord {
+                udid: "00008103-ipad".to_string(),
+                display_name: "iPad Air".to_string(),
+                product_type: Some("iPad13,16".to_string()),
+                wifi_mac: Some("b6:48:27:ca:73:f8".to_string()),
+                last_known_ip: Some("192.168.118.90".to_string()),
+                category: DeviceCategory::Tablet,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 0,
+                last_seen_unix: now - 180,
+                presence: PresenceState::Asleep,
+            },
+        );
+        onboarding.insert(
+            "00008110-iphone".to_string(),
+            IdeviceOnboardingRecord {
+                udid: "00008110-iphone".to_string(),
+                display_name: "iPhone".to_string(),
+                product_type: Some("iPhone14,3".to_string()),
+                wifi_mac: Some("aa:e4:f2:b5:32:9e".to_string()),
+                last_known_ip: Some("192.168.118.5".to_string()),
+                category: DeviceCategory::Phone,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 1,
+                last_seen_unix: now - 60,
+                presence: PresenceState::Online,
+            },
+        );
+        onboarding.insert(
+            "00008199-stale".to_string(),
+            IdeviceOnboardingRecord {
+                udid: "00008199-stale".to_string(),
+                display_name: "Old iPad".to_string(),
+                product_type: None,
+                wifi_mac: None,
+                last_known_ip: Some("192.168.118.99".to_string()),
+                category: DeviceCategory::Tablet,
+                last_transport: TransportKind::WifiLockdown,
+                wifi_sync_enabled: true,
+                wifi_sync_enable_attempted: false,
+                paired_watch_count: 0,
+                last_seen_unix: 100, // > 6h stale
+                presence: PresenceState::Offline,
+            },
+        );
+
+        let mut covered_udids = BTreeSet::new();
+        covered_udids.insert("00008110-iphone".to_string());
+        let covered_ips = BTreeSet::new();
+        let mut backoff = BTreeMap::new();
+
+        // Only the unpolled non-stale iPad is selected.
+        let targets = select_cached_ip_fallback_targets(
+            &onboarding,
+            &covered_udids,
+            &covered_ips,
+            &backoff,
+            now,
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].udid, "00008103-ipad");
+        assert_eq!(targets[0].ip, "192.168.118.90".parse::<IpAddr>().unwrap());
+
+        // 1st failure has 0s cooldown (allows immediate next-sweep retry).
+        record_cached_ip_failure(&mut backoff, "00008103-ipad".to_string(), now);
+        assert_eq!(backoff["00008103-ipad"].consecutive_failures, 1);
+        assert_eq!(backoff["00008103-ipad"].next_retry_unix, now);
+        assert_eq!(
+            select_cached_ip_fallback_targets(
+                &onboarding,
+                &covered_udids,
+                &covered_ips,
+                &backoff,
+                now,
+            )
+            .len(),
+            1
+        );
+
+        // 2nd failure triggers 120s cooldown.
+        record_cached_ip_failure(&mut backoff, "00008103-ipad".to_string(), now + 60);
+        assert_eq!(backoff["00008103-ipad"].consecutive_failures, 2);
+        assert_eq!(backoff["00008103-ipad"].next_retry_unix, now + 180);
+        assert!(
+            select_cached_ip_fallback_targets(
+                &onboarding,
+                &covered_udids,
+                &covered_ips,
+                &backoff,
+                now + 120,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            select_cached_ip_fallback_targets(
+                &onboarding,
+                &covered_udids,
+                &covered_ips,
+                &backoff,
+                now + 180,
+            )
+            .len(),
+            1
+        );
+
+        // 3rd -> 300s, 4th -> 600s cap.
+        record_cached_ip_failure(&mut backoff, "00008103-ipad".to_string(), now + 180);
+        assert_eq!(backoff["00008103-ipad"].next_retry_unix, now + 480);
+        record_cached_ip_failure(&mut backoff, "00008103-ipad".to_string(), now + 480);
+        assert_eq!(backoff["00008103-ipad"].next_retry_unix, now + 1_080);
     }
 }

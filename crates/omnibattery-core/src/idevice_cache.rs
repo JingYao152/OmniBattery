@@ -283,6 +283,9 @@ impl IdeviceCacheStore {
                 if rec.wifi_mac.is_none() {
                     rec.wifi_mac = prev.wifi_mac.clone();
                 }
+                if rec.last_known_ip.is_none() {
+                    rec.last_known_ip = prev.last_known_ip.clone();
+                }
             }
             let changed = match self.onboarding.get(&rec.udid) {
                 None => true,
@@ -290,6 +293,7 @@ impl IdeviceCacheStore {
                     prev.display_name != rec.display_name
                         || prev.product_type != rec.product_type
                         || prev.wifi_mac != rec.wifi_mac
+                        || prev.last_known_ip != rec.last_known_ip
                         || prev.category != rec.category
                         || prev.last_transport != rec.last_transport
                         || prev.wifi_sync_enabled != rec.wifi_sync_enabled
@@ -765,6 +769,7 @@ mod tests {
             display_name: "iPad Air".to_string(),
             product_type: Some("iPad13,16".to_string()),
             wifi_mac: Some("b6:48:27:ca:73:f8".to_string()),
+            last_known_ip: Some("192.168.118.90".to_string()),
             category: DeviceCategory::Tablet,
             last_transport: TransportKind::WifiLockdown,
             wifi_sync_enabled: true,
@@ -781,6 +786,7 @@ mod tests {
             display_name: "iPad Air".to_string(),
             product_type: None,
             wifi_mac: None,
+            last_known_ip: None,
             category: DeviceCategory::Tablet,
             last_transport: TransportKind::UsbWired,
             wifi_sync_enabled: true,
@@ -794,6 +800,7 @@ mod tests {
         let reloaded = IdeviceCacheStore::load(Some(path));
         let rec = reloaded.onboarding_entries().get("00008103-ipad").unwrap();
         assert_eq!(rec.wifi_mac.as_deref(), Some("b6:48:27:ca:73:f8"));
+        assert_eq!(rec.last_known_ip.as_deref(), Some("192.168.118.90"));
         assert_eq!(rec.product_type.as_deref(), Some("iPad13,16"));
         assert_eq!(rec.last_transport, TransportKind::UsbWired);
 
