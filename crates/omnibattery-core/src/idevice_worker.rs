@@ -350,6 +350,12 @@ pub fn parse_plist_bool(value: &Value) -> Option<bool> {
     None
 }
 
+/// Normalizes Apple device display names by replacing non-breaking spaces (`\u{00A0}`) with
+/// regular ASCII spaces and trimming leading and trailing whitespace.
+pub fn normalize_apple_display_name(raw: &str) -> String {
+    raw.replace('\u{00A0}', " ").trim().to_string()
+}
+
 /// Builds a normalized [`UnifiedDeviceSnapshot`] for an iPhone or iPad.
 pub fn build_ios_device_snapshot(
     udid: &str,
@@ -359,13 +365,14 @@ pub fn build_ios_device_snapshot(
     reading: IosBatteryReading,
     now_unix: u64,
 ) -> UnifiedDeviceSnapshot {
-    let title = if display_name.trim().is_empty() {
+    let normalized = normalize_apple_display_name(display_name);
+    let title = if normalized.is_empty() {
         match category {
             DeviceCategory::Tablet => "iPad".to_string(),
             _ => "iPhone".to_string(),
         }
     } else {
-        display_name.trim().to_string()
+        normalized
     };
 
     UnifiedDeviceSnapshot {
@@ -404,10 +411,11 @@ pub fn build_watch_device_snapshot(
         raw.live_power_event_seen,
         now_unix,
     );
-    let title = if raw.display_name.trim().is_empty() {
+    let normalized = normalize_apple_display_name(&raw.display_name);
+    let title = if normalized.is_empty() {
         "Apple Watch".to_string()
     } else {
-        raw.display_name.trim().to_string()
+        normalized
     };
 
     UnifiedDeviceSnapshot {
@@ -625,8 +633,67 @@ pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
     scopes
 }
 
+/// Returns `true` when a raw `usbmuxd` `Listen` XML plist message represents a `MessageType`
+/// `"Attached"` device arrival event (USB plug-in or Wi-Fi Bonjour wake-up).
+pub fn is_usbmuxd_attached_event_xml(xml: &str) -> bool {
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    let mut expecting_message_type = false;
+
+    while pos < bytes.len() {
+        let Some(rel_open) = xml[pos..].find('<') else {
+            break;
+        };
+        let open = pos + rel_open;
+        let Some(rel_close) = xml[open + 1..].find('>') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let tag = xml[open + 1..close].trim();
+        pos = close + 1;
+
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+
+        if tag == "key" {
+            if let Some(rel_end) = xml[pos..].find("</key>") {
+                let key_text = xml[pos..pos + rel_end].trim();
+                expecting_message_type = key_text == "MessageType";
+                pos += rel_end + "</key>".len();
+            }
+            continue;
+        }
+
+        if tag == "string" {
+            if let Some(rel_end) = xml[pos..].find("</string>") {
+                let val_text = xml[pos..pos + rel_end].trim();
+                if expecting_message_type {
+                    return val_text == "Attached";
+                }
+                pos += rel_end + "</string>".len();
+            }
+            expecting_message_type = false;
+            continue;
+        }
+
+        if !tag.starts_with('/') {
+            expecting_message_type = false;
+        }
+    }
+
+    false
+}
+
 fn unwrap_battery_dict(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     let obj = value.as_object()?;
+    // Prefer the top-level dictionary whenever it already exposes capacity keys: iOS
+    // `AppleSmartBattery` IORegistry dictionaries contain top-level `CurrentCapacity`,
+    // `IsCharging`, `ExternalConnected`, `FullyCharged`, and `Voltage`, alongside a nested
+    // `BatteryData` sub-dictionary that also has `CurrentCapacity` without `IsCharging`/`Voltage`.
+    if obj.contains_key("CurrentCapacity") || obj.contains_key("BatteryCurrentCapacity") {
+        return Some(obj);
+    }
     for nested_key in ["GasGauge", "AppleSmartBattery", "IORegistry", "BatteryData"] {
         if let Some(nested) = obj.get(nested_key).and_then(Value::as_object)
             && (nested.contains_key("CurrentCapacity")
@@ -823,6 +890,10 @@ pub fn spawn_idevice_worker_with_shared(
 
             runtime.block_on(async move {
                 let mut watch_trackers: BTreeMap<String, WatchChargingTracker> = BTreeMap::new();
+                let listen_handle = tokio::spawn(watch_usbmuxd_attachments(
+                    Arc::clone(&wake_for_thread),
+                    shutdown_rx.clone(),
+                ));
 
                 loop {
                     if *shutdown_rx.borrow() {
@@ -864,6 +935,8 @@ pub fn spawn_idevice_worker_with_shared(
                         _ = tokio::time::sleep(sleep_duration) => {}
                     }
                 }
+
+                listen_handle.abort();
             });
         })?;
 
@@ -1011,8 +1084,120 @@ fn usbmuxd_transport_priority(connection: &idevice::usbmuxd::Connection) -> u8 {
 }
 
 #[cfg(feature = "idevice-backend")]
+const MAX_USBMUXD_PLIST_BYTES: usize = 1024 * 1024;
+
+#[cfg(feature = "idevice-backend")]
+async fn read_usbmuxd_plist_xml<R: tokio::io::AsyncRead + Unpin>(sock: &mut R) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut resp_header = [0u8; 16];
+    sock.read_exact(&mut resp_header).await.ok()?;
+    let resp_len = u32::from_le_bytes(resp_header[0..4].try_into().unwrap_or([0; 4])) as usize;
+    if resp_len <= 16 || resp_len - 16 > MAX_USBMUXD_PLIST_BYTES {
+        return None;
+    }
+    let mut body = vec![0u8; resp_len - 16];
+    sock.read_exact(&mut body).await.ok()?;
+    String::from_utf8(body).ok()
+}
+
+/// Maintains a passive `/var/run/usbmuxd` `Listen` session so macOS `usbmuxd` continuously browses
+/// LAN `_apple-mobdev2._tcp` Bonjour advertisements and immediately wakes the polling worker when
+/// an iPhone or iPad wakes on Wi-Fi or attaches over USB.
+#[cfg(feature = "idevice-backend")]
+async fn watch_usbmuxd_attachments(
+    wake_notify: Arc<tokio::sync::Notify>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    const LISTEN_PLIST: &[u8] = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\"><dict>",
+        "<key>ClientVersionString</key><string>OmniBattery</string>",
+        "<key>MessageType</key><string>Listen</string>",
+        "<key>ProgName</key><string>OmniBattery</string>",
+        "<key>kLibUSBMuxVersion</key><integer>3</integer>",
+        "</dict></plist>"
+    )
+    .as_bytes();
+    const INITIAL_BURST_SUPPRESS: Duration = Duration::from_secs(1);
+    const ATTACH_DEBOUNCE: Duration = Duration::from_secs(5);
+    const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+
+    let addr = idevice::usbmuxd::UsbmuxdAddr::default();
+    let mut last_woke_at: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let sock_opt = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => None,
+            res = addr.to_socket() => res.ok(),
+        };
+
+        let Some(mut sock) = sock_opt else {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = tokio::time::sleep(RECONNECT_BACKOFF) => continue,
+            }
+        };
+
+        let total_len = (16 + LISTEN_PLIST.len()) as u32;
+        let mut header = [0u8; 16];
+        header[0..4].copy_from_slice(&total_len.to_le_bytes());
+        header[4..8].copy_from_slice(&1u32.to_le_bytes());
+        header[8..12].copy_from_slice(&8u32.to_le_bytes());
+        header[12..16].copy_from_slice(&0u32.to_le_bytes());
+
+        if sock.write_all(&header).await.is_err() || sock.write_all(LISTEN_PLIST).await.is_err() {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = tokio::time::sleep(RECONNECT_BACKOFF) => continue,
+            }
+        }
+
+        let subscribed_at = tokio::time::Instant::now();
+        loop {
+            let xml_opt = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                xml = read_usbmuxd_plist_xml(&mut sock) => xml,
+            };
+            let Some(xml) = xml_opt else {
+                break;
+            };
+            if is_usbmuxd_attached_event_xml(&xml) {
+                let now = tokio::time::Instant::now();
+                let past_initial_burst =
+                    now.saturating_duration_since(subscribed_at) >= INITIAL_BURST_SUPPRESS;
+                let past_debounce = last_woke_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= ATTACH_DEBOUNCE);
+                if past_initial_burst && past_debounce {
+                    last_woke_at = Some(now);
+                    wake_notify.notify_one();
+                }
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = tokio::time::sleep(RECONNECT_BACKOFF) => {}
+        }
+    }
+}
+
+#[cfg(feature = "idevice-backend")]
 async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> BTreeMap<u32, u32> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     const LIST_DEVICES_PLIST: &[u8] = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -1026,7 +1211,6 @@ async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> B
         "</dict></plist>"
     )
     .as_bytes();
-    const MAX_PLIST_BYTES: usize = 1024 * 1024;
 
     let Ok(mut sock) = addr.to_socket().await else {
         return BTreeMap::new();
@@ -1042,22 +1226,10 @@ async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> B
         return BTreeMap::new();
     }
 
-    let mut resp_header = [0u8; 16];
-    if sock.read_exact(&mut resp_header).await.is_err() {
-        return BTreeMap::new();
-    }
-    let resp_len = u32::from_le_bytes(resp_header[0..4].try_into().unwrap_or([0; 4])) as usize;
-    if resp_len <= 16 || resp_len - 16 > MAX_PLIST_BYTES {
-        return BTreeMap::new();
-    }
-    let mut body = vec![0u8; resp_len - 16];
-    if sock.read_exact(&mut body).await.is_err() {
-        return BTreeMap::new();
-    }
-    let Ok(xml) = std::str::from_utf8(&body) else {
+    let Some(xml) = read_usbmuxd_plist_xml(&mut sock).await else {
         return BTreeMap::new();
     };
-    parse_usbmuxd_list_devices_scopes(xml)
+    parse_usbmuxd_list_devices_scopes(&xml)
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -1197,6 +1369,26 @@ async fn open_service_from_lockdown<S: idevice::IdeviceService>(
         stream.start_session(pairing_file, legacy).await.ok()?;
     }
     S::from_stream(stream).await.ok()
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn query_companion_proxy_value(
+    lockdown: &mut idevice::lockdown::LockdownClient,
+    provider: &dyn idevice::provider::IdeviceProvider,
+    pairing_file: &idevice::pairing_file::PairingFile,
+    legacy: bool,
+    watch_udid: &str,
+    key: &str,
+) -> Option<Value> {
+    let mut proxy = open_service_from_lockdown::<idevice::companion_proxy::CompanionProxy>(
+        lockdown,
+        provider,
+        pairing_file,
+        legacy,
+    )
+    .await?;
+    let val = proxy.get_value(watch_udid, key).await.ok()?;
+    serde_json::to_value(&val).ok()
 }
 
 /// Concurrently executes `poll_fn` across `devices` on the current Tokio runtime, wrapping each
@@ -1396,76 +1588,117 @@ async fn poll_single_usbmuxd_device(
     });
 
     // Bound `companion_proxy` to the remaining device deadline minus a safety margin (capped at
-    // 1.5s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
+    // 2.2s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
     // an already-collected iPhone/iPad reading.
+    //
+    // Note: iOS `com.apple.companion_proxy` is a one-request-per-connection service — the daemon
+    // closes the TCP stream immediately after serving a single `GetDeviceRegistry` or
+    // `GetValueFromRegistry` command. Each command therefore opens a fresh service stream over the
+    // existing Lockdown session rather than reusing a closed stream.
     const WATCH_SAFETY_MARGIN: Duration = Duration::from_millis(250);
     let watch_budget = deadline
         .saturating_duration_since(tokio::time::Instant::now())
         .saturating_sub(WATCH_SAFETY_MARGIN)
-        .min(Duration::from_millis(1_500));
+        .min(Duration::from_millis(2_200));
 
-    let (watches, companion_timed_out) = if watch_budget.is_zero() {
+    let (watches, companion_timed_out) = if category != DeviceCategory::Phone || watch_budget.is_zero() {
         (Vec::new(), false)
     } else {
         match tokio::time::timeout(watch_budget, async {
             let mut found = Vec::new();
-            if let Some(mut proxy) = open_service_from_lockdown::<CompanionProxy>(
+            let watch_udids = match open_service_from_lockdown::<CompanionProxy>(
                 &mut lockdown,
                 &*provider,
                 &pairing_file,
                 legacy,
             )
             .await
-                && let Ok(watch_udids) = proxy.get_device_registry().await
             {
-                for watch_udid in watch_udids {
-                    if let Ok(active_val) = proxy.get_value(&watch_udid, "IsActive").await
-                        && let Ok(json_val) = serde_json::to_value(&active_val)
-                        && parse_plist_bool(&json_val) == Some(false)
-                    {
-                        continue;
-                    }
+                Some(mut registry_proxy) => registry_proxy
+                    .get_device_registry()
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
 
-                    let pct = match proxy
-                        .get_value(&watch_udid, "BatteryCurrentCapacity")
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::to_value(&v).ok())
-                        .and_then(|v| parse_strict_percentage(&v))
-                    {
-                        Some(p) => p,
-                        None => continue,
-                    };
-
-                    let raw_charging = proxy
-                        .get_value(&watch_udid, "BatteryIsCharging")
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::to_value(&v).ok())
-                        .and_then(|v| parse_plist_bool(&v))
-                        .unwrap_or(false);
-
-                    let watch_name = match proxy.get_value(&watch_udid, "DeviceName").await {
-                        Ok(v) => serde_json::to_value(&v)
-                            .ok()
-                            .and_then(|j| j.as_str().map(ToOwned::to_owned)),
-                        Err(_) => proxy
-                            .get_value(&watch_udid, "name")
-                            .await
-                            .ok()
-                            .and_then(|v| serde_json::to_value(&v).ok())
-                            .and_then(|j| j.as_str().map(ToOwned::to_owned)),
-                    }
-                    .unwrap_or_else(|| "Apple Watch".to_string());
-
-                    found.push(RawWatchReading {
-                        udid: watch_udid,
-                        display_name: watch_name,
-                        capacity_pct: pct,
-                        raw_companion_charging: raw_charging,
-                        live_power_event_seen: false,
-                    });
+            let check_active = watch_udids.len() > 1;
+            for watch_udid in watch_udids {
+                if check_active
+                    && let Some(active_val) = query_companion_proxy_value(
+                        &mut lockdown,
+                        &*provider,
+                        &pairing_file,
+                        legacy,
+                        &watch_udid,
+                        "IsActive",
+                    )
+                    .await
+                    && parse_plist_bool(&active_val) == Some(false)
+                {
+                    continue;
                 }
+
+                let pct = match query_companion_proxy_value(
+                    &mut lockdown,
+                    &*provider,
+                    &pairing_file,
+                    legacy,
+                    &watch_udid,
+                    "BatteryCurrentCapacity",
+                )
+                .await
+                .and_then(|v| parse_strict_percentage(&v))
+                {
+                    Some(p) => p,
+                    None => continue,
+                };
+
+                let raw_charging = query_companion_proxy_value(
+                    &mut lockdown,
+                    &*provider,
+                    &pairing_file,
+                    legacy,
+                    &watch_udid,
+                    "BatteryIsCharging",
+                )
+                .await
+                .and_then(|v| parse_plist_bool(&v))
+                .unwrap_or(false);
+
+                let watch_name = match query_companion_proxy_value(
+                    &mut lockdown,
+                    &*provider,
+                    &pairing_file,
+                    legacy,
+                    &watch_udid,
+                    "DeviceName",
+                )
+                .await
+                .and_then(|j| j.as_str().map(normalize_apple_display_name))
+                .filter(|s| !s.is_empty())
+                {
+                    Some(name) => name,
+                    None => query_companion_proxy_value(
+                        &mut lockdown,
+                        &*provider,
+                        &pairing_file,
+                        legacy,
+                        &watch_udid,
+                        "name",
+                    )
+                    .await
+                    .and_then(|j| j.as_str().map(normalize_apple_display_name))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Apple Watch".to_string()),
+                };
+
+                found.push(RawWatchReading {
+                    udid: watch_udid,
+                    display_name: watch_name,
+                    capacity_pct: pct,
+                    raw_companion_charging: raw_charging,
+                    live_power_event_seen: false,
+                });
             }
             found
         })
@@ -1488,14 +1721,15 @@ async fn poll_single_usbmuxd_device(
         }
     }
 
-    let normalized_display_name = if display_name.trim().is_empty() {
+    let normalized_name = normalize_apple_display_name(&display_name);
+    let normalized_display_name = if normalized_name.is_empty() {
         match category {
             DeviceCategory::Tablet => "iPad".to_string(),
             DeviceCategory::Watch => "Apple Watch".to_string(),
             _ => "iPhone".to_string(),
         }
     } else {
-        display_name.trim().to_string()
+        normalized_name
     };
 
     let onboarding = IdeviceOnboardingRecord {
@@ -1944,5 +2178,74 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn diagnostics_parser_preserves_top_level_charging_and_voltage_when_battery_data_nested() {
+        // Real iOS `AppleSmartBattery` IORegistry payloads expose top-level `CurrentCapacity`,
+        // `IsCharging`, `ExternalConnected`, `FullyCharged`, and `Voltage`, plus a nested
+        // `BatteryData` sub-dictionary that also contains `CurrentCapacity` without `IsCharging`
+        // or `Voltage`. The parser MUST keep top-level fields instead of descending into
+        // `BatteryData`.
+        let payload = json!({
+            "CurrentCapacity": 73,
+            "IsCharging": false,
+            "ExternalConnected": false,
+            "FullyCharged": false,
+            "Voltage": 3984,
+            "BatteryData": {
+                "CurrentCapacity": 73,
+                "FullyCharged": false
+            }
+        });
+        let parsed = parse_diagnostics_battery_json(&payload).unwrap();
+        assert_eq!(parsed.capacity_pct, 73);
+        assert_eq!(parsed.voltage_mv, Some(3984));
+        assert_eq!(parsed.charging_state, ChargingState::Discharging);
+        assert_eq!(parsed.source_driver, "idevice::diagnostics_relay");
+    }
+
+    #[test]
+    fn normalizes_non_breaking_space_in_watch_and_ios_display_names() {
+        let mut tracker = WatchChargingTracker::default();
+        let watch = build_watch_device_snapshot(
+            &RawWatchReading {
+                udid: "00008301-watch".to_string(),
+                display_name: "鏡妖的Apple\u{00A0}Watch".to_string(),
+                capacity_pct: 93,
+                raw_companion_charging: false,
+                live_power_event_seen: false,
+            },
+            &mut tracker,
+            1_798_181_000,
+        );
+        assert_eq!(watch.display_name, "鏡妖的Apple Watch");
+
+        let ios = build_ios_device_snapshot(
+            "00008110-ios",
+            "  User's\u{00A0}iPad Air  ",
+            DeviceCategory::Tablet,
+            TransportKind::WifiLockdown,
+            IosBatteryReading {
+                capacity_pct: 92,
+                voltage_mv: Some(4071),
+                charging_state: ChargingState::Discharging,
+                source_driver: "idevice::diagnostics_relay",
+            },
+            1_798_181_000,
+        );
+        assert_eq!(ios.display_name, "User's iPad Air");
+    }
+
+    #[test]
+    fn detects_usbmuxd_attached_events_only() {
+        let attached = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>DeviceID</key><integer>17</integer><key>MessageType</key><string>Attached</string></dict></plist>"#;
+        let detached = r#"<plist version="1.0"><dict><key>DeviceID</key><integer>17</integer><key>MessageType</key><string>Detached</string></dict></plist>"#;
+        let result = r#"<plist version="1.0"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>0</integer></dict></plist>"#;
+        assert!(is_usbmuxd_attached_event_xml(attached));
+        assert!(!is_usbmuxd_attached_event_xml(detached));
+        assert!(!is_usbmuxd_attached_event_xml(result));
+        assert!(!is_usbmuxd_attached_event_xml("<plist><dict><key>MessageType"));
     }
 }
