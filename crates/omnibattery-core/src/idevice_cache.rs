@@ -32,7 +32,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::hid_cache::write_bytes_atomically;
-use crate::idevice_worker::{IdeviceOnboardingRecord, WATCH_CHARGING_EXPIRY_SEC};
+use crate::idevice_worker::{
+    IdeviceOnboardingRecord, WATCH_CHARGING_EXPIRY_SEC, WatchProxyEndpoint,
+};
 use crate::snapshot::{ChargingState, PresenceState, UnifiedDeviceSnapshot};
 
 /// Current wire schema version written to `idevice-cache.v1.json`.
@@ -65,6 +67,10 @@ pub struct IdeviceCacheFile {
     /// Optional persisted USB/Wi-Fi Sync onboarding diagnostics keyed by Apple device UDID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub onboarding: BTreeMap<String, IdeviceOnboardingRecord>,
+    /// Optional persisted Apple Watch Lockdown proxy ports learned from `companion_proxy`
+    /// `StartListeningForDevices` (`GizmoAttach` -> `CompanionLockdownProxyPort`), keyed by Watch UDID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watch_proxies: BTreeMap<String, WatchProxyEndpoint>,
 }
 
 /// Pure deterministic three-tier evolution of a cached Apple mobile device snapshot when the
@@ -117,10 +123,12 @@ pub struct IdeviceCacheStore {
     path: Option<PathBuf>,
     devices: BTreeMap<String, UnifiedDeviceSnapshot>,
     onboarding: BTreeMap<String, IdeviceOnboardingRecord>,
+    watch_proxies: BTreeMap<String, WatchProxyEndpoint>,
     pending_live_onboarding_udids: BTreeSet<String>,
     flush_interval_secs: u64,
     last_flushed_unix: BTreeMap<String, u64>,
     onboarding_dirty: bool,
+    watch_proxies_dirty: bool,
 }
 
 impl IdeviceCacheStore {
@@ -130,10 +138,12 @@ impl IdeviceCacheStore {
             path,
             devices: BTreeMap::new(),
             onboarding: BTreeMap::new(),
+            watch_proxies: BTreeMap::new(),
             pending_live_onboarding_udids: BTreeSet::new(),
             flush_interval_secs: IDEVICE_CACHE_FLUSH_INTERVAL_SECS,
             last_flushed_unix: BTreeMap::new(),
             onboarding_dirty: false,
+            watch_proxies_dirty: false,
         }
     }
 
@@ -185,6 +195,18 @@ impl IdeviceCacheStore {
             store.onboarding.insert(udid, rec);
         }
 
+        for (watch_udid, mut ep) in parsed.watch_proxies {
+            if watch_udid.trim().is_empty()
+                || ep.watch_udid.trim().is_empty()
+                || ep.host_iphone_udid.trim().is_empty()
+                || ep.lockdown_proxy_port == 0
+            {
+                continue;
+            }
+            ep.watch_udid = watch_udid.clone();
+            store.watch_proxies.insert(watch_udid, ep);
+        }
+
         store
     }
 
@@ -196,6 +218,42 @@ impl IdeviceCacheStore {
     /// Returns a read-only view of all persisted onboarding diagnostic records keyed by UDID.
     pub fn onboarding_entries(&self) -> &BTreeMap<String, IdeviceOnboardingRecord> {
         &self.onboarding
+    }
+
+    /// Returns a read-only view of all persisted Apple Watch Lockdown proxy endpoints keyed by
+    /// Watch UDID.
+    pub fn watch_proxy_entries(&self) -> &BTreeMap<String, WatchProxyEndpoint> {
+        &self.watch_proxies
+    }
+
+    /// Merges newly discovered Apple Watch Lockdown proxy port metadata into the cache, preserving
+    /// any previously known display name when omitted and marking the store dirty on change.
+    pub fn merge_watch_proxy_endpoints(&mut self, endpoints: Vec<WatchProxyEndpoint>) {
+        for mut ep in endpoints {
+            if ep.watch_udid.trim().is_empty()
+                || ep.host_iphone_udid.trim().is_empty()
+                || ep.lockdown_proxy_port == 0
+            {
+                continue;
+            }
+            if let Some(prev) = self.watch_proxies.get(&ep.watch_udid) {
+                let incoming_generic = ep
+                    .display_name
+                    .as_deref()
+                    .is_none_or(|n| n.trim().is_empty() || n.trim() == "Apple Watch");
+                if incoming_generic && prev.display_name.is_some() {
+                    ep.display_name = prev.display_name.clone();
+                }
+            }
+            let changed = match self.watch_proxies.get(&ep.watch_udid) {
+                None => true,
+                Some(prev) => prev != &ep,
+            };
+            if changed {
+                self.watch_proxies_dirty = true;
+            }
+            self.watch_proxies.insert(ep.watch_udid.clone(), ep);
+        }
     }
 
     /// Computes read-only startup warm-load snapshots from cached disk entries at `now_unix`
@@ -272,7 +330,7 @@ impl IdeviceCacheStore {
         }
 
         let mut output: BTreeMap<String, UnifiedDeviceSnapshot> = BTreeMap::new();
-        let mut changed_or_evicted = self.onboarding_dirty;
+        let mut changed_or_evicted = self.onboarding_dirty || self.watch_proxies_dirty;
         let mut throttle_elapsed = false;
 
         for (id, live) in &live_by_id {
@@ -345,6 +403,7 @@ impl IdeviceCacheStore {
                 self.last_flushed_unix.insert(id.clone(), now_unix);
             }
             self.onboarding_dirty = false;
+            self.watch_proxies_dirty = false;
         }
 
         output.into_values().collect()
@@ -364,6 +423,7 @@ impl IdeviceCacheStore {
             version: IDEVICE_CACHE_VERSION,
             devices: self.devices.clone(),
             onboarding: self.onboarding.clone(),
+            watch_proxies: self.watch_proxies.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -736,6 +796,51 @@ mod tests {
         assert_eq!(rec.wifi_mac.as_deref(), Some("b6:48:27:ca:73:f8"));
         assert_eq!(rec.product_type.as_deref(), Some("iPad13,16"));
         assert_eq!(rec.last_transport, TransportKind::UsbWired);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_proxy_endpoints_persist_atomically_and_preserve_display_name() {
+        let (dir, path) = unique_temp_cache_path("watch-proxy");
+        let mut store = IdeviceCacheStore::load(Some(path.clone()));
+
+        store.merge_watch_proxy_endpoints(vec![
+            WatchProxyEndpoint {
+                watch_udid: "00008301-watch".to_string(),
+                host_iphone_udid: "00008110-iphone".to_string(),
+                lockdown_proxy_port: 63_650,
+                display_name: Some("User's Apple Watch".to_string()),
+            },
+            // Invalid port 0 entry MUST be ignored.
+            WatchProxyEndpoint {
+                watch_udid: "00008301-invalid".to_string(),
+                host_iphone_udid: "00008110-iphone".to_string(),
+                lockdown_proxy_port: 0,
+                display_name: None,
+            },
+        ]);
+        store.resolve_cached_idevice_snapshots(Vec::new(), 1_000);
+
+        // Port update omitting display_name or passing generic "Apple Watch" MUST preserve
+        // previously learned display_name.
+        store.merge_watch_proxy_endpoints(vec![WatchProxyEndpoint {
+            watch_udid: "00008301-watch".to_string(),
+            host_iphone_udid: "00008110-iphone".to_string(),
+            lockdown_proxy_port: 64_100,
+            display_name: Some("Apple Watch".to_string()),
+        }]);
+        store.resolve_cached_idevice_snapshots(Vec::new(), 1_005);
+
+        let reloaded = IdeviceCacheStore::load(Some(path));
+        assert_eq!(reloaded.watch_proxy_entries().len(), 1);
+        let ep = reloaded
+            .watch_proxy_entries()
+            .get("00008301-watch")
+            .unwrap();
+        assert_eq!(ep.host_iphone_udid, "00008110-iphone");
+        assert_eq!(ep.lockdown_proxy_port, 64_100);
+        assert_eq!(ep.display_name.as_deref(), Some("User's Apple Watch"));
 
         let _ = fs::remove_dir_all(&dir);
     }

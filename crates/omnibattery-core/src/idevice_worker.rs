@@ -168,6 +168,27 @@ pub struct IdeviceOnboardingRecord {
     pub presence: PresenceState,
 }
 
+/// Persisted Apple Watch Lockdown proxy port learned from iOS `companion_proxy`
+/// `StartListeningForDevices` (`GizmoAttach` -> `CompanionLockdownProxyPort`).
+///
+/// When a companion iPhone enters lock-screen DarkWake (`PasswordProtected == true`), iOS
+/// `StartService("com.apple.companion_proxy")` sockets frequently close immediately with EOF,
+/// whereas the persistent forwarded Watch Lockdown TCP port on the iPhone remains reachable and
+/// answers `com.apple.mobile.battery` directly using the host's existing Watch pairing record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchProxyEndpoint {
+    /// Paired Apple Watch UDID (`GizmoUDIDKey`).
+    pub watch_udid: String,
+    /// Companion iPhone UDID hosting the forwarded Watch Lockdown TCP port.
+    pub host_iphone_udid: String,
+    /// Persistent TCP port on the companion iPhone forwarding Watch `lockdownd`.
+    pub lockdown_proxy_port: u16,
+    /// Optional last known normalized Watch display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
 /// Serialized JSON response returned by `ob_engine_unknown_scan_step_json` for the
 /// `"idevice_status"` and `"set_idevice_wifi_auto_enable"` diagnostic actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +457,95 @@ pub fn build_watch_device_snapshot(
         source_driver: "idevice::companion_proxy".to_string(),
         capacity_pct: raw.capacity_pct.min(100),
         voltage_mv: None,
+        parts: None,
+        charging_state,
+        charging_confirmed_at_unix,
+        presence: PresenceState::Online,
+        last_updated_unix: now_unix,
+        is_stale: false,
+        has_known_reading: true,
+        conflict_process: None,
+    }
+}
+
+/// Parses an iOS `companion_proxy` `StartListeningForDevices` event dictionary for a
+/// `GizmoAttach` notification carrying a paired Watch UDID and persistent forwarded
+/// `CompanionLockdownProxyPort` (`1..=65535`).
+pub fn parse_companion_gizmo_attach_event(value: &Value) -> Option<(String, u16)> {
+    let obj = value.as_object()?;
+    if obj.get("Command").and_then(Value::as_str) != Some("GizmoAttach") {
+        return None;
+    }
+    let udid = obj
+        .get("GizmoUDIDKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let raw_port = obj.get("CompanionLockdownProxyPort")?;
+    let port_u64 = raw_port
+        .as_u64()
+        .or_else(|| raw_port.as_i64().and_then(|v| u64::try_from(v).ok()))?;
+    let port = u16::try_from(port_u64).ok().filter(|&p| p > 0)?;
+    Some((udid, port))
+}
+
+/// Returns deterministically ordered valid [`WatchProxyEndpoint`] records hosted by
+/// `host_iphone_udid`.
+pub fn select_watch_proxies_for_iphone(
+    host_iphone_udid: &str,
+    proxies: &BTreeMap<String, WatchProxyEndpoint>,
+) -> Vec<WatchProxyEndpoint> {
+    proxies
+        .values()
+        .filter(|ep| {
+            ep.host_iphone_udid == host_iphone_udid
+                && ep.lockdown_proxy_port > 0
+                && !ep.watch_udid.trim().is_empty()
+        })
+        .cloned()
+        .collect()
+}
+
+/// Builds a normalized [`UnifiedDeviceSnapshot`] for a paired Apple Watch queried directly via its
+/// watchOS `lockdownd` `com.apple.mobile.battery` domain over the companion iPhone's forwarded
+/// `CompanionLockdownProxyPort`.
+///
+/// Unlike iPhone's cached `companion_proxy` registry flags, watchOS `lockdownd` reports live
+/// `BatteryIsCharging` / `ExternalConnected` / `FullyCharged` state directly from the Watch, so
+/// active charging readings corroborate `live_power_event_seen = true` in [`WatchChargingTracker`].
+pub fn build_watch_lockdown_device_snapshot(
+    watch_udid: &str,
+    display_name: &str,
+    reading: IosBatteryReading,
+    tracker: &mut WatchChargingTracker,
+    now_unix: u64,
+) -> UnifiedDeviceSnapshot {
+    let is_live_charging = matches!(
+        reading.charging_state,
+        ChargingState::Charging | ChargingState::Full
+    );
+    let (charging_state, charging_confirmed_at_unix) = tracker.resolve(
+        reading.capacity_pct,
+        is_live_charging,
+        is_live_charging,
+        now_unix,
+    );
+    let normalized = normalize_apple_display_name(display_name);
+    let title = if normalized.is_empty() {
+        "Apple Watch".to_string()
+    } else {
+        normalized
+    };
+
+    UnifiedDeviceSnapshot {
+        id: format!("idevice:watch:{watch_udid}"),
+        display_name: title,
+        category: DeviceCategory::Watch,
+        transport: TransportKind::WifiCompanion,
+        source_driver: "idevice::companion_lockdown".to_string(),
+        capacity_pct: reading.capacity_pct.min(100),
+        voltage_mv: reading.voltage_mv,
         parts: None,
         charging_state,
         charging_confirmed_at_unix,
@@ -1157,6 +1267,7 @@ pub fn spawn_idevice_worker_with_shared(
 
             runtime.block_on(async move {
                 let mut watch_trackers: BTreeMap<String, WatchChargingTracker> = BTreeMap::new();
+                let mut stale_watch_proxy_udids: BTreeSet<String> = BTreeSet::new();
                 let watch_names: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(
                     cache_store
                         .entries()
@@ -1186,6 +1297,8 @@ pub fn spawn_idevice_worker_with_shared(
                         .map(BonjourWatcherHandle::snapshot_endpoints)
                         .unwrap_or_default();
                     let known_onboarding = cache_store.onboarding_entries().clone();
+                    let known_watch_proxies = cache_store.watch_proxy_entries().clone();
+                    let stale_proxies_snapshot = stale_watch_proxy_udids.clone();
                     let polled_opt = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown_rx) => None,
@@ -1196,12 +1309,26 @@ pub fn spawn_idevice_worker_with_shared(
                             Arc::clone(&watch_names),
                             bonjour_endpoints,
                             known_onboarding,
+                            known_watch_proxies,
+                            stale_proxies_snapshot,
                         ) => Some(polled),
                     };
 
                     match polled_opt {
-                        Some((live_devices, live_onboarding)) => {
+                        Some((
+                            live_devices,
+                            live_onboarding,
+                            learned_watch_proxies,
+                            newly_stale_proxies,
+                        )) => {
                             let now = unix_now();
+                            for udid in newly_stale_proxies {
+                                stale_watch_proxy_udids.insert(udid);
+                            }
+                            for ep in &learned_watch_proxies {
+                                stale_watch_proxy_udids.remove(&ep.watch_udid);
+                            }
+                            cache_store.merge_watch_proxy_endpoints(learned_watch_proxies);
                             cache_store.merge_onboarding_records(live_onboarding);
                             let resolved =
                                 cache_store.resolve_cached_idevice_snapshots(live_devices, now);
@@ -1353,9 +1480,22 @@ fn unix_now() -> u64 {
 
 #[cfg(feature = "idevice-backend")]
 #[derive(Debug, Clone)]
+enum PolledWatchReading {
+    CompanionProxy(RawWatchReading),
+    DirectLockdown {
+        udid: String,
+        display_name: String,
+        reading: IosBatteryReading,
+    },
+}
+
+#[cfg(feature = "idevice-backend")]
+#[derive(Debug, Clone)]
 struct PolledIosBundle {
     ios_device: Option<UnifiedDeviceSnapshot>,
-    watches: Vec<RawWatchReading>,
+    watches: Vec<PolledWatchReading>,
+    learned_watch_proxies: Vec<WatchProxyEndpoint>,
+    stale_watch_proxy_udids: Vec<String>,
     onboarding: IdeviceOnboardingRecord,
 }
 
@@ -1533,19 +1673,21 @@ enum PollTarget {
 }
 
 #[cfg(feature = "idevice-backend")]
-fn bundle_priority(bundle: &PolledIosBundle) -> (u8, u8, u8) {
+fn bundle_priority(bundle: &PolledIosBundle) -> (u8, u8, u8, u8) {
     let usb_rank = u8::from(bundle.onboarding.last_transport == TransportKind::UsbWired);
     let reading_rank = u8::from(bundle.ios_device.is_some());
+    let watch_rank = u8::from(!bundle.watches.is_empty());
     let voltage_rank = u8::from(
         bundle
             .ios_device
             .as_ref()
             .is_some_and(|d| d.voltage_mv.is_some()),
     );
-    (usb_rank, reading_rank, voltage_rank)
+    (usb_rank, reading_rank, watch_rank, voltage_rank)
 }
 
 #[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
 async fn poll_usbmuxd_once(
     per_device_timeout: Duration,
     auto_enable_wifi_sync: bool,
@@ -1553,7 +1695,14 @@ async fn poll_usbmuxd_once(
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
     bonjour_endpoints: Vec<BonjourMobileEndpoint>,
     known_onboarding: BTreeMap<String, IdeviceOnboardingRecord>,
-) -> (Vec<UnifiedDeviceSnapshot>, Vec<IdeviceOnboardingRecord>) {
+    known_watch_proxies: BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: BTreeSet<String>,
+) -> (
+    Vec<UnifiedDeviceSnapshot>,
+    Vec<IdeviceOnboardingRecord>,
+    Vec<WatchProxyEndpoint>,
+    Vec<String>,
+) {
     let addr = idevice::usbmuxd::UsbmuxdAddr::default();
     let raw_devices = match tokio::time::timeout(per_device_timeout, async {
         let mut conn = addr.connect(0).await?;
@@ -1682,6 +1831,8 @@ async fn poll_usbmuxd_once(
     let known_records_vec: Arc<Vec<IdeviceOnboardingRecord>> =
         Arc::new(known_onboarding.values().cloned().collect());
     let usbmuxd_udids_arc = Arc::new(usbmuxd_udids);
+    let known_watch_proxies_arc = Arc::new(known_watch_proxies);
+    let stale_watch_proxies_arc = Arc::new(stale_watch_proxy_udids);
 
     let bundles = poll_devices_with_timeout(targets, per_device_timeout, move |target| {
         let addr_clone = addr.clone();
@@ -1689,6 +1840,8 @@ async fn poll_usbmuxd_once(
         let watch_names_clone = Arc::clone(&watch_names);
         let known_records_clone = Arc::clone(&known_records_vec);
         let usbmuxd_udids_clone = Arc::clone(&usbmuxd_udids_arc);
+        let known_watch_proxies_clone = Arc::clone(&known_watch_proxies_arc);
+        let stale_watch_proxies_clone = Arc::clone(&stale_watch_proxies_arc);
         async move {
             let device_deadline = tokio::time::Instant::now() + per_device_timeout;
             match target {
@@ -1704,6 +1857,8 @@ async fn poll_usbmuxd_once(
                         auto_enable_wifi_sync,
                         device_deadline,
                         watch_names_clone,
+                        &known_watch_proxies_clone,
+                        &stale_watch_proxies_clone,
                     )
                     .await
                 }
@@ -1715,6 +1870,8 @@ async fn poll_usbmuxd_once(
                         &usbmuxd_udids_clone,
                         device_deadline,
                         watch_names_clone,
+                        &known_watch_proxies_clone,
+                        &stale_watch_proxies_clone,
                     )
                     .await
                 }
@@ -1737,20 +1894,43 @@ async fn poll_usbmuxd_once(
     let now_unix = unix_now();
     let mut snapshots = Vec::new();
     let mut onboarding = Vec::new();
+    let mut learned_watch_proxies = Vec::new();
+    let mut stale_proxies = Vec::new();
     for bundle in deduped_bundles.into_values() {
         onboarding.push(bundle.onboarding);
+        learned_watch_proxies.extend(bundle.learned_watch_proxies);
+        stale_proxies.extend(bundle.stale_watch_proxy_udids);
         if let Some(ios) = bundle.ios_device {
             snapshots.push(ios);
         }
         for watch in &bundle.watches {
-            let tracker = watch_trackers.entry(watch.udid.clone()).or_default();
-            snapshots.push(build_watch_device_snapshot(watch, tracker, now_unix));
+            match watch {
+                PolledWatchReading::CompanionProxy(raw) => {
+                    let tracker = watch_trackers.entry(raw.udid.clone()).or_default();
+                    snapshots.push(build_watch_device_snapshot(raw, tracker, now_unix));
+                }
+                PolledWatchReading::DirectLockdown {
+                    udid,
+                    display_name,
+                    reading,
+                } => {
+                    let tracker = watch_trackers.entry(udid.clone()).or_default();
+                    snapshots.push(build_watch_lockdown_device_snapshot(
+                        udid,
+                        display_name,
+                        *reading,
+                        tracker,
+                        now_unix,
+                    ));
+                }
+            }
         }
     }
-    (snapshots, onboarding)
+    (snapshots, onboarding, learned_watch_proxies, stale_proxies)
 }
 
 #[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
 async fn poll_usbmuxd_device_candidates(
     candidates: Vec<idevice::usbmuxd::UsbmuxdDevice>,
     extra_network_addrs: Vec<(IpAddr, Option<u32>)>,
@@ -1759,6 +1939,8 @@ async fn poll_usbmuxd_device_candidates(
     auto_enable_wifi_sync: bool,
     device_deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    known_watch_proxies: &BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: &BTreeSet<String>,
 ) -> Option<PolledIosBundle> {
     // Build a unified ordered list of transport candidates, placing Bonjour-resolved IPv4
     // endpoints ahead of IPv6 link-local `usbmuxd` entries when available.
@@ -1826,6 +2008,8 @@ async fn poll_usbmuxd_device_candidates(
             connect_budget,
             device_deadline,
             Arc::clone(&watch_names),
+            known_watch_proxies,
+            stale_watch_proxy_udids,
         )
         .await
         {
@@ -1836,27 +2020,281 @@ async fn poll_usbmuxd_device_candidates(
 }
 
 #[cfg(feature = "idevice-backend")]
-async fn open_service_from_lockdown<S: idevice::IdeviceService>(
-    lockdown: &mut idevice::lockdown::LockdownClient,
-    provider: &dyn idevice::provider::IdeviceProvider,
-    pairing_file: &idevice::pairing_file::PairingFile,
-    legacy: bool,
-) -> Option<S> {
-    let (port, ssl) = lockdown.start_service(S::service_name()).await.ok()?;
-    let mut stream = provider.connect(port).await.ok()?;
-    if ssl {
-        stream.start_session(pairing_file, legacy).await.ok()?;
-    }
-    S::from_stream(stream).await.ok()
-}
-
-#[cfg(feature = "idevice-backend")]
 enum CompanionQueryOutcome {
     Value(Value),
     Unavailable,
     /// `lockdown.start_service` itself timed out mid-frame, leaving the shared `LockdownClient`
     /// stream desynchronized; callers MUST stop reusing `lockdown` immediately.
     LockdownTainted,
+}
+
+#[cfg(feature = "idevice-backend")]
+enum CompanionRegistryOutcome {
+    Devices(Vec<String>),
+    Unavailable,
+    LockdownTainted,
+}
+
+#[cfg(feature = "idevice-backend")]
+enum CompanionListenOutcome {
+    AttachedPorts(BTreeMap<String, u16>),
+    Unavailable,
+    LockdownTainted,
+}
+
+#[cfg(feature = "idevice-backend")]
+enum WatchDirectProxyOutcome {
+    Reading {
+        display_name: String,
+        reading: IosBatteryReading,
+    },
+    /// Either no host pairing record existed or the Watch did not answer within budget.
+    Unavailable,
+    /// Connecting to the cached forwarded port failed (for example `ConnectionRefused` after an
+    /// iPhone reboot reallocated `CompanionLockdownProxyPort`), signaling port re-discovery.
+    PortStale,
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn query_companion_device_registry_bounded(
+    lockdown: &mut idevice::lockdown::LockdownClient,
+    provider: &dyn idevice::provider::IdeviceProvider,
+    pairing_file: &idevice::pairing_file::PairingFile,
+    legacy: bool,
+    budget: Duration,
+) -> CompanionRegistryOutcome {
+    use idevice::IdeviceService;
+    use idevice::companion_proxy::CompanionProxy;
+
+    if budget.is_zero() {
+        return CompanionRegistryOutcome::Unavailable;
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let (port, ssl) = match tokio::time::timeout(
+        budget,
+        lockdown.start_service(CompanionProxy::service_name()),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => return CompanionRegistryOutcome::Unavailable,
+        Err(_) => return CompanionRegistryOutcome::LockdownTainted,
+    };
+
+    let ephemeral_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if ephemeral_budget.is_zero() {
+        return CompanionRegistryOutcome::Unavailable;
+    }
+    match tokio::time::timeout(ephemeral_budget, async {
+        let mut stream = provider.connect(port).await.ok()?;
+        if ssl {
+            stream.start_session(pairing_file, legacy).await.ok()?;
+        }
+        let mut proxy = CompanionProxy::from_stream(stream).await.ok()?;
+        proxy.get_device_registry().await.ok()
+    })
+    .await
+    {
+        Ok(Some(udids)) => CompanionRegistryOutcome::Devices(udids),
+        Ok(None) | Err(_) => CompanionRegistryOutcome::Unavailable,
+    }
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn discover_companion_watch_proxy_ports_bounded(
+    lockdown: &mut idevice::lockdown::LockdownClient,
+    provider: &dyn idevice::provider::IdeviceProvider,
+    pairing_file: &idevice::pairing_file::PairingFile,
+    legacy: bool,
+    needed_udids: &BTreeSet<String>,
+    budget: Duration,
+) -> CompanionListenOutcome {
+    use idevice::IdeviceService;
+    use idevice::companion_proxy::CompanionProxy;
+
+    if budget.is_zero() || needed_udids.is_empty() {
+        return CompanionListenOutcome::Unavailable;
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let (port, ssl) = match tokio::time::timeout(
+        budget,
+        lockdown.start_service(CompanionProxy::service_name()),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => return CompanionListenOutcome::Unavailable,
+        Err(_) => return CompanionListenOutcome::LockdownTainted,
+    };
+
+    let ephemeral_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if ephemeral_budget.is_zero() {
+        return CompanionListenOutcome::Unavailable;
+    }
+    let discovered = tokio::time::timeout(ephemeral_budget, async {
+        let mut stream = provider.connect(port).await.ok()?;
+        if ssl {
+            stream.start_session(pairing_file, legacy).await.ok()?;
+        }
+        let proxy = CompanionProxy::from_stream(stream).await.ok()?;
+        let mut events = proxy.listen_for_devices().await.ok()?;
+        let mut ports: BTreeMap<String, u16> = BTreeMap::new();
+        for _ in 0..6 {
+            let step_budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(120));
+            if step_budget.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(step_budget, events.next()).await {
+                Ok(Ok(dict)) => {
+                    if let Ok(json_val) = serde_json::to_value(&dict)
+                        && let Some((udid, proxy_port)) =
+                            parse_companion_gizmo_attach_event(&json_val)
+                    {
+                        ports.insert(udid, proxy_port);
+                        if needed_udids.iter().all(|u| ports.contains_key(u)) {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        Some(ports)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match discovered {
+        Some(ports) if !ports.is_empty() => CompanionListenOutcome::AttachedPorts(ports),
+        _ => CompanionListenOutcome::Unavailable,
+    }
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn poll_watch_via_lockdown_proxy_bounded(
+    addr: &idevice::usbmuxd::UsbmuxdAddr,
+    provider: &dyn idevice::provider::IdeviceProvider,
+    proxy_endpoint: &WatchProxyEndpoint,
+    cached_name: Option<String>,
+    budget: Duration,
+) -> WatchDirectProxyOutcome {
+    use idevice::lockdown::LockdownClient;
+
+    if budget.is_zero() || proxy_endpoint.lockdown_proxy_port == 0 {
+        return WatchDirectProxyOutcome::Unavailable;
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+
+    let pair_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(250));
+    let Some(watch_pairing) = tokio::time::timeout(
+        pair_budget,
+        fetch_pairing_file_from_usbmuxd(addr, &proxy_endpoint.watch_udid),
+    )
+    .await
+    .ok()
+    .flatten() else {
+        return WatchDirectProxyOutcome::Unavailable;
+    };
+
+    let connect_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(1_000));
+    if connect_budget.is_zero() {
+        return WatchDirectProxyOutcome::Unavailable;
+    }
+    let stream = match tokio::time::timeout(
+        connect_budget,
+        provider.connect(proxy_endpoint.lockdown_proxy_port),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => return WatchDirectProxyOutcome::PortStale,
+        Err(_) => return WatchDirectProxyOutcome::Unavailable,
+    };
+
+    let session_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if session_budget.is_zero() {
+        return WatchDirectProxyOutcome::Unavailable;
+    }
+
+    // Bound only session authentication and the primary battery read under `session_budget` so
+    // an already-collected Watch battery reading is never discarded by an optional `DeviceName`
+    // or `StopSession` timeout.
+    let auth_and_battery = tokio::time::timeout(session_budget, async {
+        let mut watch_lockdown = LockdownClient::new(stream);
+        watch_lockdown.start_session(&watch_pairing).await.ok()?;
+
+        let battery_val = watch_lockdown
+            .get_value(None, Some("com.apple.mobile.battery"))
+            .await
+            .ok()?;
+        let battery_json = serde_json::to_value(&battery_val).ok()?;
+        let reading = parse_lockdown_battery_json(&battery_json)?;
+        Some((watch_lockdown, reading))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((mut watch_lockdown, reading)) = auth_and_battery else {
+        return WatchDirectProxyOutcome::Unavailable;
+    };
+
+    let mut watch_lockdown_tainted = false;
+    let resolved_name = if let Some(name) = cached_name
+        .or_else(|| proxy_endpoint.display_name.clone())
+        .map(|n| normalize_apple_display_name(&n))
+        .filter(|n| !n.is_empty() && n != "Apple Watch")
+    {
+        name
+    } else {
+        let name_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(350));
+        let queried = if name_budget.is_zero() {
+            None
+        } else {
+            match tokio::time::timeout(
+                name_budget,
+                watch_lockdown.get_value(Some("DeviceName"), None),
+            )
+            .await
+            {
+                Ok(Ok(v)) => serde_json::to_value(&v)
+                    .ok()
+                    .and_then(|j| j.as_str().map(normalize_apple_display_name))
+                    .filter(|s| !s.is_empty()),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    watch_lockdown_tainted = true;
+                    None
+                }
+            }
+        };
+        queried.unwrap_or_else(|| "Apple Watch".to_string())
+    };
+
+    if !watch_lockdown_tainted {
+        let stop_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(100));
+        if !stop_budget.is_zero() {
+            let _ = tokio::time::timeout(stop_budget, watch_lockdown.stop_session()).await;
+        }
+    }
+
+    WatchDirectProxyOutcome::Reading {
+        display_name: resolved_name,
+        reading,
+    }
 }
 
 #[cfg(feature = "idevice-backend")]
@@ -1964,6 +2402,7 @@ async fn fetch_pairing_file_from_usbmuxd(
 /// Only uses existing host pairing records read from `/var/run/usbmuxd` (`ReadPairRecord`) and
 /// never initiates interactive pairing prompts.
 #[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
 async fn poll_bonjour_device_endpoint(
     endpoint: BonjourMobileEndpoint,
     addr: idevice::usbmuxd::UsbmuxdAddr,
@@ -1971,6 +2410,8 @@ async fn poll_bonjour_device_endpoint(
     already_polled_udids: &BTreeSet<String>,
     deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    known_watch_proxies: &BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: &BTreeSet<String>,
 ) -> Option<PolledIosBundle> {
     use idevice::IdeviceService;
     use idevice::lockdown::LockdownClient;
@@ -2138,12 +2579,15 @@ async fn poll_bonjour_device_endpoint(
                 TransportKind::WifiLockdown,
                 endpoint.wifi_mac,
                 wifi_outcome,
+                &addr,
                 pairing_file,
                 provider,
                 lockdown,
                 legacy,
                 deadline,
                 watch_names,
+                known_watch_proxies,
+                stale_watch_proxy_udids,
             )
             .await;
         }
@@ -2153,6 +2597,7 @@ async fn poll_bonjour_device_endpoint(
 }
 
 #[cfg(feature = "idevice-backend")]
+#[allow(clippy::too_many_arguments)]
 async fn poll_single_usbmuxd_device(
     device: idevice::usbmuxd::UsbmuxdDevice,
     addr: idevice::usbmuxd::UsbmuxdAddr,
@@ -2162,6 +2607,8 @@ async fn poll_single_usbmuxd_device(
     connect_budget: Duration,
     deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    known_watch_proxies: &BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: &BTreeSet<String>,
 ) -> Option<PolledIosBundle> {
     use idevice::IdeviceService;
     use idevice::lockdown::LockdownClient;
@@ -2179,13 +2626,14 @@ async fn poll_single_usbmuxd_device(
     // Bound only the initial pair-record + TCP/USB Lockdown handshake by `connect_budget` so
     // unreachable dual-stack candidates fail fast while a connected endpoint retains the full
     // remaining `deadline` for `diagnostics_relay` and `companion_proxy` queries.
+    let addr_for_connect = addr.clone();
     let (pairing_file, provider, mut lockdown, legacy): (
         idevice::pairing_file::PairingFile,
         Box<dyn IdeviceProvider>,
         LockdownClient,
         bool,
     ) = tokio::time::timeout(connect_budget, async move {
-        let usbmux_provider = device.to_provider(addr, IDEVICE_CONNECTION_LABEL);
+        let usbmux_provider = device.to_provider(addr_for_connect, IDEVICE_CONNECTION_LABEL);
         // Read existing host pair record only — never initiates interactive pairing prompts.
         let pairing_file = usbmux_provider.get_pairing_file().await.ok()?;
 
@@ -2270,12 +2718,15 @@ async fn poll_single_usbmuxd_device(
         transport,
         wifi_mac,
         wifi_outcome,
+        &addr,
         pairing_file,
         provider,
         lockdown,
         legacy,
         deadline,
         watch_names,
+        known_watch_proxies,
+        stale_watch_proxy_udids,
     )
     .await
 }
@@ -2287,14 +2738,17 @@ async fn query_authenticated_lockdown_bundle(
     transport: TransportKind,
     wifi_mac: Option<String>,
     wifi_outcome: WifiSyncEnablementOutcome,
+    usbmuxd_addr: &idevice::usbmuxd::UsbmuxdAddr,
     pairing_file: idevice::pairing_file::PairingFile,
     provider: Box<dyn idevice::provider::IdeviceProvider>,
     mut lockdown: idevice::lockdown::LockdownClient,
     legacy: bool,
     deadline: tokio::time::Instant,
     watch_names: Arc<Mutex<BTreeMap<String, String>>>,
+    known_watch_proxies: &BTreeMap<String, WatchProxyEndpoint>,
+    stale_watch_proxy_udids: &BTreeSet<String>,
 ) -> Option<PolledIosBundle> {
-    use idevice::companion_proxy::CompanionProxy;
+    use idevice::IdeviceService;
     use idevice::diagnostics_relay::DiagnosticsRelayClient;
 
     let display_name = lockdown
@@ -2319,41 +2773,93 @@ async fn query_authenticated_lockdown_bundle(
     let category = classify_apple_product(product_type.as_deref(), device_class.as_deref());
 
     let mut reading = None;
-    if let Some(mut diag) = open_service_from_lockdown::<DiagnosticsRelayClient>(
-        &mut lockdown,
-        &*provider,
-        &pairing_file,
-        legacy,
-    )
-    .await
-    {
-        if let Ok(Some(dict)) = diag.ioregistry(None, Some("AppleSmartBattery"), None).await
-            && let Ok(val) = serde_json::to_value(&dict)
+    let mut lockdown_tainted = false;
+
+    // Bound `diagnostics_relay` so a stalled or locked-EOF service on a waking iPhone never
+    // starves the `com.apple.mobile.battery` fallback or paired Apple Watch polling.
+    let remaining_for_diag = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let diag_budget = if category == DeviceCategory::Phone {
+        (remaining_for_diag / 2).min(Duration::from_millis(1_200))
+    } else {
+        remaining_for_diag
+            .saturating_sub(Duration::from_millis(400))
+            .min(Duration::from_millis(1_800))
+    };
+    if !diag_budget.is_zero() {
+        let diag_deadline = tokio::time::Instant::now() + diag_budget;
+        match tokio::time::timeout(
+            diag_budget,
+            lockdown.start_service(DiagnosticsRelayClient::service_name()),
+        )
+        .await
         {
-            reading = parse_diagnostics_battery_json(&val);
+            Ok(Ok((port, ssl))) => {
+                let diag_ephemeral_budget =
+                    diag_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !diag_ephemeral_budget.is_zero() {
+                    reading = tokio::time::timeout(diag_ephemeral_budget, async {
+                        let mut stream = provider.connect(port).await.ok()?;
+                        if ssl {
+                            stream.start_session(&pairing_file, legacy).await.ok()?;
+                        }
+                        let mut diag = DiagnosticsRelayClient::from_stream(stream).await.ok()?;
+                        let mut found = None;
+                        if let Ok(Some(dict)) =
+                            diag.ioregistry(None, Some("AppleSmartBattery"), None).await
+                            && let Ok(val) = serde_json::to_value(&dict)
+                        {
+                            found = parse_diagnostics_battery_json(&val);
+                        }
+                        if found.is_none()
+                            && let Ok(Some(dict)) =
+                                diag.ioregistry(None, None, Some("AppleSmartBattery")).await
+                            && let Ok(val) = serde_json::to_value(&dict)
+                        {
+                            found = parse_diagnostics_battery_json(&val);
+                        }
+                        if found.is_none()
+                            && let Ok(Some(dict)) = diag.gasguage().await
+                            && let Ok(val) = serde_json::to_value(&dict)
+                        {
+                            found = parse_diagnostics_battery_json(&val);
+                        }
+                        let _ = diag.goodbye().await;
+                        found
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                lockdown_tainted = true;
+            }
         }
-        if reading.is_none()
-            && let Ok(Some(dict)) = diag.ioregistry(None, None, Some("AppleSmartBattery")).await
-            && let Ok(val) = serde_json::to_value(&dict)
-        {
-            reading = parse_diagnostics_battery_json(&val);
-        }
-        if reading.is_none()
-            && let Ok(Some(dict)) = diag.gasguage().await
-            && let Ok(val) = serde_json::to_value(&dict)
-        {
-            reading = parse_diagnostics_battery_json(&val);
-        }
-        let _ = diag.goodbye().await;
     }
 
-    if reading.is_none()
-        && let Ok(val) = lockdown
-            .get_value(None, Some("com.apple.mobile.battery"))
+    if reading.is_none() && !lockdown_tainted {
+        let fallback_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(600));
+        if !fallback_budget.is_zero() {
+            match tokio::time::timeout(
+                fallback_budget,
+                lockdown.get_value(None, Some("com.apple.mobile.battery")),
+            )
             .await
-        && let Ok(json_val) = serde_json::to_value(&val)
-    {
-        reading = parse_lockdown_battery_json(&json_val);
+            {
+                Ok(Ok(val)) => {
+                    if let Ok(json_val) = serde_json::to_value(&val) {
+                        reading = parse_lockdown_battery_json(&json_val);
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    lockdown_tainted = true;
+                }
+            }
+        }
     }
 
     let now_unix = unix_now();
@@ -2361,55 +2867,100 @@ async fn query_authenticated_lockdown_bundle(
         build_ios_device_snapshot(&udid, &display_name, category, transport, r, now_unix)
     });
 
-    // Bound `companion_proxy` to the remaining device deadline minus a safety margin (capped at
-    // 3.2s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
-    // an already-collected iPhone/iPad reading.
+    // Bound paired Apple Watch polling to the remaining device deadline minus a safety margin
+    // (capped at 3.2s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout
+    // to discard an already-collected iPhone/iPad reading.
     //
     // Note: iOS `com.apple.companion_proxy` is a one-request-per-connection service — the daemon
     // closes the TCP stream immediately after serving a single `GetDeviceRegistry` or
     // `GetValueFromRegistry` command. Each command therefore opens a fresh service stream over the
-    // existing Lockdown session rather than reusing a closed stream. Known Watch display names are
-    // cached across sweeps to avoid redundant TLS handshakes, and already-collected Watch capacity
-    // readings are preserved even if an optional secondary attribute hits the deadline.
+    // existing Lockdown session rather than reusing a closed stream. Furthermore, while the
+    // companion iPhone is locked (`PasswordProtected == true`) during DarkWake windows, iOS often
+    // closes `com.apple.companion_proxy` service sockets with immediate EOF even though the
+    // persistent forwarded Watch Lockdown port (`CompanionLockdownProxyPort`, learned once via
+    // `StartListeningForDevices` `GizmoAttach`) continues answering `com.apple.mobile.battery`
+    // directly with the host's Watch pairing record.
     const WATCH_SAFETY_MARGIN: Duration = Duration::from_millis(200);
     let watch_budget = deadline
         .saturating_duration_since(tokio::time::Instant::now())
         .saturating_sub(WATCH_SAFETY_MARGIN)
         .min(Duration::from_millis(3_200));
 
-    let mut watches = Vec::new();
-    let mut lockdown_tainted = false;
-    let companion_timed_out = if category != DeviceCategory::Phone || watch_budget.is_zero() {
-        false
-    } else {
+    let mut watches: Vec<PolledWatchReading> = Vec::new();
+    let mut polled_watch_udids: BTreeSet<String> = BTreeSet::new();
+    let mut learned_watch_proxies: Vec<WatchProxyEndpoint> = Vec::new();
+    let mut stale_watch_proxies_out: Vec<String> = Vec::new();
+    let mut companion_timed_out = false;
+
+    if category == DeviceCategory::Phone && !watch_budget.is_zero() {
         let watch_deadline = tokio::time::Instant::now() + watch_budget;
-        tokio::time::timeout(watch_budget, async {
-            let watch_udids = match open_service_from_lockdown::<CompanionProxy>(
+        let mut host_proxies = select_watch_proxies_for_iphone(&udid, known_watch_proxies);
+        // Reserve sufficient fallback time for direct Watch Lockdown proxy polling whenever a
+        // cached proxy port exists so slow/stalled `companion_proxy` RPCs cannot starve it.
+        let proxy_fallback_reserve = Duration::from_millis(1_500).min(watch_budget / 2);
+
+        if !lockdown_tainted {
+            // Reserve sufficient budget for the direct Watch Lockdown proxy fallback whenever we
+            // already know a forwarded proxy port for this iPhone.
+            let registry_cap = if host_proxies.is_empty() {
+                Duration::from_millis(1_200)
+            } else {
+                Duration::from_millis(800)
+            };
+            let registry_budget = watch_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(if host_proxies.is_empty() {
+                    Duration::ZERO
+                } else {
+                    proxy_fallback_reserve
+                })
+                .min(registry_cap);
+
+            let watch_udids = match query_companion_device_registry_bounded(
                 &mut lockdown,
                 &*provider,
                 &pairing_file,
                 legacy,
+                registry_budget,
             )
             .await
             {
-                Some(mut registry_proxy) => registry_proxy
-                    .get_device_registry()
-                    .await
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                CompanionRegistryOutcome::Devices(udids) => udids,
+                CompanionRegistryOutcome::Unavailable => Vec::new(),
+                CompanionRegistryOutcome::LockdownTainted => {
+                    lockdown_tainted = true;
+                    companion_timed_out = true;
+                    Vec::new()
+                }
             };
 
             let check_active = watch_udids.len() > 1;
-            for watch_udid in watch_udids {
+            let mut resolved_watch_names_this_sweep: BTreeMap<String, String> = BTreeMap::new();
+            for watch_udid in &watch_udids {
+                if lockdown_tainted {
+                    break;
+                }
+                let has_unpolled_proxy_fallback = host_proxies
+                    .iter()
+                    .any(|ep| !polled_watch_udids.contains(&ep.watch_udid));
+                let active_reserve = if has_unpolled_proxy_fallback {
+                    proxy_fallback_reserve
+                } else {
+                    Duration::ZERO
+                };
                 if check_active {
-                    let active_budget =
-                        watch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let active_budget = watch_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .saturating_sub(active_reserve);
+                    if active_budget.is_zero() {
+                        break;
+                    }
                     match query_companion_proxy_value_bounded(
                         &mut lockdown,
                         &*provider,
                         &pairing_file,
                         legacy,
-                        &watch_udid,
+                        watch_udid,
                         "IsActive",
                         active_budget,
                     )
@@ -2422,20 +2973,25 @@ async fn query_authenticated_lockdown_bundle(
                         }
                         CompanionQueryOutcome::LockdownTainted => {
                             lockdown_tainted = true;
+                            companion_timed_out = true;
                             break;
                         }
                         _ => {}
                     }
                 }
 
-                let pct_budget =
-                    watch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let pct_budget = watch_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_sub(active_reserve);
+                if pct_budget.is_zero() {
+                    break;
+                }
                 let pct = match query_companion_proxy_value_bounded(
                     &mut lockdown,
                     &*provider,
                     &pairing_file,
                     legacy,
-                    &watch_udid,
+                    watch_udid,
                     "BatteryCurrentCapacity",
                     pct_budget,
                 )
@@ -2448,6 +3004,7 @@ async fn query_authenticated_lockdown_bundle(
                     CompanionQueryOutcome::Unavailable => continue,
                     CompanionQueryOutcome::LockdownTainted => {
                         lockdown_tainted = true;
+                        companion_timed_out = true;
                         break;
                     }
                 };
@@ -2460,7 +3017,7 @@ async fn query_authenticated_lockdown_bundle(
                     &*provider,
                     &pairing_file,
                     legacy,
-                    &watch_udid,
+                    watch_udid,
                     "BatteryIsCharging",
                     charging_budget,
                 )
@@ -2470,6 +3027,7 @@ async fn query_authenticated_lockdown_bundle(
                     CompanionQueryOutcome::Unavailable => false,
                     CompanionQueryOutcome::LockdownTainted => {
                         lockdown_tainted = true;
+                        companion_timed_out = true;
                         false
                     }
                 };
@@ -2477,7 +3035,7 @@ async fn query_authenticated_lockdown_bundle(
                 let cached_name = watch_names
                     .lock()
                     .ok()
-                    .and_then(|guard| guard.get(&watch_udid).cloned());
+                    .and_then(|guard| guard.get(watch_udid).cloned());
                 let watch_name = if let Some(name) = cached_name {
                     name
                 } else if lockdown_tainted {
@@ -2492,7 +3050,7 @@ async fn query_authenticated_lockdown_bundle(
                         &*provider,
                         &pairing_file,
                         legacy,
-                        &watch_udid,
+                        watch_udid,
                         "DeviceName",
                         name_budget,
                     )
@@ -2504,6 +3062,7 @@ async fn query_authenticated_lockdown_bundle(
                             .filter(|s| !s.is_empty()),
                         CompanionQueryOutcome::LockdownTainted => {
                             lockdown_tainted = true;
+                            companion_timed_out = true;
                             None
                         }
                         CompanionQueryOutcome::Unavailable => None,
@@ -2518,7 +3077,7 @@ async fn query_authenticated_lockdown_bundle(
                             &*provider,
                             &pairing_file,
                             legacy,
-                            &watch_udid,
+                            watch_udid,
                             "name",
                             fallback_budget,
                         )
@@ -2530,6 +3089,7 @@ async fn query_authenticated_lockdown_bundle(
                                 .filter(|s| !s.is_empty()),
                             CompanionQueryOutcome::LockdownTainted => {
                                 lockdown_tainted = true;
+                                companion_timed_out = true;
                                 None
                             }
                             CompanionQueryOutcome::Unavailable => None,
@@ -2543,22 +3103,137 @@ async fn query_authenticated_lockdown_bundle(
                     queried.unwrap_or_else(|| "Apple Watch".to_string())
                 };
 
-                watches.push(RawWatchReading {
-                    udid: watch_udid,
+                resolved_watch_names_this_sweep.insert(watch_udid.clone(), watch_name.clone());
+                polled_watch_udids.insert(watch_udid.clone());
+                watches.push(PolledWatchReading::CompanionProxy(RawWatchReading {
+                    udid: watch_udid.clone(),
                     display_name: watch_name,
                     capacity_pct: pct,
                     raw_companion_charging: raw_charging,
                     live_power_event_seen: false,
-                });
+                }));
+            }
 
-                if lockdown_tainted {
-                    break;
+            // One-time / post-reboot discovery of `CompanionLockdownProxyPort` via a brief
+            // `StartListeningForDevices` burst whenever a paired Watch lacks a cached port or was
+            // flagged stale. Steady-state polls skip this step with zero extra round-trips.
+            if !lockdown_tainted && !watch_udids.is_empty() {
+                let needed_udids: BTreeSet<String> = watch_udids
+                    .iter()
+                    .filter(|w_udid| {
+                        stale_watch_proxy_udids.contains(*w_udid)
+                            || !known_watch_proxies.get(*w_udid).is_some_and(|ep| {
+                                ep.host_iphone_udid == udid && ep.lockdown_proxy_port > 0
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                let listen_budget = watch_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_millis(450));
+                if !needed_udids.is_empty() && listen_budget >= Duration::from_millis(150) {
+                    match discover_companion_watch_proxy_ports_bounded(
+                        &mut lockdown,
+                        &*provider,
+                        &pairing_file,
+                        legacy,
+                        &needed_udids,
+                        listen_budget,
+                    )
+                    .await
+                    {
+                        CompanionListenOutcome::AttachedPorts(ports) => {
+                            for (w_udid, proxy_port) in ports {
+                                let name = resolved_watch_names_this_sweep
+                                    .get(&w_udid)
+                                    .cloned()
+                                    .or_else(|| {
+                                        watch_names
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.get(&w_udid).cloned())
+                                    })
+                                    .map(|n| normalize_apple_display_name(&n))
+                                    .filter(|n| !n.is_empty() && n != "Apple Watch");
+                                let learned = WatchProxyEndpoint {
+                                    watch_udid: w_udid,
+                                    host_iphone_udid: udid.clone(),
+                                    lockdown_proxy_port: proxy_port,
+                                    display_name: name,
+                                };
+                                if let Some(existing) = host_proxies
+                                    .iter_mut()
+                                    .find(|ep| ep.watch_udid == learned.watch_udid)
+                                {
+                                    existing.lockdown_proxy_port = learned.lockdown_proxy_port;
+                                    if learned.display_name.is_some() {
+                                        existing.display_name = learned.display_name.clone();
+                                    }
+                                } else {
+                                    host_proxies.push(learned.clone());
+                                }
+                                learned_watch_proxies.push(learned);
+                            }
+                        }
+                        CompanionListenOutcome::LockdownTainted => {
+                            lockdown_tainted = true;
+                            companion_timed_out = true;
+                        }
+                        CompanionListenOutcome::Unavailable => {}
+                    }
                 }
             }
-        })
-        .await
-        .is_err()
-    };
+        }
+
+        // Fallback: for any known Watch hosted by this iPhone that `companion_proxy` could not
+        // query (typically because locked-iPhone DarkWake closed `com.apple.companion_proxy` with
+        // immediate EOF), poll watchOS `lockdownd` directly on its persisted
+        // `CompanionLockdownProxyPort` using the host's existing Watch pairing record.
+        for proxy_ep in host_proxies {
+            if polled_watch_udids.contains(&proxy_ep.watch_udid) {
+                continue;
+            }
+            let proxy_budget = watch_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if proxy_budget < Duration::from_millis(350) {
+                break;
+            }
+            let cached_name = watch_names
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&proxy_ep.watch_udid).cloned());
+            match poll_watch_via_lockdown_proxy_bounded(
+                usbmuxd_addr,
+                &*provider,
+                &proxy_ep,
+                cached_name,
+                proxy_budget,
+            )
+            .await
+            {
+                WatchDirectProxyOutcome::Reading {
+                    display_name: watch_name,
+                    reading: watch_reading,
+                } => {
+                    if !watch_name.is_empty()
+                        && watch_name != "Apple Watch"
+                        && let Ok(mut guard) = watch_names.lock()
+                    {
+                        guard.insert(proxy_ep.watch_udid.clone(), watch_name.clone());
+                    }
+                    polled_watch_udids.insert(proxy_ep.watch_udid.clone());
+                    watches.push(PolledWatchReading::DirectLockdown {
+                        udid: proxy_ep.watch_udid,
+                        display_name: watch_name,
+                        reading: watch_reading,
+                    });
+                }
+                WatchDirectProxyOutcome::PortStale => {
+                    stale_watch_proxies_out.push(proxy_ep.watch_udid);
+                }
+                WatchDirectProxyOutcome::Unavailable => {}
+            }
+        }
+    }
 
     // Only issue a graceful Lockdown StopSession when the stream was not interrupted mid-flight
     // by a `companion_proxy` or `start_service` timeout and enough deadline budget remains.
@@ -2600,6 +3275,8 @@ async fn query_authenticated_lockdown_bundle(
     Some(PolledIosBundle {
         ios_device,
         watches,
+        learned_watch_proxies,
+        stale_watch_proxy_udids: stale_watch_proxies_out,
         onboarding,
     })
 }
@@ -3298,5 +3975,122 @@ mod tests {
         assert_eq!(filtered[0].wifi_mac.as_deref(), Some("b6:48:27:ca:73:f8"));
         assert_eq!(filtered[0].interface_index, 16);
         assert_eq!(filtered[0].addresses, vec![ipad_v4, ipad_v6]);
+    }
+
+    #[test]
+    fn parses_companion_gizmo_attach_event_and_rejects_invalid_or_unrelated_events() {
+        let attach = json!({
+            "Command": "GizmoAttach",
+            "GizmoUDIDKey": "00008301-188CDD80260B402E",
+            "CompanionLockdownProxyPort": 63650
+        });
+        assert_eq!(
+            parse_companion_gizmo_attach_event(&attach),
+            Some(("00008301-188CDD80260B402E".to_string(), 63_650))
+        );
+
+        let paired = json!({
+            "Command": "GizmoPaired",
+            "GizmoUDIDKey": "00008301-188CDD80260B402E"
+        });
+        assert_eq!(parse_companion_gizmo_attach_event(&paired), None);
+
+        let zero_port = json!({
+            "Command": "GizmoAttach",
+            "GizmoUDIDKey": "00008301-188CDD80260B402E",
+            "CompanionLockdownProxyPort": 0
+        });
+        assert_eq!(parse_companion_gizmo_attach_event(&zero_port), None);
+
+        let overflow_port = json!({
+            "Command": "GizmoAttach",
+            "GizmoUDIDKey": "00008301-188CDD80260B402E",
+            "CompanionLockdownProxyPort": 70000
+        });
+        assert_eq!(parse_companion_gizmo_attach_event(&overflow_port), None);
+    }
+
+    #[test]
+    fn selects_watch_proxies_for_matching_iphone_and_builds_lockdown_watch_snapshot() {
+        let mut proxies = BTreeMap::new();
+        proxies.insert(
+            "00008301-watch-a".to_string(),
+            WatchProxyEndpoint {
+                watch_udid: "00008301-watch-a".to_string(),
+                host_iphone_udid: "00008110-iphone-a".to_string(),
+                lockdown_proxy_port: 63_650,
+                display_name: Some("鏡妖的Apple\u{00A0}Watch".to_string()),
+            },
+        );
+        proxies.insert(
+            "00008301-watch-b".to_string(),
+            WatchProxyEndpoint {
+                watch_udid: "00008301-watch-b".to_string(),
+                host_iphone_udid: "00008110-iphone-b".to_string(),
+                lockdown_proxy_port: 63_651,
+                display_name: None,
+            },
+        );
+
+        let selected = select_watch_proxies_for_iphone("00008110-iphone-a", &proxies);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].watch_udid, "00008301-watch-a");
+        assert_eq!(selected[0].lockdown_proxy_port, 63_650);
+
+        let mut tracker = WatchChargingTracker::default();
+        let charging_snap = build_watch_lockdown_device_snapshot(
+            "00008301-watch-a",
+            "鏡妖的Apple\u{00A0}Watch",
+            IosBatteryReading {
+                capacity_pct: 86,
+                voltage_mv: None,
+                charging_state: ChargingState::Charging,
+                source_driver: "idevice::lockdown",
+            },
+            &mut tracker,
+            1_000,
+        );
+        assert_eq!(charging_snap.id, "idevice:watch:00008301-watch-a");
+        assert_eq!(charging_snap.display_name, "鏡妖的Apple Watch");
+        assert_eq!(charging_snap.category, DeviceCategory::Watch);
+        assert_eq!(charging_snap.transport, TransportKind::WifiCompanion);
+        assert_eq!(charging_snap.source_driver, "idevice::companion_lockdown");
+        assert_eq!(charging_snap.capacity_pct, 86);
+        assert_eq!(charging_snap.charging_state, ChargingState::Charging);
+        assert_eq!(charging_snap.charging_confirmed_at_unix, Some(1_000));
+
+        // Direct watchOS Lockdown reporting `Charging` past 180s renews confirmation rather than
+        // expiring like iPhone's stale `companion_proxy` cache.
+        let still_charging = build_watch_lockdown_device_snapshot(
+            "00008301-watch-a",
+            "鏡妖的Apple Watch",
+            IosBatteryReading {
+                capacity_pct: 86,
+                voltage_mv: None,
+                charging_state: ChargingState::Charging,
+                source_driver: "idevice::lockdown",
+            },
+            &mut tracker,
+            1_250,
+        );
+        assert_eq!(still_charging.charging_state, ChargingState::Charging);
+        assert_eq!(still_charging.charging_confirmed_at_unix, Some(1_250));
+
+        // Removing from charger immediately transitions to Discharging.
+        let discharging = build_watch_lockdown_device_snapshot(
+            "00008301-watch-a",
+            "",
+            IosBatteryReading {
+                capacity_pct: 86,
+                voltage_mv: None,
+                charging_state: ChargingState::Discharging,
+                source_driver: "idevice::lockdown",
+            },
+            &mut tracker,
+            1_300,
+        );
+        assert_eq!(discharging.display_name, "Apple Watch");
+        assert_eq!(discharging.charging_state, ChargingState::Discharging);
+        assert_eq!(discharging.charging_confirmed_at_unix, None);
     }
 }
