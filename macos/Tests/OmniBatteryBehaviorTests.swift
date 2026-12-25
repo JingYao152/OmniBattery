@@ -2691,6 +2691,65 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper")
     }
 
+    /// 23. Verifies `BatteryDashboardStore.rustSyncFingerprints(for:)` is order-independent and
+    /// immediately detects newly arrived Apple Watch / iPhone readings or status transitions without
+    /// churning on identical snapshots.
+    private static func testRustSnapshotSyncFingerprintChangeDetection() {
+        let now: UInt64 = 1_798_182_000
+        let iphone = UnifiedDeviceSnapshot(
+            id: "idevice:ios:00008110-test",
+            displayName: "鏡妖的iPhone",
+            category: .phone,
+            transport: .wifiLockdown,
+            sourceDriver: "idevice::diagnostics_relay",
+            capacityPct: 73,
+            voltageMv: 3978,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+        let watch = UnifiedDeviceSnapshot(
+            id: "idevice:watch:00008301-test",
+            displayName: "鏡妖的Apple Watch",
+            category: .watch,
+            transport: .wifiCompanion,
+            sourceDriver: "idevice::companion_proxy",
+            capacityPct: 92,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now + 1,
+            isStale: false
+        )
+
+        let beforeWatch = BatteryDashboardStore.rustSyncFingerprints(for: [iphone])
+        let afterWatchA = BatteryDashboardStore.rustSyncFingerprints(for: [iphone, watch])
+        let afterWatchB = BatteryDashboardStore.rustSyncFingerprints(for: [watch, iphone])
+        expect(
+            beforeWatch != afterWatchA,
+            "Arrival of paired Apple Watch must change rustSyncFingerprints"
+        )
+        expect(
+            afterWatchA == afterWatchB,
+            "rustSyncFingerprints must be order-independent for identical device sets"
+        )
+
+        var watchDroppedPct = watch
+        watchDroppedPct.capacityPct = 91
+        let afterDrop = BatteryDashboardStore.rustSyncFingerprints(for: [iphone, watchDroppedPct])
+        expect(
+            afterDrop != afterWatchA,
+            "Battery percentage change must be detected by rustSyncFingerprints"
+        )
+
+        print("[PASS] testRustSnapshotSyncFingerprintChangeDetection")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -2715,11 +2774,12 @@ private enum OmniBatteryBehaviorTests {
             testApplePencilCategoryFixAndAudioL0L1ComplementaryMerge()
             try testIDeviceWiFiAutoSyncBridgeAndStoreState()
             try testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper()
+            testRustSnapshotSyncFingerprintChangeDetection()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (22/22).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (23/23).")
     }
 }
 

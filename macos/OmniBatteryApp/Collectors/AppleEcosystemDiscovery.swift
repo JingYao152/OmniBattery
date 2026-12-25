@@ -242,18 +242,42 @@ public actor AppleEcosystemDiscovery {
         activeSnapshot: UnifiedSnapshot,
         ideviceStatus: IDeviceBridgeStatus? = nil
     ) async -> [DiscoveredAppleDevice] {
+        await discoverWithInputs(
+            activeSnapshot: activeSnapshot,
+            ideviceStatus: ideviceStatus
+        ).devices
+    }
+
+    /// Runs both local read-only probes concurrently within `<= 2.5s` and returns both the
+    /// reconciled `[DiscoveredAppleDevice]` list and the raw `CoreDevice` / `SPBluetoothDataType`
+    /// inputs so callers can re-reconcile in memory when `UnifiedSnapshot` updates without spawning
+    /// extra subprocesses.
+    ///
+    /// - Parameters:
+    ///   - activeSnapshot: Current unified battery snapshot collected by `BatteryDashboardStore`.
+    ///   - ideviceStatus: Optional Rust `idevice_status` diagnostic snapshot.
+    /// - Returns: Reconciled devices alongside cached raw `coreDevices` and `bluetoothDevices`.
+    public func discoverWithInputs(
+        activeSnapshot: UnifiedSnapshot,
+        ideviceStatus: IDeviceBridgeStatus? = nil
+    ) async -> (
+        devices: [DiscoveredAppleDevice],
+        coreDevices: [CoreDevicePairedRecord],
+        bluetoothDevices: [BluetoothAppleAccessoryRecord]
+    ) {
         async let coreDevicesTask = collectCoreDevicePairedDevices()
         async let bluetoothDevicesTask = collectSystemBluetoothAppleDevices()
 
         let coreDevices = await coreDevicesTask
         let bluetoothDevices = await bluetoothDevicesTask
 
-        return Self.reconcileAppleInventory(
+        let devices = Self.reconcileAppleInventory(
             activeDevices: activeSnapshot.devices,
             ideviceStatus: ideviceStatus,
             coreDevices: coreDevices,
             bluetoothDevices: bluetoothDevices
         )
+        return (devices, coreDevices, bluetoothDevices)
     }
 
     private func collectCoreDevicePairedDevices() async -> [CoreDevicePairedRecord] {

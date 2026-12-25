@@ -496,6 +496,25 @@ pub fn group_usbmuxd_candidates_by_udid<T>(
         .collect()
 }
 
+/// Computes the connection-phase timeout budget for a single `usbmuxd` transport candidate.
+///
+/// When fallback candidates remain (`remaining_candidates > 1`), splits the remaining per-device
+/// timeout across candidates (capped at `1_500ms`) for the initial TCP + Lockdown handshake so an
+/// unreachable IPv4/IPv6 endpoint fails fast without halving the post-connect `diagnostics_relay`
+/// and `companion_proxy` query budget once a candidate connects.
+pub fn resolve_candidate_connect_budget(
+    remaining: Duration,
+    remaining_candidates: usize,
+) -> Duration {
+    if remaining_candidates <= 1 {
+        return remaining;
+    }
+    let divisor = u32::try_from(remaining_candidates)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    (remaining / divisor).min(Duration::from_millis(1_500))
+}
+
 /// Extracts a `DeviceID -> InterfaceIndex` map from a raw macOS `usbmuxd` XML plist `ListDevices`
 /// response so IPv6 link-local (`fe80::/10`) Wi-Fi devices receive a valid BSD `scope_id`.
 ///
@@ -890,6 +909,18 @@ pub fn spawn_idevice_worker_with_shared(
 
             runtime.block_on(async move {
                 let mut watch_trackers: BTreeMap<String, WatchChargingTracker> = BTreeMap::new();
+                let watch_names: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(
+                    cache_store
+                        .entries()
+                        .iter()
+                        .filter_map(|(id, snap)| {
+                            let udid = id.strip_prefix("idevice:watch:")?;
+                            let normalized = normalize_apple_display_name(&snap.display_name);
+                            (!udid.is_empty() && !normalized.is_empty() && normalized != "Apple Watch")
+                                .then(|| (udid.to_string(), normalized))
+                        })
+                        .collect(),
+                ));
                 let listen_handle = tokio::spawn(watch_usbmuxd_attachments(
                     Arc::clone(&wake_for_thread),
                     shutdown_rx.clone(),
@@ -908,6 +939,7 @@ pub fn spawn_idevice_worker_with_shared(
                             config.per_device_timeout,
                             auto_enable,
                             &mut watch_trackers,
+                            Arc::clone(&watch_names),
                         ) => Some(polled),
                     };
 
@@ -1237,6 +1269,7 @@ async fn poll_usbmuxd_once(
     per_device_timeout: Duration,
     auto_enable_wifi_sync: bool,
     watch_trackers: &mut BTreeMap<String, WatchChargingTracker>,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> (Vec<UnifiedDeviceSnapshot>, Vec<IdeviceOnboardingRecord>) {
     let addr = idevice::usbmuxd::UsbmuxdAddr::default();
     let raw_devices = match tokio::time::timeout(per_device_timeout, async {
@@ -1282,6 +1315,7 @@ async fn poll_usbmuxd_once(
     let bundles = poll_devices_with_timeout(grouped, per_device_timeout, move |candidates| {
         let addr_clone = addr.clone();
         let scopes_clone = Arc::clone(&network_scopes);
+        let watch_names_clone = Arc::clone(&watch_names);
         async move {
             let device_deadline = tokio::time::Instant::now() + per_device_timeout;
             poll_usbmuxd_device_candidates(
@@ -1290,6 +1324,7 @@ async fn poll_usbmuxd_once(
                 &scopes_clone,
                 auto_enable_wifi_sync,
                 device_deadline,
+                watch_names_clone,
             )
             .await
         }
@@ -1319,6 +1354,7 @@ async fn poll_usbmuxd_device_candidates(
     network_scopes: &BTreeMap<u32, u32>,
     auto_enable_wifi_sync: bool,
     device_deadline: tokio::time::Instant,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Option<PolledIosBundle> {
     let total = candidates.len();
     for (idx, device) in candidates.into_iter().enumerate() {
@@ -1327,30 +1363,21 @@ async fn poll_usbmuxd_device_candidates(
         if remaining.is_zero() {
             break;
         }
-        let remaining_candidates = (total - idx) as u32;
-        let candidate_budget = if remaining_candidates > 1 {
-            remaining / remaining_candidates
-        } else {
-            remaining
-        };
-        let candidate_deadline = now + candidate_budget;
+        let remaining_candidates = total - idx;
+        let connect_budget = resolve_candidate_connect_budget(remaining, remaining_candidates);
         let scope_id = network_scopes.get(&device.device_id).copied();
-        let attempt = poll_single_usbmuxd_device(
+        if let Some(bundle) = poll_single_usbmuxd_device(
             device,
             addr.clone(),
             scope_id,
             auto_enable_wifi_sync,
-            candidate_deadline,
-        );
-        let result = if remaining_candidates > 1 {
-            tokio::time::timeout(candidate_budget, attempt)
-                .await
-                .unwrap_or(None)
-        } else {
-            attempt.await
-        };
-        if result.is_some() {
-            return result;
+            connect_budget,
+            device_deadline,
+            Arc::clone(&watch_names),
+        )
+        .await
+        {
+            return Some(bundle);
         }
     }
     None
@@ -1372,23 +1399,65 @@ async fn open_service_from_lockdown<S: idevice::IdeviceService>(
 }
 
 #[cfg(feature = "idevice-backend")]
-async fn query_companion_proxy_value(
+enum CompanionQueryOutcome {
+    Value(Value),
+    Unavailable,
+    /// `lockdown.start_service` itself timed out mid-frame, leaving the shared `LockdownClient`
+    /// stream desynchronized; callers MUST stop reusing `lockdown` immediately.
+    LockdownTainted,
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn query_companion_proxy_value_bounded(
     lockdown: &mut idevice::lockdown::LockdownClient,
     provider: &dyn idevice::provider::IdeviceProvider,
     pairing_file: &idevice::pairing_file::PairingFile,
     legacy: bool,
     watch_udid: &str,
     key: &str,
-) -> Option<Value> {
-    let mut proxy = open_service_from_lockdown::<idevice::companion_proxy::CompanionProxy>(
-        lockdown,
-        provider,
-        pairing_file,
-        legacy,
+    budget: Duration,
+) -> CompanionQueryOutcome {
+    use idevice::IdeviceService;
+    use idevice::companion_proxy::CompanionProxy;
+
+    if budget.is_zero() {
+        return CompanionQueryOutcome::Unavailable;
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+
+    // 1. Run `start_service` on the shared `LockdownClient`; if this step times out, signal
+    //    `LockdownTainted` so the caller never reads misaligned plist framing from `lockdown`.
+    let (port, ssl) = match tokio::time::timeout(
+        budget,
+        lockdown.start_service(CompanionProxy::service_name()),
     )
-    .await?;
-    let val = proxy.get_value(watch_udid, key).await.ok()?;
-    serde_json::to_value(&val).ok()
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => return CompanionQueryOutcome::Unavailable,
+        Err(_) => return CompanionQueryOutcome::LockdownTainted,
+    };
+
+    // 2. Bound only the ephemeral per-request `CompanionProxy` socket/TLS exchange with the
+    //    remaining budget; cancelling this ephemeral connection never taints `lockdown`.
+    let ephemeral_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if ephemeral_budget.is_zero() {
+        return CompanionQueryOutcome::Unavailable;
+    }
+    match tokio::time::timeout(ephemeral_budget, async {
+        let mut stream = provider.connect(port).await.ok()?;
+        if ssl {
+            stream.start_session(pairing_file, legacy).await.ok()?;
+        }
+        let mut proxy = CompanionProxy::from_stream(stream).await.ok()?;
+        let val = proxy.get_value(watch_udid, key).await.ok()?;
+        serde_json::to_value(&val).ok()
+    })
+    .await
+    {
+        Ok(Some(v)) => CompanionQueryOutcome::Value(v),
+        Ok(None) | Err(_) => CompanionQueryOutcome::Unavailable,
+    }
 }
 
 /// Concurrently executes `poll_fn` across `devices` on the current Tokio runtime, wrapping each
@@ -1433,7 +1502,9 @@ async fn poll_single_usbmuxd_device(
     addr: idevice::usbmuxd::UsbmuxdAddr,
     network_scope_id: Option<u32>,
     auto_enable_wifi_sync: bool,
+    connect_budget: Duration,
     deadline: tokio::time::Instant,
+    watch_names: Arc<Mutex<BTreeMap<String, String>>>,
 ) -> Option<PolledIosBundle> {
     use idevice::IdeviceService;
     use idevice::companion_proxy::CompanionProxy;
@@ -1447,48 +1518,64 @@ async fn poll_single_usbmuxd_device(
         idevice::usbmuxd::Connection::Unknown(_) => return None,
     };
 
-    let usbmux_provider = device.to_provider(addr, IDEVICE_CONNECTION_LABEL);
-    // Read existing host pair record only — never initiates interactive pairing prompts.
-    let pairing_file = usbmux_provider.get_pairing_file().await.ok()?;
+    let connection_type = device.connection_type.clone();
+    let udid = device.udid.clone();
 
-    // On macOS, native `/var/run/usbmuxd` rejects `MessageType: Connect` with `BadDevice` for
-    // `ConnectionType: Network` devices; Wi-Fi devices must be contacted over direct local TCP
-    // (preserving `InterfaceIndex` as `scope_id` for IPv6 link-local addresses). Fall back to
-    // `UsbmuxdProvider` if direct TCP fails to retain compatibility with `usbmuxd2` / `netmuxd`.
-    let (provider, mut lockdown): (Box<dyn IdeviceProvider>, LockdownClient) =
-        match device.connection_type {
-            idevice::usbmuxd::Connection::Usb => {
-                let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
-                (Box::new(usbmux_provider), lockdown)
-            }
-            idevice::usbmuxd::Connection::Network(ip) => {
-                let scope_id = match ip {
-                    std::net::IpAddr::V6(v6) if is_ipv6_link_local(v6) => {
-                        network_scope_id.filter(|&id| id > 0)
-                    }
-                    _ => None,
-                };
-                let tcp_provider = TcpProvider {
-                    addr: ip,
-                    scope_id,
-                    pairing_file: pairing_file.clone(),
-                    label: IDEVICE_CONNECTION_LABEL.to_string(),
-                };
-                match LockdownClient::connect(&tcp_provider).await {
-                    Ok(lockdown) => (Box::new(tcp_provider), lockdown),
-                    Err(_) => {
-                        let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
-                        (Box::new(usbmux_provider), lockdown)
+    // Bound only the initial pair-record + TCP/USB Lockdown handshake by `connect_budget` so
+    // unreachable dual-stack candidates fail fast while a connected endpoint retains the full
+    // remaining `deadline` for `diagnostics_relay` and `companion_proxy` queries.
+    let (pairing_file, provider, mut lockdown, legacy): (
+        idevice::pairing_file::PairingFile,
+        Box<dyn IdeviceProvider>,
+        LockdownClient,
+        bool,
+    ) = tokio::time::timeout(connect_budget, async move {
+        let usbmux_provider = device.to_provider(addr, IDEVICE_CONNECTION_LABEL);
+        // Read existing host pair record only — never initiates interactive pairing prompts.
+        let pairing_file = usbmux_provider.get_pairing_file().await.ok()?;
+
+        // On macOS, native `/var/run/usbmuxd` rejects `MessageType: Connect` with `BadDevice` for
+        // `ConnectionType: Network` devices; Wi-Fi devices must be contacted over direct local TCP
+        // (preserving `InterfaceIndex` as `scope_id` for IPv6 link-local addresses). Fall back to
+        // `UsbmuxdProvider` if direct TCP fails to retain compatibility with `usbmuxd2` / `netmuxd`.
+        let (provider, mut lockdown): (Box<dyn IdeviceProvider>, LockdownClient) =
+            match connection_type {
+                idevice::usbmuxd::Connection::Usb => {
+                    let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
+                    (Box::new(usbmux_provider), lockdown)
+                }
+                idevice::usbmuxd::Connection::Network(ip) => {
+                    let scope_id = match ip {
+                        std::net::IpAddr::V6(v6) if is_ipv6_link_local(v6) => {
+                            network_scope_id.filter(|&id| id > 0)
+                        }
+                        _ => None,
+                    };
+                    let tcp_provider = TcpProvider {
+                        addr: ip,
+                        scope_id,
+                        pairing_file: pairing_file.clone(),
+                        label: IDEVICE_CONNECTION_LABEL.to_string(),
+                    };
+                    match LockdownClient::connect(&tcp_provider).await {
+                        Ok(lockdown) => (Box::new(tcp_provider), lockdown),
+                        Err(_) => {
+                            let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
+                            (Box::new(usbmux_provider), lockdown)
+                        }
                     }
                 }
-            }
-            idevice::usbmuxd::Connection::Unknown(_) => return None,
-        };
+                idevice::usbmuxd::Connection::Unknown(_) => return None,
+            };
 
-    let legacy = lockdown.start_session(&pairing_file).await.ok()?;
+        let legacy = lockdown.start_session(&pairing_file).await.ok()?;
+        Some((pairing_file, provider, lockdown, legacy))
+    })
+    .await
+    .ok()??;
 
-    let wifi_outcome = match device.connection_type {
-        idevice::usbmuxd::Connection::Usb => {
+    let wifi_outcome = match transport {
+        TransportKind::UsbWired => {
             let current_wifi = lockdown
                 .get_value(
                     Some(ENABLE_WIFI_CONNECTIONS_KEY),
@@ -1516,11 +1603,11 @@ async fn poll_single_usbmuxd_device(
                 resolve_usb_wifi_sync_enablement(current_wifi, auto_enable_wifi_sync, || set_res)
             }
         }
-        idevice::usbmuxd::Connection::Network(_) => WifiSyncEnablementOutcome {
+        TransportKind::WifiLockdown => WifiSyncEnablementOutcome {
             wifi_sync_enabled: true,
             wifi_sync_enable_attempted: false,
         },
-        idevice::usbmuxd::Connection::Unknown(_) => return None,
+        _ => return None,
     };
 
     let display_name = lockdown
@@ -1584,28 +1671,32 @@ async fn poll_single_usbmuxd_device(
 
     let now_unix = unix_now();
     let ios_device = reading.map(|r| {
-        build_ios_device_snapshot(&device.udid, &display_name, category, transport, r, now_unix)
+        build_ios_device_snapshot(&udid, &display_name, category, transport, r, now_unix)
     });
 
     // Bound `companion_proxy` to the remaining device deadline minus a safety margin (capped at
-    // 2.2s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
+    // 3.2s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
     // an already-collected iPhone/iPad reading.
     //
     // Note: iOS `com.apple.companion_proxy` is a one-request-per-connection service — the daemon
     // closes the TCP stream immediately after serving a single `GetDeviceRegistry` or
     // `GetValueFromRegistry` command. Each command therefore opens a fresh service stream over the
-    // existing Lockdown session rather than reusing a closed stream.
-    const WATCH_SAFETY_MARGIN: Duration = Duration::from_millis(250);
+    // existing Lockdown session rather than reusing a closed stream. Known Watch display names are
+    // cached across sweeps to avoid redundant TLS handshakes, and already-collected Watch capacity
+    // readings are preserved even if an optional secondary attribute hits the deadline.
+    const WATCH_SAFETY_MARGIN: Duration = Duration::from_millis(200);
     let watch_budget = deadline
         .saturating_duration_since(tokio::time::Instant::now())
         .saturating_sub(WATCH_SAFETY_MARGIN)
-        .min(Duration::from_millis(2_200));
+        .min(Duration::from_millis(3_200));
 
-    let (watches, companion_timed_out) = if category != DeviceCategory::Phone || watch_budget.is_zero() {
-        (Vec::new(), false)
+    let mut watches = Vec::new();
+    let mut lockdown_tainted = false;
+    let companion_timed_out = if category != DeviceCategory::Phone || watch_budget.is_zero() {
+        false
     } else {
-        match tokio::time::timeout(watch_budget, async {
-            let mut found = Vec::new();
+        let watch_deadline = tokio::time::Instant::now() + watch_budget;
+        tokio::time::timeout(watch_budget, async {
             let watch_udids = match open_service_from_lockdown::<CompanionProxy>(
                 &mut lockdown,
                 &*provider,
@@ -1623,95 +1714,168 @@ async fn poll_single_usbmuxd_device(
 
             let check_active = watch_udids.len() > 1;
             for watch_udid in watch_udids {
-                if check_active
-                    && let Some(active_val) = query_companion_proxy_value(
+                if check_active {
+                    let active_budget =
+                        watch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match query_companion_proxy_value_bounded(
                         &mut lockdown,
                         &*provider,
                         &pairing_file,
                         legacy,
                         &watch_udid,
                         "IsActive",
+                        active_budget,
                     )
                     .await
-                    && parse_plist_bool(&active_val) == Some(false)
-                {
-                    continue;
+                    {
+                        CompanionQueryOutcome::Value(active_val)
+                            if parse_plist_bool(&active_val) == Some(false) =>
+                        {
+                            continue;
+                        }
+                        CompanionQueryOutcome::LockdownTainted => {
+                            lockdown_tainted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
 
-                let pct = match query_companion_proxy_value(
+                let pct_budget =
+                    watch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let pct = match query_companion_proxy_value_bounded(
                     &mut lockdown,
                     &*provider,
                     &pairing_file,
                     legacy,
                     &watch_udid,
                     "BatteryCurrentCapacity",
+                    pct_budget,
                 )
                 .await
-                .and_then(|v| parse_strict_percentage(&v))
                 {
-                    Some(p) => p,
-                    None => continue,
+                    CompanionQueryOutcome::Value(v) => match parse_strict_percentage(&v) {
+                        Some(p) => p,
+                        None => continue,
+                    },
+                    CompanionQueryOutcome::Unavailable => continue,
+                    CompanionQueryOutcome::LockdownTainted => {
+                        lockdown_tainted = true;
+                        break;
+                    }
                 };
 
-                let raw_charging = query_companion_proxy_value(
+                let charging_budget = watch_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_millis(800));
+                let raw_charging = match query_companion_proxy_value_bounded(
                     &mut lockdown,
                     &*provider,
                     &pairing_file,
                     legacy,
                     &watch_udid,
                     "BatteryIsCharging",
+                    charging_budget,
                 )
                 .await
-                .and_then(|v| parse_plist_bool(&v))
-                .unwrap_or(false);
-
-                let watch_name = match query_companion_proxy_value(
-                    &mut lockdown,
-                    &*provider,
-                    &pairing_file,
-                    legacy,
-                    &watch_udid,
-                    "DeviceName",
-                )
-                .await
-                .and_then(|j| j.as_str().map(normalize_apple_display_name))
-                .filter(|s| !s.is_empty())
                 {
-                    Some(name) => name,
-                    None => query_companion_proxy_value(
+                    CompanionQueryOutcome::Value(v) => parse_plist_bool(&v).unwrap_or(false),
+                    CompanionQueryOutcome::Unavailable => false,
+                    CompanionQueryOutcome::LockdownTainted => {
+                        lockdown_tainted = true;
+                        false
+                    }
+                };
+
+                let cached_name = watch_names
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(&watch_udid).cloned());
+                let watch_name = if let Some(name) = cached_name {
+                    name
+                } else if lockdown_tainted {
+                    "Apple Watch".to_string()
+                } else {
+                    let name_budget = watch_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(700));
+                    let name_deadline = tokio::time::Instant::now() + name_budget;
+                    let queried = match query_companion_proxy_value_bounded(
                         &mut lockdown,
                         &*provider,
                         &pairing_file,
                         legacy,
                         &watch_udid,
-                        "name",
+                        "DeviceName",
+                        name_budget,
                     )
                     .await
-                    .and_then(|j| j.as_str().map(normalize_apple_display_name))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Apple Watch".to_string()),
+                    {
+                        CompanionQueryOutcome::Value(j) => j
+                            .as_str()
+                            .map(normalize_apple_display_name)
+                            .filter(|s| !s.is_empty()),
+                        CompanionQueryOutcome::LockdownTainted => {
+                            lockdown_tainted = true;
+                            None
+                        }
+                        CompanionQueryOutcome::Unavailable => None,
+                    };
+                    let queried = if queried.is_some() || lockdown_tainted {
+                        queried
+                    } else {
+                        let fallback_budget = name_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        match query_companion_proxy_value_bounded(
+                            &mut lockdown,
+                            &*provider,
+                            &pairing_file,
+                            legacy,
+                            &watch_udid,
+                            "name",
+                            fallback_budget,
+                        )
+                        .await
+                        {
+                            CompanionQueryOutcome::Value(j) => j
+                                .as_str()
+                                .map(normalize_apple_display_name)
+                                .filter(|s| !s.is_empty()),
+                            CompanionQueryOutcome::LockdownTainted => {
+                                lockdown_tainted = true;
+                                None
+                            }
+                            CompanionQueryOutcome::Unavailable => None,
+                        }
+                    };
+                    if let Some(ref resolved) = queried
+                        && let Ok(mut guard) = watch_names.lock()
+                    {
+                        guard.insert(watch_udid.clone(), resolved.clone());
+                    }
+                    queried.unwrap_or_else(|| "Apple Watch".to_string())
                 };
 
-                found.push(RawWatchReading {
+                watches.push(RawWatchReading {
                     udid: watch_udid,
                     display_name: watch_name,
                     capacity_pct: pct,
                     raw_companion_charging: raw_charging,
                     live_power_event_seen: false,
                 });
+
+                if lockdown_tainted {
+                    break;
+                }
             }
-            found
         })
         .await
-        {
-            Ok(found) => (found, false),
-            Err(_) => (Vec::new(), true),
-        }
+        .is_err()
     };
 
     // Only issue a graceful Lockdown StopSession when the stream was not interrupted mid-flight
-    // by a `companion_proxy` timeout and enough deadline budget remains.
-    if !companion_timed_out {
+    // by a `companion_proxy` or `start_service` timeout and enough deadline budget remains.
+    if !companion_timed_out && !lockdown_tainted {
         let stop_budget = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .saturating_sub(Duration::from_millis(50))
@@ -1733,7 +1897,7 @@ async fn poll_single_usbmuxd_device(
     };
 
     let onboarding = IdeviceOnboardingRecord {
-        udid: device.udid.clone(),
+        udid,
         display_name: normalized_display_name,
         product_type,
         category,
@@ -2247,5 +2411,25 @@ mod tests {
         assert!(!is_usbmuxd_attached_event_xml(detached));
         assert!(!is_usbmuxd_attached_event_xml(result));
         assert!(!is_usbmuxd_attached_event_xml("<plist><dict><key>MessageType"));
+    }
+
+    #[test]
+    fn candidate_connect_budget_caps_multi_candidate_handshake_without_starving_single_candidate() {
+        assert_eq!(
+            resolve_candidate_connect_budget(Duration::from_secs(4), 1),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            resolve_candidate_connect_budget(Duration::from_secs(4), 2),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            resolve_candidate_connect_budget(Duration::from_secs(4), 4),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            resolve_candidate_connect_budget(Duration::from_millis(900), 2),
+            Duration::from_millis(450)
+        );
     }
 }

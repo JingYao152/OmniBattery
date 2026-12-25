@@ -229,22 +229,51 @@ private struct AppleEcosystemDeviceRow: View {
             }
             return OmniL10n.text(zh: "已接入实时电量采集", en: "Live battery telemetry active", language: lang)
         case .sleepingCached:
+            let isBluetoothTransport = device.transport == .bluetoothLe || device.transport == .bluetoothClassic
             if let updated = device.lastUpdatedUnix {
                 let age = AppleDesignTokens.relativeUpdatedText(for: updated, language: lang)
+                if isBluetoothTransport {
+                    return OmniL10n.text(
+                        zh: "蓝牙已断开 · 保留上次缓存 · 上次更新 \(age)",
+                        en: "Bluetooth disconnected · Cached · Updated \(age)",
+                        language: lang
+                    )
+                }
                 return OmniL10n.text(
                     zh: "设备锁屏浅休眠 · 上次更新 \(age)",
                     en: "Cached while asleep · Updated \(age)",
                     language: lang
                 )
             }
+            if isBluetoothTransport {
+                return OmniL10n.text(
+                    zh: "蓝牙已断开 · 已保留上次缓存电量",
+                    en: "Bluetooth disconnected · Retaining cached battery level",
+                    language: lang
+                )
+            }
             return OmniL10n.text(zh: "设备锁屏浅休眠 · 已保留缓存电量", en: "Asleep · Retaining cached battery level", language: lang)
         case .needsFirstUSBWiFiActivation:
+            if device.category == .watch {
+                return OmniL10n.text(
+                    zh: "请先将配对的 iPhone 插一次 USB 并解锁信任以开启 Wi-Fi 同步，Apple Watch 电量将通过 iPhone 自动同步",
+                    en: "Plug your paired iPhone in once via USB and tap Trust to enable Wi-Fi sync; Apple Watch syncs through iPhone",
+                    language: lang
+                )
+            }
             return OmniL10n.text(
                 zh: "插一次 USB 数据线并解锁信任，即可自动开启局域网 Wi-Fi 与 Watch 免线同步",
                 en: "Plug in once via USB and tap Trust to activate LAN Wi-Fi & Watch sync",
                 language: lang
             )
         case .bluetoothStandby:
+            if device.symbolName == "applepencil" {
+                return OmniL10n.text(
+                    zh: "吸附在 iPad 上时 iPadOS 不通过 Lockdown 暴露笔电量；仅直连本机蓝牙时自动显示电量",
+                    en: "iPadOS does not expose paired Pencil battery over Lockdown; displays automatically only when connected to this Mac via Bluetooth",
+                    language: lang
+                )
+            }
             if device.category == .earbuds || device.category == .headset {
                 return OmniL10n.text(
                     zh: "连接蓝牙后自动零权限显示；也可开启下方 L1 查看开盖电量",

@@ -20,6 +20,60 @@ public final class BatteryDashboardStore {
     public static let minPollIntervalSec: Int = 15
     /// Maximum allowed background polling interval (`3600s`).
     public static let maxPollIntervalSec: Int = 3600
+    /// Lightweight in-memory Rust snapshot change-check cadence (`5s`) used to absorb async
+    /// `idevice-worker` (`usbmuxd Listen` / Wi-Fi Watch) and `hid-poller` updates without spawning
+    /// any macOS subprocesses.
+    public static let rustSnapshotWatchIntervalSec: Int = 5
+
+    /// Lightweight change-detection fingerprint for a Rust-produced device snapshot (`2.4G HID` or
+    /// `idevice`), enabling sub-millisecond in-memory change checks without spawning macOS
+    /// subprocesses or rewriting unchanged snapshots.
+    public struct RustDeviceSyncFingerprint: Equatable, Sendable {
+        /// Canonical device identifier.
+        public let id: String
+        /// Normalized user-facing device name.
+        public let displayName: String
+        /// Clamped battery percentage (`0...100`).
+        public let capacityPct: UInt8
+        /// Optional pack voltage in millivolts (`mV`).
+        public let voltageMv: UInt32?
+        /// Normalized charging direction.
+        public let chargingState: ChargingState
+        /// Live reachability or light-sleep status.
+        public let presence: PresenceState
+        /// Freshness expiration flag.
+        public let isStale: Bool
+        /// `true` for real/cached readings; `false` for cold-start asleep placeholders.
+        public let hasKnownReading: Bool
+        /// Last hardware update timestamp in seconds.
+        public let lastUpdatedUnix: UInt64
+
+        /// Creates a deterministic change-detection fingerprint from a `UnifiedDeviceSnapshot`.
+        public init(device: UnifiedDeviceSnapshot) {
+            self.id = device.id
+            self.displayName = device.displayName
+            self.capacityPct = device.capacityPct
+            self.voltageMv = device.voltageMv
+            self.chargingState = device.chargingState
+            self.presence = device.presence
+            self.isStale = device.isStale
+            self.hasKnownReading = device.hasKnownReading
+            self.lastUpdatedUnix = device.lastUpdatedUnix
+        }
+    }
+
+    /// Computes a deterministically sorted array of `RustDeviceSyncFingerprint` values for
+    /// lightweight equality comparison against the previous Rust snapshot.
+    ///
+    /// - Parameter devices: Raw device array returned by `RustCoreBridge.readSnapshot()`.
+    /// - Returns: Fingerprints sorted ascending by canonical `id`.
+    public nonisolated static func rustSyncFingerprints(
+        for devices: [UnifiedDeviceSnapshot]
+    ) -> [RustDeviceSyncFingerprint] {
+        devices
+            .map(RustDeviceSyncFingerprint.init(device:))
+            .sorted { $0.id < $1.id }
+    }
 
     /// Latest unified device snapshot rendered by the Control Center menu bar popover.
     public private(set) var snapshot: UnifiedSnapshot = .empty()
@@ -83,6 +137,15 @@ public final class BatteryDashboardStore {
     private var pendingDeferredPowerRefresh: Bool = false
     private var lastRefreshDate: Date = .distantPast
     private var lastSyncedRustPollIntervalSec: Int?
+    private var hasCompletedInitialRefreshPass: Bool = false
+    private var lastMacDevices: [UnifiedDeviceSnapshot] = []
+    private var lastHeadsetResult = HeadsetCLICollectionResult(devices: [], standbyReceiverIDs: [])
+    private var lastBTResult = L0BluetoothCollectionResult(devices: [], inventory: .empty)
+    private var lastBLEDevices: [UnifiedDeviceSnapshot] = []
+    private var lastRustSyncFingerprints: [RustDeviceSyncFingerprint] = []
+    private var cachedDiscoveryCoreDevices: [CoreDevicePairedRecord] = []
+    private var cachedDiscoveryBTDevices: [BluetoothAppleAccessoryRecord] = []
+    private var hasCompletedAppleDiscovery: Bool = false
     private let lifecycleBag = LifecycleObserverBag()
 
     /// Initializes the store, subscribes to `NSWorkspace` sleep/wake and `UserDefaults` preference
@@ -240,6 +303,77 @@ public final class BatteryDashboardStore {
         if !btModelCatalog.isEmpty {
             DevicePresentationPreferences.shared.mergeRecognizedHardwareNames(btModelCatalog)
         }
+        let isFirstPass = !hasCompletedInitialRefreshPass
+        hasCompletedInitialRefreshPass = true
+        lastMacDevices = macDevices
+        lastHeadsetResult = headsetResult
+        lastBTResult = btResult
+        lastBLEDevices = bleDevices
+        lastRustSyncFingerprints = Self.rustSyncFingerprints(for: rustDevices)
+
+        assembleAndCommitSnapshot(
+            macDevices: macDevices,
+            rustDevices: rustDevices,
+            headsetResult: headsetResult,
+            btResult: btResult,
+            bleDevices: bleDevices,
+            enableHeadsetCLI: enableHeadsetCLI,
+            nowUnix: nowUnix,
+            hostName: hostName
+        )
+
+        // When the user triggers a manual refresh (`⌘R`) or on cold launch, `idevice-worker`
+        // performs async Wi-Fi Lockdown / `companion_proxy` (Apple Watch) queries that finish
+        // 1–4s after `collectAsyncCollectors` returns. Schedule two lightweight zero-subprocess
+        // Rust snapshot checks so newly arrived iPhone/iPad/Watch readings appear immediately.
+        if backgroundTasksEnabled && (userInitiated || isFirstPass) {
+            schedulePostTriggerRustSync()
+        }
+    }
+
+    /// Performs a lightweight, non-blocking in-memory read of `RustCoreBridge.readSnapshot()` and
+    /// immediately commits an updated `UnifiedSnapshot` whenever any Rust-sourced device (`2.4G`
+    /// HID or `idevice` iPhone/iPad/Watch) arrived or changed since the previous pass.
+    ///
+    /// Never spawns macOS subprocesses and returns `false` with zero snapshot churn when unchanged.
+    ///
+    /// - Returns: `true` if fresh Rust device changes were detected and committed; otherwise `false`.
+    @discardableResult
+    public func syncRustSnapshotIfChanged() -> Bool {
+        guard !isRefreshing, !useShowcasePreview, !isSystemSleeping, hasCompletedInitialRefreshPass else {
+            return false
+        }
+        let rustDevices = rustBridge.readSnapshot()?.devices ?? []
+        let nextFingerprints = Self.rustSyncFingerprints(for: rustDevices)
+        guard nextFingerprints != lastRustSyncFingerprints else {
+            return false
+        }
+        lastRustSyncFingerprints = nextFingerprints
+        let nowUnix = UInt64(Date().timeIntervalSince1970)
+        let hostName = Host.current().localizedName ?? "Mac"
+        assembleAndCommitSnapshot(
+            macDevices: lastMacDevices,
+            rustDevices: rustDevices,
+            headsetResult: lastHeadsetResult,
+            btResult: lastBTResult,
+            bleDevices: lastBLEDevices,
+            enableHeadsetCLI: appliedEnableHeadsetCLI,
+            nowUnix: nowUnix,
+            hostName: hostName
+        )
+        return true
+    }
+
+    private func assembleAndCommitSnapshot(
+        macDevices: [UnifiedDeviceSnapshot],
+        rustDevices: [UnifiedDeviceSnapshot],
+        headsetResult: HeadsetCLICollectionResult,
+        btResult: L0BluetoothCollectionResult,
+        bleDevices: [UnifiedDeviceSnapshot],
+        enableHeadsetCLI: Bool,
+        nowUnix: UInt64,
+        hostName: String
+    ) {
         let combined = macDevices + rustDevices + headsetResult.devices + btResult.devices + bleDevices
         let liveDeduplicated = Self.mergeAndDeduplicate(combined)
         let withRetainedPeripherals = peripheralCacheStore.reconcile(
@@ -281,6 +415,21 @@ public final class BatteryDashboardStore {
             devices: ordered
         )
         commit(next: next)
+    }
+
+    private func schedulePostTriggerRustSync() {
+        let task = Task { @MainActor [weak self] in
+            for delaySec in [2.0, 2.5] {
+                do {
+                    try await Task.sleep(for: .seconds(delaySec))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.syncRustSnapshotIfChanged()
+            }
+        }
+        lifecycleBag.replacePostTriggerRustSyncTask(task)
     }
 
     /// Executes a single collection pass in strict cold-start-friendly order:
@@ -413,11 +562,26 @@ public final class BatteryDashboardStore {
         let bridgeStatus = rustBridge.queryIDeviceStatus()
         ideviceBridgeStatus = bridgeStatus
         let currentSnapshot = snapshot
-        let discovered = await appleEcosystemDiscovery.discover(
+        let result = await appleEcosystemDiscovery.discoverWithInputs(
             activeSnapshot: currentSnapshot,
             ideviceStatus: bridgeStatus
         )
-        discoveredAppleDevices = discovered
+        cachedDiscoveryCoreDevices = result.coreDevices
+        cachedDiscoveryBTDevices = result.bluetoothDevices
+        hasCompletedAppleDiscovery = true
+
+        // Re-reconcile against the latest live `snapshot` and bridge status after the `await`
+        // completes so arrivals during `discoverWithInputs` are never overwritten with stale
+        // pre-`await` data, and showcase mode toggled mid-flight is never clobbered.
+        guard !useShowcasePreview else { return }
+        let latestBridgeStatus = rustBridge.queryIDeviceStatus()
+        ideviceBridgeStatus = latestBridgeStatus
+        discoveredAppleDevices = AppleEcosystemDiscovery.reconcileAppleInventory(
+            activeDevices: snapshot.devices,
+            ideviceStatus: latestBridgeStatus,
+            coreDevices: result.coreDevices,
+            bluetoothDevices: result.bluetoothDevices
+        )
     }
 
     // MARK: - Unknown 2.4GHz HID Scanner & Custom Generic Rule Controls
@@ -825,7 +989,9 @@ public final class BatteryDashboardStore {
         isSystemSleeping = true
         pendingDeferredPowerRefresh = false
         lifecycleBag.cancelDeferredPowerRefresh()
+        lifecycleBag.cancelPostTriggerRustSyncTask()
         lifecycleBag.cancelPollingTask()
+        lifecycleBag.cancelRustWatcherTask()
         await continuityBLECollector.pauseForSleep()
     }
 
@@ -903,6 +1069,7 @@ public final class BatteryDashboardStore {
     private func restartPollingLoop() {
         guard backgroundTasksEnabled, !isSystemSleeping else {
             lifecycleBag.cancelPollingTask()
+            lifecycleBag.cancelRustWatcherTask()
             return
         }
 
@@ -921,6 +1088,23 @@ public final class BatteryDashboardStore {
             }
         }
         lifecycleBag.replacePollingTask(task)
+
+        // Lightweight 5s in-memory Rust snapshot watcher so async `idevice-worker` arrivals
+        // (`usbmuxd Listen` Wi-Fi wakeups and Apple Watch `companion_proxy` polls) surface
+        // promptly instead of waiting up to `pollIntervalSeconds` (`60s`).
+        let watchInterval = Self.rustSnapshotWatchIntervalSec
+        let watcherTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(watchInterval))
+                } catch {
+                    break
+                }
+                guard let self, !Task.isCancelled else { break }
+                self.syncRustSnapshotIfChanged()
+            }
+        }
+        lifecycleBag.replaceRustWatcherTask(watcherTask)
     }
 
     /// Returns retained 24–72h battery history samples for `device` (or showcase preview trajectory).
@@ -944,6 +1128,19 @@ public final class BatteryDashboardStore {
         self.snapshot = next
         if !useShowcasePreview {
             historyStore.record(snapshot: next)
+            if hasCompletedAppleDiscovery {
+                let bridgeStatus = rustBridge.queryIDeviceStatus()
+                ideviceBridgeStatus = bridgeStatus
+                let reconciled = AppleEcosystemDiscovery.reconcileAppleInventory(
+                    activeDevices: next.devices,
+                    ideviceStatus: bridgeStatus,
+                    coreDevices: cachedDiscoveryCoreDevices,
+                    bluetoothDevices: cachedDiscoveryBTDevices
+                )
+                if reconciled != discoveredAppleDevices {
+                    discoveredAppleDevices = reconciled
+                }
+            }
         }
         alertNotifier.evaluate(snapshot: next, isShowcasePreview: useShowcasePreview)
         try? AppGroupStore.writeSnapshotAtomically(next, previous: previous)
@@ -985,6 +1182,8 @@ private final class LifecycleObserverBag: @unchecked Sendable {
     private var workspaceTokens: [NSObjectProtocol] = []
     private var defaultTokens: [NSObjectProtocol] = []
     private var pollingTask: Task<Void, Never>?
+    private var rustWatcherTask: Task<Void, Never>?
+    private var postTriggerRustSyncTask: Task<Void, Never>?
     private var deferredPowerRefreshTask: Task<Void, Never>?
 
     func addWorkspaceObservers(_ tokens: [NSObjectProtocol]) {
@@ -1015,6 +1214,38 @@ private final class LifecycleObserverBag: @unchecked Sendable {
         previous?.cancel()
     }
 
+    func replaceRustWatcherTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        let previous = rustWatcherTask
+        rustWatcherTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelRustWatcherTask() {
+        lock.lock()
+        let previous = rustWatcherTask
+        rustWatcherTask = nil
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func replacePostTriggerRustSyncTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        let previous = postTriggerRustSyncTask
+        postTriggerRustSyncTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelPostTriggerRustSyncTask() {
+        lock.lock()
+        let previous = postTriggerRustSyncTask
+        postTriggerRustSyncTask = nil
+        lock.unlock()
+        previous?.cancel()
+    }
+
     func replaceDeferredPowerRefresh(_ task: Task<Void, Never>) {
         lock.lock()
         let previous = deferredPowerRefreshTask
@@ -1036,14 +1267,20 @@ private final class LifecycleObserverBag: @unchecked Sendable {
         let wsTokens = workspaceTokens
         let defTokens = defaultTokens
         let task = pollingTask
+        let watcherTask = rustWatcherTask
+        let postSyncTask = postTriggerRustSyncTask
         let deferredTask = deferredPowerRefreshTask
         workspaceTokens.removeAll()
         defaultTokens.removeAll()
         pollingTask = nil
+        rustWatcherTask = nil
+        postTriggerRustSyncTask = nil
         deferredPowerRefreshTask = nil
         lock.unlock()
 
         task?.cancel()
+        watcherTask?.cancel()
+        postSyncTask?.cancel()
         deferredTask?.cancel()
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for token in wsTokens {
