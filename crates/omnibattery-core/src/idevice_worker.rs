@@ -4,9 +4,12 @@
 //! # Concurrency & Network Boundaries
 //! - Under the `idevice-backend` feature, [`IdeviceWorkerHandle`] owns a dedicated OS thread
 //!   running a single-threaded Tokio runtime (`Builder::new_current_thread()`).
-//! - All communication goes strictly through local `/var/run/usbmuxd` (covering USB and already
-//!   paired LAN Wi-Fi Sync devices). No outbound internet connections or interactive device
-//!   pairing prompts are ever initiated.
+//! - Device discovery and pairing-record lookups go strictly through local `/var/run/usbmuxd`
+//!   (covering USB and already paired LAN Wi-Fi Sync devices). For USB devices, service tunnels
+//!   use `usbmuxd` `Connect`; for LAN `Connection::Network` devices, connections use direct local
+//!   TCP (`TcpProvider`, preserving IPv6 link-local `InterfaceIndex` `scope_id` from `usbmuxd`)
+//!   with a `UsbmuxdProvider` fallback for non-macOS muxers. No outbound internet connections or
+//!   interactive device pairing prompts are ever initiated.
 //! - Every per-device connection and query is wrapped in a hard
 //!   [`IDEVICE_PER_DEVICE_TIMEOUT_SECS`] (`4` second) timeout so offline or sleeping LAN devices
 //!   degrade silently without blocking online devices.
@@ -445,6 +448,183 @@ pub fn deduplicate_by_udid_prefer_usb<T>(
     selected.into_values().collect()
 }
 
+/// Returns `true` when `addr` is an IPv6 unicast link-local address (`fe80::/10`), which requires
+/// a non-zero BSD interface `scope_id` (`sin6_scope_id`) when connecting via TCP on macOS.
+pub fn is_ipv6_link_local(addr: std::net::Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Groups discovered `usbmuxd` entries by UDID and orders candidate transports per device.
+///
+/// - Priority `0` represents USB: whenever a USB entry is present for a UDID, all Wi-Fi network
+///   entries for that same UDID are discarded so the wired transport is polled exclusively.
+/// - For Wi-Fi-only UDIDs (for example dual-stack IPv4 + IPv6 link-local Bonjour records), all
+///   network candidates are retained and sorted ascending by priority (typically IPv4 = `1`,
+///   IPv6 global/ULA = `2`, IPv6 link-local = `3`) so fallback endpoints can be tried in order.
+pub fn group_usbmuxd_candidates_by_udid<T>(
+    items: Vec<T>,
+    udid_of: impl Fn(&T) -> &str,
+    priority_of: impl Fn(&T) -> u8,
+) -> Vec<Vec<T>> {
+    let mut grouped: BTreeMap<String, Vec<(u8, T)>> = BTreeMap::new();
+    for item in items {
+        let prio = priority_of(&item);
+        grouped
+            .entry(udid_of(&item).to_string())
+            .or_default()
+            .push((prio, item));
+    }
+
+    grouped
+        .into_values()
+        .map(|mut candidates| {
+            candidates.sort_by_key(|(prio, _)| *prio);
+            if candidates.first().is_some_and(|(prio, _)| *prio == 0) {
+                // USB takes exclusive priority over any Wi-Fi entries for the same UDID.
+                candidates.truncate(1);
+            }
+            candidates.into_iter().map(|(_, item)| item).collect()
+        })
+        .collect()
+}
+
+/// Extracts a `DeviceID -> InterfaceIndex` map from a raw macOS `usbmuxd` XML plist `ListDevices`
+/// response so IPv6 link-local (`fe80::/10`) Wi-Fi devices receive a valid BSD `scope_id`.
+///
+/// Tolerates arbitrary XML whitespace, key ordering, nested `<dict>` structures, and malformed
+/// payloads (returning only complete positive `(device_id, interface_index)` pairs).
+pub fn parse_usbmuxd_list_devices_scopes(xml: &str) -> BTreeMap<u32, u32> {
+    let mut scopes = BTreeMap::new();
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+
+    let mut pending_key: Option<&str> = None;
+    let mut awaiting_device_list_array = false;
+    let mut in_device_list_array = false;
+    let mut array_depth = 0usize;
+    let mut dict_depth = 0usize;
+
+    let mut cur_device_id: Option<u32> = None;
+    let mut cur_interface_index: Option<u32> = None;
+
+    while pos < bytes.len() {
+        let Some(rel_open) = xml[pos..].find('<') else {
+            break;
+        };
+        let open = pos + rel_open;
+        let Some(rel_close) = xml[open + 1..].find('>') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let tag = xml[open + 1..close].trim();
+        pos = close + 1;
+
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+
+        if tag == "key" {
+            if let Some(rel_end) = xml[pos..].find("</key>") {
+                let key_text = xml[pos..pos + rel_end].trim();
+                pending_key = Some(key_text);
+                awaiting_device_list_array = !in_device_list_array && key_text == "DeviceList";
+                pos += rel_end + "</key>".len();
+            }
+            continue;
+        }
+
+        if tag == "array" {
+            if awaiting_device_list_array {
+                awaiting_device_list_array = false;
+                in_device_list_array = true;
+                array_depth = 1;
+                dict_depth = 0;
+            } else if in_device_list_array {
+                array_depth += 1;
+            }
+            pending_key = None;
+            continue;
+        }
+
+        if tag == "array/" {
+            awaiting_device_list_array = false;
+            pending_key = None;
+            continue;
+        }
+
+        if tag == "/array" {
+            if in_device_list_array {
+                array_depth = array_depth.saturating_sub(1);
+                if array_depth == 0 {
+                    in_device_list_array = false;
+                    dict_depth = 0;
+                }
+            }
+            pending_key = None;
+            continue;
+        }
+
+        if !in_device_list_array {
+            awaiting_device_list_array = false;
+            pending_key = None;
+            continue;
+        }
+
+        if tag == "dict" {
+            dict_depth += 1;
+            if array_depth == 1 && dict_depth == 1 {
+                cur_device_id = None;
+                cur_interface_index = None;
+            }
+            pending_key = None;
+            continue;
+        }
+
+        if tag == "/dict" {
+            if array_depth == 1 && dict_depth == 1 {
+                if let (Some(dev_id), Some(if_idx)) = (cur_device_id, cur_interface_index)
+                    && if_idx > 0
+                {
+                    scopes.insert(dev_id, if_idx);
+                }
+                cur_device_id = None;
+                cur_interface_index = None;
+            }
+            dict_depth = dict_depth.saturating_sub(1);
+            pending_key = None;
+            continue;
+        }
+
+        if tag == "integer" {
+            if let Some(rel_end) = xml[pos..].find("</integer>") {
+                let raw_num = xml[pos..pos + rel_end].trim();
+                if array_depth == 1 && (dict_depth == 1 || dict_depth == 2) {
+                    if let Ok(val) = raw_num.parse::<u32>() {
+                        match pending_key {
+                            Some("DeviceID") if cur_device_id.is_none() || dict_depth == 1 => {
+                                cur_device_id = Some(val);
+                            }
+                            Some("InterfaceIndex") => {
+                                cur_interface_index = Some(val);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                pos += rel_end + "</integer>".len();
+            }
+            pending_key = None;
+            continue;
+        }
+
+        if !tag.starts_with('/') {
+            pending_key = None;
+        }
+    }
+
+    scopes
+}
+
 fn unwrap_battery_dict(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     let obj = value.as_object()?;
     for nested_key in ["GasGauge", "AppleSmartBattery", "IORegistry", "BatteryData"] {
@@ -816,6 +996,71 @@ struct PolledIosBundle {
 }
 
 #[cfg(feature = "idevice-backend")]
+fn usbmuxd_transport_priority(connection: &idevice::usbmuxd::Connection) -> u8 {
+    match connection {
+        idevice::usbmuxd::Connection::Usb => 0,
+        idevice::usbmuxd::Connection::Network(std::net::IpAddr::V4(_)) => 1,
+        idevice::usbmuxd::Connection::Network(std::net::IpAddr::V6(v6))
+            if !is_ipv6_link_local(*v6) =>
+        {
+            2
+        }
+        idevice::usbmuxd::Connection::Network(std::net::IpAddr::V6(_)) => 3,
+        idevice::usbmuxd::Connection::Unknown(_) => u8::MAX,
+    }
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn fetch_usbmuxd_network_scopes(addr: &idevice::usbmuxd::UsbmuxdAddr) -> BTreeMap<u32, u32> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIST_DEVICES_PLIST: &[u8] = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\"><dict>",
+        "<key>ClientVersionString</key><string>OmniBattery</string>",
+        "<key>MessageType</key><string>ListDevices</string>",
+        "<key>ProgName</key><string>OmniBattery</string>",
+        "<key>kLibUSBMuxVersion</key><integer>3</integer>",
+        "</dict></plist>"
+    )
+    .as_bytes();
+    const MAX_PLIST_BYTES: usize = 1024 * 1024;
+
+    let Ok(mut sock) = addr.to_socket().await else {
+        return BTreeMap::new();
+    };
+    let total_len = (16 + LIST_DEVICES_PLIST.len()) as u32;
+    let mut header = [0u8; 16];
+    header[0..4].copy_from_slice(&total_len.to_le_bytes());
+    header[4..8].copy_from_slice(&1u32.to_le_bytes());
+    header[8..12].copy_from_slice(&8u32.to_le_bytes());
+    header[12..16].copy_from_slice(&0u32.to_le_bytes());
+
+    if sock.write_all(&header).await.is_err() || sock.write_all(LIST_DEVICES_PLIST).await.is_err() {
+        return BTreeMap::new();
+    }
+
+    let mut resp_header = [0u8; 16];
+    if sock.read_exact(&mut resp_header).await.is_err() {
+        return BTreeMap::new();
+    }
+    let resp_len = u32::from_le_bytes(resp_header[0..4].try_into().unwrap_or([0; 4])) as usize;
+    if resp_len <= 16 || resp_len - 16 > MAX_PLIST_BYTES {
+        return BTreeMap::new();
+    }
+    let mut body = vec![0u8; resp_len - 16];
+    if sock.read_exact(&mut body).await.is_err() {
+        return BTreeMap::new();
+    }
+    let Ok(xml) = std::str::from_utf8(&body) else {
+        return BTreeMap::new();
+    };
+    parse_usbmuxd_list_devices_scopes(xml)
+}
+
+#[cfg(feature = "idevice-backend")]
 async fn poll_usbmuxd_once(
     per_device_timeout: Duration,
     auto_enable_wifi_sync: bool,
@@ -832,15 +1077,50 @@ async fn poll_usbmuxd_once(
         Ok(Err(_)) | Err(_) => return (Vec::new(), Vec::new()),
     };
 
-    let deduped = deduplicate_by_udid_prefer_usb(
-        raw_devices,
+    let known_devices: Vec<idevice::usbmuxd::UsbmuxdDevice> = raw_devices
+        .into_iter()
+        .filter(|d| !matches!(d.connection_type, idevice::usbmuxd::Connection::Unknown(_)))
+        .collect();
+    let grouped = group_usbmuxd_candidates_by_udid(
+        known_devices,
         |d| d.udid.as_str(),
-        |d| matches!(d.connection_type, idevice::usbmuxd::Connection::Usb),
+        |d| usbmuxd_transport_priority(&d.connection_type),
     );
 
-    let bundles = poll_devices_with_timeout(deduped, per_device_timeout, move |dev| {
+    let needs_link_local_scope = grouped.iter().flatten().any(|dev| {
+        matches!(
+            dev.connection_type,
+            idevice::usbmuxd::Connection::Network(std::net::IpAddr::V6(v6))
+                if is_ipv6_link_local(v6)
+        )
+    });
+    let network_scopes = if needs_link_local_scope {
+        Arc::new(
+            tokio::time::timeout(
+                Duration::from_millis(1_000),
+                fetch_usbmuxd_network_scopes(&addr),
+            )
+            .await
+            .unwrap_or_default(),
+        )
+    } else {
+        Arc::new(BTreeMap::new())
+    };
+
+    let bundles = poll_devices_with_timeout(grouped, per_device_timeout, move |candidates| {
         let addr_clone = addr.clone();
-        async move { poll_single_usbmuxd_device(dev, addr_clone, auto_enable_wifi_sync).await }
+        let scopes_clone = Arc::clone(&network_scopes);
+        async move {
+            let device_deadline = tokio::time::Instant::now() + per_device_timeout;
+            poll_usbmuxd_device_candidates(
+                candidates,
+                addr_clone,
+                &scopes_clone,
+                auto_enable_wifi_sync,
+                device_deadline,
+            )
+            .await
+        }
     })
     .await;
 
@@ -858,6 +1138,65 @@ async fn poll_usbmuxd_once(
         }
     }
     (snapshots, onboarding)
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn poll_usbmuxd_device_candidates(
+    candidates: Vec<idevice::usbmuxd::UsbmuxdDevice>,
+    addr: idevice::usbmuxd::UsbmuxdAddr,
+    network_scopes: &BTreeMap<u32, u32>,
+    auto_enable_wifi_sync: bool,
+    device_deadline: tokio::time::Instant,
+) -> Option<PolledIosBundle> {
+    let total = candidates.len();
+    for (idx, device) in candidates.into_iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        let remaining = device_deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        let remaining_candidates = (total - idx) as u32;
+        let candidate_budget = if remaining_candidates > 1 {
+            remaining / remaining_candidates
+        } else {
+            remaining
+        };
+        let candidate_deadline = now + candidate_budget;
+        let scope_id = network_scopes.get(&device.device_id).copied();
+        let attempt = poll_single_usbmuxd_device(
+            device,
+            addr.clone(),
+            scope_id,
+            auto_enable_wifi_sync,
+            candidate_deadline,
+        );
+        let result = if remaining_candidates > 1 {
+            tokio::time::timeout(candidate_budget, attempt)
+                .await
+                .unwrap_or(None)
+        } else {
+            attempt.await
+        };
+        if result.is_some() {
+            return result;
+        }
+    }
+    None
+}
+
+#[cfg(feature = "idevice-backend")]
+async fn open_service_from_lockdown<S: idevice::IdeviceService>(
+    lockdown: &mut idevice::lockdown::LockdownClient,
+    provider: &dyn idevice::provider::IdeviceProvider,
+    pairing_file: &idevice::pairing_file::PairingFile,
+    legacy: bool,
+) -> Option<S> {
+    let (port, ssl) = lockdown.start_service(S::service_name()).await.ok()?;
+    let mut stream = provider.connect(port).await.ok()?;
+    if ssl {
+        stream.start_session(pairing_file, legacy).await.ok()?;
+    }
+    S::from_stream(stream).await.ok()
 }
 
 /// Concurrently executes `poll_fn` across `devices` on the current Tokio runtime, wrapping each
@@ -900,13 +1239,15 @@ where
 async fn poll_single_usbmuxd_device(
     device: idevice::usbmuxd::UsbmuxdDevice,
     addr: idevice::usbmuxd::UsbmuxdAddr,
+    network_scope_id: Option<u32>,
     auto_enable_wifi_sync: bool,
+    deadline: tokio::time::Instant,
 ) -> Option<PolledIosBundle> {
+    use idevice::IdeviceService;
     use idevice::companion_proxy::CompanionProxy;
     use idevice::diagnostics_relay::DiagnosticsRelayClient;
     use idevice::lockdown::LockdownClient;
-    use idevice::provider::IdeviceProvider;
-    use idevice::IdeviceService;
+    use idevice::provider::{IdeviceProvider, TcpProvider};
 
     let transport = match device.connection_type {
         idevice::usbmuxd::Connection::Usb => TransportKind::UsbWired,
@@ -914,12 +1255,45 @@ async fn poll_single_usbmuxd_device(
         idevice::usbmuxd::Connection::Unknown(_) => return None,
     };
 
-    let provider = device.to_provider(addr, IDEVICE_CONNECTION_LABEL);
+    let usbmux_provider = device.to_provider(addr, IDEVICE_CONNECTION_LABEL);
     // Read existing host pair record only — never initiates interactive pairing prompts.
-    let pairing_file = provider.get_pairing_file().await.ok()?;
+    let pairing_file = usbmux_provider.get_pairing_file().await.ok()?;
 
-    let mut lockdown = LockdownClient::connect(&provider).await.ok()?;
-    lockdown.start_session(&pairing_file).await.ok()?;
+    // On macOS, native `/var/run/usbmuxd` rejects `MessageType: Connect` with `BadDevice` for
+    // `ConnectionType: Network` devices; Wi-Fi devices must be contacted over direct local TCP
+    // (preserving `InterfaceIndex` as `scope_id` for IPv6 link-local addresses). Fall back to
+    // `UsbmuxdProvider` if direct TCP fails to retain compatibility with `usbmuxd2` / `netmuxd`.
+    let (provider, mut lockdown): (Box<dyn IdeviceProvider>, LockdownClient) =
+        match device.connection_type {
+            idevice::usbmuxd::Connection::Usb => {
+                let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
+                (Box::new(usbmux_provider), lockdown)
+            }
+            idevice::usbmuxd::Connection::Network(ip) => {
+                let scope_id = match ip {
+                    std::net::IpAddr::V6(v6) if is_ipv6_link_local(v6) => {
+                        network_scope_id.filter(|&id| id > 0)
+                    }
+                    _ => None,
+                };
+                let tcp_provider = TcpProvider {
+                    addr: ip,
+                    scope_id,
+                    pairing_file: pairing_file.clone(),
+                    label: IDEVICE_CONNECTION_LABEL.to_string(),
+                };
+                match LockdownClient::connect(&tcp_provider).await {
+                    Ok(lockdown) => (Box::new(tcp_provider), lockdown),
+                    Err(_) => {
+                        let lockdown = LockdownClient::connect(&usbmux_provider).await.ok()?;
+                        (Box::new(usbmux_provider), lockdown)
+                    }
+                }
+            }
+            idevice::usbmuxd::Connection::Unknown(_) => return None,
+        };
+
+    let legacy = lockdown.start_session(&pairing_file).await.ok()?;
 
     let wifi_outcome = match device.connection_type {
         idevice::usbmuxd::Connection::Usb => {
@@ -979,7 +1353,14 @@ async fn poll_single_usbmuxd_device(
     let category = classify_apple_product(product_type.as_deref(), device_class.as_deref());
 
     let mut reading = None;
-    if let Ok(mut diag) = DiagnosticsRelayClient::connect(&provider).await {
+    if let Some(mut diag) = open_service_from_lockdown::<DiagnosticsRelayClient>(
+        &mut lockdown,
+        &*provider,
+        &pairing_file,
+        legacy,
+    )
+    .await
+    {
         if let Ok(Some(dict)) = diag.ioregistry(None, Some("AppleSmartBattery"), None).await
             && let Ok(val) = serde_json::to_value(&dict)
         {
@@ -1009,73 +1390,103 @@ async fn poll_single_usbmuxd_device(
         reading = parse_lockdown_battery_json(&json_val);
     }
 
-    let _ = lockdown.stop_session().await;
-
     let now_unix = unix_now();
     let ios_device = reading.map(|r| {
         build_ios_device_snapshot(&device.udid, &display_name, category, transport, r, now_unix)
     });
 
-    // Bound `companion_proxy` to a sub-timeout so a slow Watch relay over Wi-Fi never causes
-    // the outer 4-second per-device timeout to discard an already-collected iPhone/iPad reading.
-    let watches = tokio::time::timeout(Duration::from_millis(1_500), async {
-        let mut found = Vec::new();
-        if let Ok(mut proxy) = CompanionProxy::connect(&provider).await
-            && let Ok(watch_udids) = proxy.get_device_registry().await
-        {
-            for watch_udid in watch_udids {
-                if let Ok(active_val) = proxy.get_value(&watch_udid, "IsActive").await
-                    && let Ok(json_val) = serde_json::to_value(&active_val)
-                    && parse_plist_bool(&json_val) == Some(false)
-                {
-                    continue;
-                }
+    // Bound `companion_proxy` to the remaining device deadline minus a safety margin (capped at
+    // 1.5s) so a slow Watch relay over Wi-Fi never causes the outer per-device timeout to discard
+    // an already-collected iPhone/iPad reading.
+    const WATCH_SAFETY_MARGIN: Duration = Duration::from_millis(250);
+    let watch_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(WATCH_SAFETY_MARGIN)
+        .min(Duration::from_millis(1_500));
 
-                let pct = match proxy
-                    .get_value(&watch_udid, "BatteryCurrentCapacity")
-                    .await
-                    .ok()
-                    .and_then(|v| serde_json::to_value(&v).ok())
-                    .and_then(|v| parse_strict_percentage(&v))
-                {
-                    Some(p) => p,
-                    None => continue,
-                };
+    let (watches, companion_timed_out) = if watch_budget.is_zero() {
+        (Vec::new(), false)
+    } else {
+        match tokio::time::timeout(watch_budget, async {
+            let mut found = Vec::new();
+            if let Some(mut proxy) = open_service_from_lockdown::<CompanionProxy>(
+                &mut lockdown,
+                &*provider,
+                &pairing_file,
+                legacy,
+            )
+            .await
+                && let Ok(watch_udids) = proxy.get_device_registry().await
+            {
+                for watch_udid in watch_udids {
+                    if let Ok(active_val) = proxy.get_value(&watch_udid, "IsActive").await
+                        && let Ok(json_val) = serde_json::to_value(&active_val)
+                        && parse_plist_bool(&json_val) == Some(false)
+                    {
+                        continue;
+                    }
 
-                let raw_charging = proxy
-                    .get_value(&watch_udid, "BatteryIsCharging")
-                    .await
-                    .ok()
-                    .and_then(|v| serde_json::to_value(&v).ok())
-                    .and_then(|v| parse_plist_bool(&v))
-                    .unwrap_or(false);
-
-                let watch_name = match proxy.get_value(&watch_udid, "DeviceName").await {
-                    Ok(v) => serde_json::to_value(&v)
-                        .ok()
-                        .and_then(|j| j.as_str().map(ToOwned::to_owned)),
-                    Err(_) => proxy
-                        .get_value(&watch_udid, "name")
+                    let pct = match proxy
+                        .get_value(&watch_udid, "BatteryCurrentCapacity")
                         .await
                         .ok()
                         .and_then(|v| serde_json::to_value(&v).ok())
-                        .and_then(|j| j.as_str().map(ToOwned::to_owned)),
-                }
-                .unwrap_or_else(|| "Apple Watch".to_string());
+                        .and_then(|v| parse_strict_percentage(&v))
+                    {
+                        Some(p) => p,
+                        None => continue,
+                    };
 
-                found.push(RawWatchReading {
-                    udid: watch_udid,
-                    display_name: watch_name,
-                    capacity_pct: pct,
-                    raw_companion_charging: raw_charging,
-                    live_power_event_seen: false,
-                });
+                    let raw_charging = proxy
+                        .get_value(&watch_udid, "BatteryIsCharging")
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::to_value(&v).ok())
+                        .and_then(|v| parse_plist_bool(&v))
+                        .unwrap_or(false);
+
+                    let watch_name = match proxy.get_value(&watch_udid, "DeviceName").await {
+                        Ok(v) => serde_json::to_value(&v)
+                            .ok()
+                            .and_then(|j| j.as_str().map(ToOwned::to_owned)),
+                        Err(_) => proxy
+                            .get_value(&watch_udid, "name")
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::to_value(&v).ok())
+                            .and_then(|j| j.as_str().map(ToOwned::to_owned)),
+                    }
+                    .unwrap_or_else(|| "Apple Watch".to_string());
+
+                    found.push(RawWatchReading {
+                        udid: watch_udid,
+                        display_name: watch_name,
+                        capacity_pct: pct,
+                        raw_companion_charging: raw_charging,
+                        live_power_event_seen: false,
+                    });
+                }
             }
+            found
+        })
+        .await
+        {
+            Ok(found) => (found, false),
+            Err(_) => (Vec::new(), true),
         }
-        found
-    })
-    .await
-    .unwrap_or_default();
+    };
+
+    // Only issue a graceful Lockdown StopSession when the stream was not interrupted mid-flight
+    // by a `companion_proxy` timeout and enough deadline budget remains.
+    if !companion_timed_out {
+        let stop_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(50))
+            .min(Duration::from_millis(150));
+        if !stop_budget.is_zero() {
+            let _ = tokio::time::timeout(stop_budget, lockdown.stop_session()).await;
+        }
+    }
 
     let normalized_display_name = if display_name.trim().is_empty() {
         match category {
@@ -1424,5 +1835,114 @@ mod tests {
         assert!(!handle.auto_enable_wifi_sync());
         handle.trigger_refresh();
         handle.shutdown();
+    }
+
+    #[test]
+    fn ipv6_link_local_detector_matches_fe80_slash_10_only() {
+        use std::net::Ipv6Addr;
+
+        assert!(is_ipv6_link_local(
+            "fe80::c22c:5cff:fe06:88d6".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_ipv6_link_local("febf::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_ipv6_link_local("fec0::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_ipv6_link_local("fd7a::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_ipv6_link_local("::1".parse::<Ipv6Addr>().unwrap()));
+    }
+
+    #[test]
+    fn group_usbmuxd_candidates_prefers_usb_exclusively_and_orders_network_ipv4_first() {
+        let items = vec![
+            ("udid-usb", 3u8, "wifi-v6-ll"),
+            ("udid-usb", 0u8, "usb"),
+            ("udid-usb", 1u8, "wifi-v4"),
+            ("udid-wifi", 3u8, "wifi-v6-ll"),
+            ("udid-wifi", 2u8, "wifi-v6-global"),
+            ("udid-wifi", 1u8, "wifi-v4"),
+        ];
+
+        let grouped = group_usbmuxd_candidates_by_udid(items, |x| x.0, |x| x.1);
+        assert_eq!(grouped.len(), 2);
+
+        let usb_group = grouped
+            .iter()
+            .find(|g| g.first().is_some_and(|x| x.0 == "udid-usb"))
+            .unwrap();
+        assert_eq!(usb_group.len(), 1);
+        assert_eq!(usb_group[0].2, "usb");
+
+        let wifi_group = grouped
+            .iter()
+            .find(|g| g.first().is_some_and(|x| x.0 == "udid-wifi"))
+            .unwrap();
+        let order: Vec<&str> = wifi_group.iter().map(|x| x.2).collect();
+        assert_eq!(order, vec!["wifi-v4", "wifi-v6-global", "wifi-v6-ll"]);
+    }
+
+    #[test]
+    fn parses_macos_usbmuxd_list_devices_interface_index_scopes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>DeviceList</key>
+  <array>
+    <dict>
+      <key>DeviceID</key>
+      <integer>1</integer>
+      <key>MessageType</key>
+      <string>Attached</string>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key>
+        <string>USB</string>
+        <key>SerialNumber</key>
+        <string>00008110-USB</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key>
+        <string>Network</string>
+        <key>InterfaceIndex</key>
+        <integer>16</integer>
+        <key>DeviceID</key>
+        <integer>7</integer>
+        <key>SerialNumber</key>
+        <string>00008110-WIFI-V6</string>
+      </dict>
+      <key>DeviceID</key>
+      <integer>7</integer>
+    </dict>
+    <dict>
+      <key>DeviceID</key>
+      <integer>9</integer>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key>
+        <string>Network</string>
+        <key>InterfaceIndex</key>
+        <integer>0</integer>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>"#;
+
+        let scopes = parse_usbmuxd_list_devices_scopes(xml);
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes.get(&7), Some(&16));
+        assert!(!scopes.contains_key(&1));
+        assert!(!scopes.contains_key(&9));
+
+        // Malformed / truncated XML and consecutive unrelated keys degrade cleanly without panic.
+        assert!(parse_usbmuxd_list_devices_scopes("<plist><dict><key>DeviceList").is_empty());
+        assert!(
+            parse_usbmuxd_list_devices_scopes(
+                "<plist><dict><key>DeviceList</key><key>Other</key><array><dict><key>DeviceID</key><integer>5</integer><key>InterfaceIndex</key><integer>16</integer></dict></array></dict></plist>"
+            )
+            .is_empty()
+        );
     }
 }
