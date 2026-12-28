@@ -2750,6 +2750,351 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testRustSnapshotSyncFingerprintChangeDetection")
     }
 
+    /// 24. Verifies strict Apple Continuity `0x07` frame validation (25-byte length, `0x01` paired
+    /// action, known Apple/Beats model whitelist, valid `0...10`/`0x0F` nibbles), `SystemBTCollector`
+    /// VID/PID inventory extraction, paired-owner gating + canonical `bt:<mac>` rebinding in
+    /// `BatteryDashboardStore.filterAndBindContinuityBLEDevices`, and `PeripheralBatteryCacheStore`
+    /// rejection + automatic on-disk purge of legacy `ble:continuity:*` ghost entries.
+    private static func testContinuityBLEStrictParserPairedOwnershipAndGhostCachePurge() throws {
+        let now: UInt64 = 1_798_458_200
+
+        func makeProximityFrame(
+            msgLen: UInt8 = 0x19,
+            action: UInt8 = 0x01,
+            modelHi: UInt8,
+            modelLo: UInt8,
+            status: UInt8 = 0x20,
+            batteryLR: UInt8 = 0x98,
+            chargeAndCase: UInt8 = 0x17,
+            lidCounter: UInt8 = 0x02,
+            prefixTLV: [UInt8] = []
+        ) -> Data {
+            var bytes: [UInt8] = [0x4C, 0x00]
+            bytes.append(contentsOf: prefixTLV)
+            bytes.append(0x07)
+            bytes.append(msgLen)
+            var payload: [UInt8] = [action, modelHi, modelLo, status, batteryLR, chargeAndCase, lidCounter]
+            if Int(msgLen) > payload.count {
+                payload.append(contentsOf: Array(repeating: 0x00, count: Int(msgLen) - payload.count))
+            } else if Int(msgLen) < payload.count {
+                payload = Array(payload.prefix(Int(msgLen)))
+            }
+            bytes.append(contentsOf: payload)
+            return Data(bytes)
+        }
+
+        // 24a. Valid 25-byte paired AirPods Pro 1 (0x0E20) frame decodes accurately.
+        let validAirPodsPro1 = makeProximityFrame(
+            modelHi: 0x0E,
+            modelLo: 0x20,
+            status: 0x20, // isFlipped == false -> left=low(8 -> 80%), right=high(9 -> 90%)
+            batteryLR: 0x98,
+            chargeAndCase: 0x47 // case=7 (70%), chargeMask=0x04 (case charging)
+        )
+        let parsedPro1 = ContinuityBLECollector.parseContinuityProximityFrame(validAirPodsPro1)
+        expect(
+            parsedPro1?.modelID == 0x0E20
+                && parsedPro1?.modelName == "AirPods Pro"
+                && parsedPro1?.leftPct == 80
+                && parsedPro1?.rightPct == 90
+                && parsedPro1?.casePct == 70
+                && parsedPro1?.isCaseCharging == true
+                && parsedPro1?.isLeftCharging == false,
+            "Valid 25-byte paired AirPods Pro 1 frame must decode accurately: \(String(describing: parsedPro1))"
+        )
+
+        // Valid AirPods Pro 2 (0x1420) frame preceded by a Nearby Info TLV (0x10 len 5).
+        let prefixedPro2 = makeProximityFrame(
+            modelHi: 0x14,
+            modelLo: 0x20,
+            status: 0x20,
+            batteryLR: 0xAA,
+            chargeAndCase: 0x0F, // case absent (0x0F)
+            prefixTLV: [0x10, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05]
+        )
+        let parsedPro2 = ContinuityBLECollector.parseContinuityProximityFrame(prefixedPro2)
+        expect(
+            parsedPro2?.modelID == 0x1420
+                && parsedPro2?.leftPct == 100
+                && parsedPro2?.rightPct == 100
+                && parsedPro2?.casePct == nil,
+            "Prefixed TLV + valid AirPods Pro 2 frame must decode accurately: \(String(describing: parsedPro2))"
+        )
+
+        // 24b. Reject malformed / non-Proximity-Pairing / unknown-model / invalid-nibble frames.
+        let shortFrame = makeProximityFrame(msgLen: 0x09, modelHi: 0x0E, modelLo: 0x20)
+        expect(
+            ContinuityBLECollector.parseContinuityProximityFrame(shortFrame) == nil,
+            "Short 0x07 frame (msgLen != 25) must be rejected"
+        )
+
+        let setupModeFrame = makeProximityFrame(action: 0x00, modelHi: 0x0E, modelLo: 0x20)
+        let otherActionFrame = makeProximityFrame(action: 0x07, modelHi: 0x0E, modelLo: 0x20)
+        expect(
+            ContinuityBLECollector.parseContinuityProximityFrame(setupModeFrame) == nil
+                && ContinuityBLECollector.parseContinuityProximityFrame(otherActionFrame) == nil,
+            "Non-0x01 action Continuity 0x07 frames must be rejected"
+        )
+
+        for unknownBytes: (UInt8, UInt8) in [(0x0D, 0xA6), (0x92, 0x63), (0x1D, 0x72), (0x33, 0x7B)] {
+            let ghostFrame = makeProximityFrame(modelHi: unknownBytes.0, modelLo: unknownBytes.1)
+            expect(
+                ContinuityBLECollector.parseContinuityAdvertisement(
+                    ghostFrame,
+                    peripheralID: "21ed6373-303c-c7ea-862e-05c9f19bf7c9",
+                    nowUnix: now
+                ) == nil,
+                "Unknown Continuity model ID must be rejected instead of generating Apple Audio (0xXXXX)"
+            )
+        }
+
+        let invalidNibbleFrame = makeProximityFrame(
+            modelHi: 0x0E,
+            modelLo: 0x20,
+            batteryLR: 0xB8, // high nibble 0x0B is invalid (only 0..10 or 0x0F allowed)
+            chargeAndCase: 0x07
+        )
+        expect(
+            ContinuityBLECollector.parseContinuityProximityFrame(invalidNibbleFrame) == nil,
+            "Invalid battery nibble (0x0B..0x0E) must be rejected"
+        )
+
+        // 24c. SystemBTCollector VID/PID extraction & paired-owner gating / canonical binding.
+        let pairedBTJSON = Data(#"""
+        {
+          "SPBluetoothDataType": [
+            {
+              "device_connected": [
+                {
+                  "AULA-S99-5.2-1": {
+                    "device_address": "DE:8B:59:5B:70:CF",
+                    "device_vendorID": "0x1A2C",
+                    "device_productID": "0x7FFF",
+                    "device_minorType": "Keyboard"
+                  }
+                }
+              ],
+              "device_not_connected": [
+                {
+                  "鏡妖的AirPods Pro": {
+                    "device_address": "20:E2:A8:4A:93:D6",
+                    "device_vendorID": "0x004C",
+                    "device_productID": "0x200E",
+                    "device_minorType": "Headphones"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+        """#.utf8)
+        let btInventory = SystemBTCollector.extractBluetoothInventory(pairedBTJSON)
+        let pairedAirPods = btInventory.byCanonicalID["bt:20:e2:a8:4a:93:d6"]
+        expect(
+            pairedAirPods?.vendorID == 0x004C && pairedAirPods?.productID == 0x200E,
+            "extractBluetoothInventory must populate vendorID/productID for paired AirPods: \(String(describing: pairedAirPods))"
+        )
+
+        let ownAirPodsPro1Snap = ContinuityBLECollector.parseContinuityAdvertisement(
+            validAirPodsPro1,
+            peripheralID: "11111111-2222-3333-4444-555555555555",
+            nowUnix: now
+        )!
+        let strangerAirPodsPro2Snap = ContinuityBLECollector.parseContinuityAdvertisement(
+            prefixedPro2,
+            peripheralID: "99999999-8888-7777-6666-555555555555",
+            nowUnix: now
+        )!
+        let strangerAirPods4Snap = ContinuityBLECollector.parseContinuityAdvertisement(
+            makeProximityFrame(modelHi: 0x19, modelLo: 0x20, batteryLR: 0x88, chargeAndCase: 0x09),
+            peripheralID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            nowUnix: now
+        )!
+        let connectedGATTKeyboard = UnifiedDeviceSnapshot(
+            id: "ble:gatt:e18767a6-bfd4-82a0-fe8b-46ff81a6d7b0",
+            displayName: "AULA-S99-5.2-1",
+            category: .keyboard,
+            transport: .bluetoothLe,
+            sourceDriver: "macos::CoreBluetoothGATT",
+            capacityPct: 85,
+            voltageMv: nil,
+            parts: nil,
+            chargingState: .discharging,
+            chargingConfirmedAtUnix: nil,
+            presence: .online,
+            lastUpdatedUnix: now,
+            isStale: false
+        )
+
+        let gated = BatteryDashboardStore.filterAndBindContinuityBLEDevices(
+            [ownAirPodsPro1Snap, strangerAirPodsPro2Snap, strangerAirPods4Snap, connectedGATTKeyboard],
+            bluetoothInventory: btInventory
+        )
+        expect(
+            gated.count == 2,
+            "Only user's own AirPods Pro 1 and connected GATT keyboard should pass ownership gate, got \(gated)"
+        )
+        let reboundAirPods = gated.first(where: { $0.sourceDriver == "macos::ContinuityBLE" })
+        expect(
+            reboundAirPods?.id == "bt:20:e2:a8:4a:93:d6"
+                && reboundAirPods?.displayName == "鏡妖的AirPods Pro"
+                && reboundAirPods?.parts == EarbudParts(left: 80, right: 90, caseLevel: 70),
+            "User's own Continuity AirPods Pro 1 must rebind to canonical bt:<mac> and custom name: \(String(describing: reboundAirPods))"
+        )
+        expect(
+            gated.contains(where: { $0.id == connectedGATTKeyboard.id }),
+            "Connected CoreBluetoothGATT peripherals must pass through untouched"
+        )
+
+        // Tier 2 fallback when SPBluetoothDataType omits device_productID for paired AirPods.
+        let noPIDInventory = BluetoothInventorySnapshot(
+            connectedByName: [:],
+            byCanonicalID: [
+                "bt:20:e2:a8:4a:93:d6": BluetoothDeviceIdentity(
+                    canonicalID: "bt:20:e2:a8:4a:93:d6",
+                    displayName: "鏡妖的AirPods Pro",
+                    address: "20:E2:A8:4A:93:D6",
+                    minorType: "Headphones",
+                    vendorID: nil,
+                    productID: nil
+                ),
+            ],
+            connectedCanonicalIDs: [],
+            pairedCanonicalIDs: ["bt:20:e2:a8:4a:93:d6"],
+            isAuthoritativeProfilerRead: true
+        )
+        let tier2Bound = BatteryDashboardStore.filterAndBindContinuityBLEDevices(
+            [strangerAirPodsPro2Snap, strangerAirPods4Snap],
+            bluetoothInventory: noPIDInventory
+        )
+        expect(
+            tier2Bound.count == 1 && tier2Bound[0].id == "bt:20:e2:a8:4a:93:d6",
+            "Missing-PID paired AirPods Pro should bind via family token while still blocking AirPods 4: \(tier2Bound)"
+        )
+
+        // Multiple identical paired models: bind to uniquely connected pair, else emit model-scoped ephemeral ID.
+        let dualPairedInventory = BluetoothInventorySnapshot(
+            connectedByName: [:],
+            byCanonicalID: [
+                "bt:aa:aa:aa:aa:aa:01": BluetoothDeviceIdentity(
+                    canonicalID: "bt:aa:aa:aa:aa:aa:01",
+                    displayName: "Work AirPods Pro",
+                    address: "AA:AA:AA:AA:AA:01",
+                    minorType: "Headphones",
+                    vendorID: 0x004C,
+                    productID: 0x2014
+                ),
+                "bt:aa:aa:aa:aa:aa:02": BluetoothDeviceIdentity(
+                    canonicalID: "bt:aa:aa:aa:aa:aa:02",
+                    displayName: "Home AirPods Pro",
+                    address: "AA:AA:AA:AA:AA:02",
+                    minorType: "Headphones",
+                    vendorID: 0x004C,
+                    productID: 0x2014
+                ),
+            ],
+            connectedCanonicalIDs: [],
+            pairedCanonicalIDs: ["bt:aa:aa:aa:aa:aa:01", "bt:aa:aa:aa:aa:aa:02"],
+            isAuthoritativeProfilerRead: true
+        )
+        let dualUnconnected = BatteryDashboardStore.filterAndBindContinuityBLEDevices(
+            [strangerAirPodsPro2Snap],
+            bluetoothInventory: dualPairedInventory
+        )
+        expect(
+            dualUnconnected.count == 1 && dualUnconnected[0].id == "ble:continuity:1420",
+            "Ambiguous dual paired identical models must collapse to model-scoped ephemeral ID: \(dualUnconnected)"
+        )
+
+        // 24d. PeripheralBatteryCacheStore refuses unbound ble:continuity:* and purges legacy ghost cache on load/reconcile.
+        expect(
+            !PeripheralBatteryCacheStore.isCacheEligible(strangerAirPodsPro2Snap),
+            "Unbound ble:continuity:* snapshot must never be eligible for 72h disk caching"
+        )
+        expect(
+            !PeripheralBatteryCacheStore.isCacheEligible(dualUnconnected[0]),
+            "Model-scoped ephemeral ble:continuity:1420 snapshot must never be eligible for 72h disk caching"
+        )
+        expect(
+            PeripheralBatteryCacheStore.isCacheEligible(reboundAirPods!),
+            "Canonical bt:<mac>-bound Continuity snapshot must remain eligible to refresh user's paired AirPods cache"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omnibattery-ghost-purge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let cacheURL = tempDir.appendingPathComponent(PeripheralBatteryCacheStore.defaultFileName)
+
+        let legacyArchive = PeripheralBatteryCacheArchive(
+            schemaVersion: PeripheralBatteryCacheArchive.currentSchemaVersion,
+            updatedAtUnix: now - 60,
+            entriesByDeviceID: [
+                "ble:continuity:0da6:b5ed3ff1-793e-396a-d5be-bd59f9dc9036": CachedPeripheralEntry(
+                    id: "ble:continuity:0da6:b5ed3ff1-793e-396a-d5be-bd59f9dc9036",
+                    displayName: "Apple Audio (0x0DA6)",
+                    category: .earbuds,
+                    transport: .bluetoothLe,
+                    sourceDriver: "macos::ContinuityBLE",
+                    capacityPct: 60,
+                    parts: EarbudParts(left: 80, right: 60, caseLevel: 0),
+                    chargingState: .charging,
+                    lastUpdatedUnix: now - 300
+                ),
+                "ble:continuity:9263:5f327974-0342-5b91-f5ea-6e49c74b5bef": CachedPeripheralEntry(
+                    id: "ble:continuity:9263:5f327974-0342-5b91-f5ea-6e49c74b5bef",
+                    displayName: "Apple Audio (0x9263)",
+                    category: .earbuds,
+                    transport: .bluetoothLe,
+                    sourceDriver: "macos::ContinuityBLE",
+                    capacityPct: 10,
+                    parts: EarbudParts(left: nil, right: nil, caseLevel: 10),
+                    chargingState: .charging,
+                    lastUpdatedUnix: now - 60
+                ),
+                "bt:20:e2:a8:4a:93:d6": CachedPeripheralEntry(
+                    id: "bt:20:e2:a8:4a:93:d6",
+                    displayName: "鏡妖的AirPods Pro",
+                    category: .earbuds,
+                    transport: .bluetoothLe,
+                    sourceDriver: "macos::SPBluetoothDataType",
+                    capacityPct: 80,
+                    parts: EarbudParts(left: 80, right: 82, caseLevel: 60),
+                    chargingState: .discharging,
+                    lastUpdatedUnix: now - 600
+                ),
+            ]
+        )
+        try JSONEncoder().encode(legacyArchive).write(to: cacheURL, options: .atomic)
+
+        let purgedStore = PeripheralBatteryCacheStore(fileURL: cacheURL, autoPersist: true)
+        expect(
+            purgedStore.allEntries().count == 1 && purgedStore.allEntries().first?.id == "bt:20:e2:a8:4a:93:d6",
+            "Loading legacy cache must immediately purge all ble:continuity:* ghost entries: \(purgedStore.allEntries())"
+        )
+
+        let afterReconcile = purgedStore.reconcile(
+            liveDevices: [strangerAirPodsPro2Snap],
+            bluetoothInventory: btInventory,
+            nowUnix: now
+        )
+        expect(
+            afterReconcile.contains(where: { $0.id == "bt:20:e2:a8:4a:93:d6" })
+                && !purgedStore.allEntries().contains(where: { $0.id.hasPrefix("ble:continuity:") }),
+            "Reconcile must never persist unbound ble:continuity:* entries back into cache"
+        )
+
+        let compactedData = try Data(contentsOf: cacheURL)
+        let compactedArchive = try JSONDecoder().decode(PeripheralBatteryCacheArchive.self, from: compactedData)
+        expect(
+            compactedArchive.entriesByDeviceID.count == 1
+                && compactedArchive.entriesByDeviceID["bt:20:e2:a8:4a:93:d6"] != nil,
+            "Compacted peripheral-cache.v1.json on disk must contain zero legacy ble:continuity:* entries: \(compactedArchive.entriesByDeviceID.keys)"
+        )
+
+        print("[PASS] testContinuityBLEStrictParserPairedOwnershipAndGhostCachePurge")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -2775,11 +3120,12 @@ private enum OmniBatteryBehaviorTests {
             try testIDeviceWiFiAutoSyncBridgeAndStoreState()
             try testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper()
             testRustSnapshotSyncFingerprintChangeDetection()
+            try testContinuityBLEStrictParserPairedOwnershipAndGhostCachePurge()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (23/23).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (24/24).")
     }
 }
 

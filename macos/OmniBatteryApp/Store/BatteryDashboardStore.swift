@@ -374,7 +374,12 @@ public final class BatteryDashboardStore {
         nowUnix: UInt64,
         hostName: String
     ) {
-        let combined = macDevices + rustDevices + headsetResult.devices + btResult.devices + bleDevices
+        let verifiedBLEDevices = Self.filterAndBindContinuityBLEDevices(
+            bleDevices,
+            bluetoothInventory: btResult.inventory,
+            liveBluetoothDevices: btResult.devices
+        )
+        let combined = macDevices + rustDevices + headsetResult.devices + btResult.devices + verifiedBLEDevices
         let liveDeduplicated = Self.mergeAndDeduplicate(combined)
         let withRetainedPeripherals = peripheralCacheStore.reconcile(
             liveDevices: liveDeduplicated,
@@ -716,6 +721,140 @@ public final class BatteryDashboardStore {
         guard let response else { return }
         unknownScanResponse = response
         customHIDRules = response.customRules
+    }
+
+    // MARK: - Paired-Owner Gating for Passive Continuity BLE Broadcasts
+
+    /// Filters passive `macos::ContinuityBLE` advertisements against the Mac's own paired Bluetooth
+    /// inventory so nearby strangers' AirPods/Beats broadcasts are never ingested as user devices,
+    /// and rebinds verified broadcasts to the user's canonical `bt:<mac>` identity and custom name.
+    ///
+    /// Matching priority:
+    /// 1. **Exact Apple Bluetooth Product ID**: paired `0x004C` device whose `productID` equals
+    ///    `ContinuityBLECollector.bluetoothProductID(forContinuityModelID:)` (e.g. `0x0E20` ↔ `0x200E`).
+    /// 2. **Audio family token fallback**: only for paired devices whose `productID` is omitted by
+    ///    `SPBluetoothDataType`, never overriding a known non-matching Apple `productID`.
+    ///
+    /// Connected `macos::CoreBluetoothGATT` peripherals are always preserved untouched because
+    /// `CoreBluetooth` only returns peripherals actively connected to this Mac.
+    ///
+    /// - Parameters:
+    ///   - bleDevices: Raw snapshots returned by `ContinuityBLECollector.collect()`.
+    ///   - bluetoothInventory: Latest paired/connected Bluetooth inventory from `SystemBTCollector`.
+    ///   - liveBluetoothDevices: Live L0 Bluetooth snapshots collected in the same refresh pass.
+    /// - Returns: Verified BLE snapshots with matched Continuity entries bound to canonical `bt:<mac>` IDs.
+    public nonisolated static func filterAndBindContinuityBLEDevices(
+        _ bleDevices: [UnifiedDeviceSnapshot],
+        bluetoothInventory: BluetoothInventorySnapshot,
+        liveBluetoothDevices: [UnifiedDeviceSnapshot] = []
+    ) -> [UnifiedDeviceSnapshot] {
+        var pairedCandidatesByID: [String: BluetoothDeviceIdentity] = bluetoothInventory.byCanonicalID
+        for liveBT in liveBluetoothDevices {
+            let key = liveBT.id.lowercased()
+            guard PeripheralBatteryCacheStore.isCanonicalBluetoothMACID(key),
+                  pairedCandidatesByID[key] == nil
+            else {
+                continue
+            }
+            let addr = String(key.dropFirst(3)).uppercased()
+            pairedCandidatesByID[key] = BluetoothDeviceIdentity(
+                canonicalID: key,
+                displayName: liveBT.displayName,
+                address: addr,
+                minorType: nil,
+                vendorID: nil,
+                productID: nil
+            )
+        }
+
+        let liveConnectedIDs = bluetoothInventory.connectedCanonicalIDs.union(
+            liveBluetoothDevices
+                .map { $0.id.lowercased() }
+                .filter { PeripheralBatteryCacheStore.isCanonicalBluetoothMACID($0) }
+        )
+        let pairedCandidates = Array(pairedCandidatesByID.values)
+
+        var results: [UnifiedDeviceSnapshot] = []
+        results.reserveCapacity(bleDevices.count)
+
+        for device in bleDevices {
+            guard device.sourceDriver == "macos::ContinuityBLE" else {
+                results.append(device)
+                continue
+            }
+
+            guard let modelID = ContinuityBLECollector.continuityModelID(fromSnapshotID: device.id),
+                  let modelInfo = ContinuityBLECollector.appleAudioModelInfo(for: modelID)
+            else {
+                continue
+            }
+
+            let expectedProductID = ContinuityBLECollector.bluetoothProductID(forContinuityModelID: modelID)
+
+            // Tier 1: Exact Apple Bluetooth Product ID match (e.g. Continuity 0x0E20 -> SPBluetooth 0x200E).
+            let exactPIDMatches = pairedCandidates.filter { candidate in
+                guard candidate.productID == expectedProductID else { return false }
+                return candidate.vendorID == nil || candidate.vendorID == ContinuityBLECollector.appleCompanyID
+            }
+
+            let matchedOwners: [BluetoothDeviceIdentity]
+            if !exactPIDMatches.isEmpty {
+                matchedOwners = exactPIDMatches
+            } else {
+                // Tier 2: Audio family token fallback strictly limited to paired entries with missing `productID`
+                // so a stranger's AirPods Pro 2 (0x2014) can never hijack the user's AirPods Pro 1 (0x200E).
+                let targetFamily = airPodsFamilyToken(for: normalizedMatchName(modelInfo.name))
+                if targetFamily.isEmpty {
+                    matchedOwners = []
+                } else {
+                    matchedOwners = pairedCandidates.filter { candidate in
+                        guard candidate.productID == nil else { return false }
+                        guard candidate.vendorID == nil || candidate.vendorID == ContinuityBLECollector.appleCompanyID else {
+                            return false
+                        }
+                        let minorLower = (candidate.minorType ?? "").lowercased()
+                        if minorLower.contains("keyboard")
+                            || minorLower.contains("mouse")
+                            || minorLower.contains("trackpad")
+                        {
+                            return false
+                        }
+                        let candidateFamily = airPodsFamilyToken(for: normalizedMatchName(candidate.displayName))
+                        return candidateFamily == targetFamily
+                    }
+                }
+            }
+
+            guard !matchedOwners.isEmpty else {
+                // Reject unpaired / stranger Continuity BLE broadcasts.
+                continue
+            }
+
+            let selectedOwner: BluetoothDeviceIdentity?
+            if matchedOwners.count == 1 {
+                selectedOwner = matchedOwners[0]
+            } else {
+                let connectedMatches = matchedOwners.filter {
+                    liveConnectedIDs.contains($0.canonicalID.lowercased())
+                }
+                selectedOwner = connectedMatches.count == 1 ? connectedMatches[0] : nil
+            }
+
+            var bound = device
+            if let owner = selectedOwner {
+                bound.id = owner.canonicalID
+                if !owner.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    bound.displayName = owner.displayName
+                }
+            } else {
+                // Multiple identical paired models exist and none is uniquely connected: keep a
+                // single model-scoped live ID (never persisted to disk) so RPA rotation cannot multiply cards.
+                bound.id = String(format: "ble:continuity:%04x", modelID)
+            }
+            results.append(bound)
+        }
+
+        return results
     }
 
     // MARK: - Multi-Channel Deduplication & Merging

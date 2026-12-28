@@ -63,6 +63,15 @@ public actor ContinuityBLECollector {
     public static let appleCompanyID: UInt16 = 0x004C
     /// Apple Continuity Proximity Pairing TLV message type (`0x07`).
     public static let proximityPairingMessageType: UInt8 = 0x07
+    /// Required Apple Continuity Proximity Pairing TLV payload byte length (`0x19` = 25 bytes).
+    public static let proximityPairingPayloadLength: Int = 25
+    /// Paired-mode action byte (`payload[0] == 0x01`) for Apple Continuity Proximity Pairing frames.
+    ///
+    /// Rejects setup/unpaired beacons (`0x00`) and non-Proximity-Pairing encrypted Continuity `0x07`
+    /// frames whose random bytes would otherwise be misinterpreted as fake `Apple Audio (0xXXXX)` IDs.
+    public static let proximityPairingPairedAction: UInt8 = 0x01
+    /// Minimum BLE RSSI (`-68 dBm`, desk proximity) required to accept passive Continuity broadcasts.
+    public static let minimumContinuityRSSI: Int = -68
     /// Standard BLE GATT Battery Service UUID (`0x180F`).
     public static let batteryServiceUUIDString = "180F"
     /// Standard BLE GATT Battery Level Characteristic UUID (`0x2A19`).
@@ -147,21 +156,21 @@ public actor ContinuityBLECollector {
     ///
     /// Layout after the 2-byte little-endian Company ID (`4C 00`):
     /// - `tlv[0]`: Type `0x07`
-    /// - `tlv[1]`: Payload length (`>= 7`, typically `0x19` = 25 bytes)
-    /// - `payload[0]`: Action/prefix byte (typically `0x01`)
-    /// - `payload[1...2]`: 16-bit big-endian Apple/Beats model ID
+    /// - `tlv[1]`: Payload length (`0x19` = 25 bytes strictly required)
+    /// - `payload[0]`: Paired-mode action byte (`0x01` strictly required)
+    /// - `payload[1...2]`: 16-bit big-endian known Apple/Beats audio model ID
     /// - `payload[3]`: Status byte (`(status & 0x20) == 0` indicates flipped primary/secondary nibbles)
     /// - `payload[4]`: High/low nibbles encoding Left & Right battery levels (`0...10` → `0...100%`, `0x0F` = absent)
     /// - `payload[5]`: High nibble = charging bitmask (`L`/`R`/`Case`), low nibble = Case battery (`0...10`, `0x0F` = absent)
     /// - `payload[6]`: Lid-open counter
     ///
     /// - Parameter manufacturerData: Raw manufacturer data bytes from a BLE advertisement.
-    /// - Returns: A decoded `ContinuityProximityReading`, or `nil` if the frame is not an Apple `0x07` payload.
+    /// - Returns: A decoded `ContinuityProximityReading`, or `nil` if the frame is not a valid paired Apple audio `0x07` payload.
     public nonisolated static func parseContinuityProximityFrame(
         _ manufacturerData: Data
     ) -> ContinuityProximityReading? {
         let bytes = [UInt8](manufacturerData)
-        guard bytes.count >= 11 else { return nil }
+        guard bytes.count >= 4 + proximityPairingPayloadLength else { return nil }
 
         // Little-endian Apple Company ID 0x004C -> [0x4C, 0x00].
         let companyID = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
@@ -177,8 +186,20 @@ public actor ContinuityBLECollector {
                 break
             }
 
-            if msgType == proximityPairingMessageType && msgLen >= 7 {
+            if msgType == proximityPairingMessageType {
+                guard msgLen == proximityPairingPayloadLength,
+                      bytes[payloadStart] == proximityPairingPairedAction
+                else {
+                    offset = payloadStart + msgLen
+                    continue
+                }
+
                 let modelID = (UInt16(bytes[payloadStart + 1]) << 8) | UInt16(bytes[payloadStart + 2])
+                guard let modelInfo = resolveAppleAudioModel(modelID) else {
+                    offset = payloadStart + msgLen
+                    continue
+                }
+
                 let status = bytes[payloadStart + 3]
                 let batteryLR = bytes[payloadStart + 4]
                 let chargeAndCase = bytes[payloadStart + 5]
@@ -193,19 +214,28 @@ public actor ContinuityBLECollector {
                 let caseRaw = chargeAndCase & 0x0F
                 let chargeMask = (chargeAndCase >> 4) & 0x0F
 
+                // Every battery nibble in a genuine Apple Proximity Pairing frame is 0...10 or 0x0F.
+                guard isValidBatteryNibble(leftRaw),
+                      isValidBatteryNibble(rightRaw),
+                      isValidBatteryNibble(caseRaw)
+                else {
+                    offset = payloadStart + msgLen
+                    continue
+                }
+
                 let leftPct = decodeBatteryNibble(leftRaw)
                 let rightPct = decodeBatteryNibble(rightRaw)
                 let casePct = decodeBatteryNibble(caseRaw)
 
                 guard leftPct != nil || rightPct != nil || casePct != nil else {
-                    return nil
+                    offset = payloadStart + msgLen
+                    continue
                 }
 
                 let isLeftCharging = (chargeMask & (isFlipped ? 0x01 : 0x02)) != 0
                 let isRightCharging = (chargeMask & (isFlipped ? 0x02 : 0x01)) != 0
                 let isCaseCharging = (chargeMask & 0x04) != 0
 
-                let modelInfo = resolveAppleAudioModel(modelID)
                 return ContinuityProximityReading(
                     modelID: modelID,
                     modelName: modelInfo.name,
@@ -223,6 +253,28 @@ public actor ContinuityBLECollector {
             offset = payloadStart + msgLen
         }
         return nil
+    }
+
+    /// Extracts the 16-bit big-endian Continuity model ID from a `ble:continuity:<4hex>...` snapshot ID.
+    ///
+    /// - Parameter id: Snapshot identifier (e.g. `"ble:continuity:1420:<uuid>"`).
+    /// - Returns: Parsed 16-bit model identifier (e.g. `0x1420`), or `nil` if malformed.
+    public nonisolated static func continuityModelID(fromSnapshotID id: String) -> UInt16? {
+        let lower = id.lowercased()
+        guard lower.hasPrefix("ble:continuity:") else { return nil }
+        let remainder = lower.dropFirst("ble:continuity:".count)
+        let modelHex = remainder.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first
+        guard let modelHex, modelHex.count == 4 else { return nil }
+        return UInt16(modelHex, radix: 16)
+    }
+
+    /// Converts a Continuity `0x07` wire-order model ID (e.g. `0x0E20` for AirPods Pro) into the
+    /// host-order Bluetooth Product ID reported by macOS `SPBluetoothDataType` (`0x200E`).
+    ///
+    /// - Parameter modelID: Big-endian 16-bit model identifier extracted from a Continuity `0x07` frame.
+    /// - Returns: Byte-swapped Apple Bluetooth Product ID (`0x20XX`).
+    public nonisolated static func bluetoothProductID(forContinuityModelID modelID: UInt16) -> UInt16 {
+        modelID.byteSwapped
     }
 
     /// Converts an Apple Continuity `0x004C` (Type `0x07`) manufacturer payload directly into a
@@ -288,12 +340,27 @@ public actor ContinuityBLECollector {
         )
     }
 
+    /// Resolves a known 16-bit big-endian Apple/Beats Continuity model ID to its marketing name
+    /// and hardware category, returning `nil` for unknown or non-audio identifiers.
+    ///
+    /// - Parameter modelID: Big-endian 16-bit model identifier extracted from a Continuity `0x07` frame.
+    /// - Returns: Known Apple/Beats model name and category, or `nil` when unrecognized.
+    public nonisolated static func appleAudioModelInfo(
+        for modelID: UInt16
+    ) -> (name: String, category: DeviceCategory)? {
+        resolveAppleAudioModel(modelID)
+    }
+
+    private nonisolated static func isValidBatteryNibble(_ nibble: UInt8) -> Bool {
+        nibble <= 10 || nibble == 0x0F
+    }
+
     private nonisolated static func decodeBatteryNibble(_ nibble: UInt8) -> UInt8? {
         guard nibble <= 10 else { return nil }
         return UInt8(min(Int(nibble) * 10, 100))
     }
 
-    private nonisolated static func resolveAppleAudioModel(_ modelID: UInt16) -> (name: String, category: DeviceCategory) {
+    private nonisolated static func resolveAppleAudioModel(_ modelID: UInt16) -> (name: String, category: DeviceCategory)? {
         switch modelID {
         case 0x0220: return ("AirPods (1st Gen)", .earbuds)
         case 0x0F20: return ("AirPods (2nd Gen)", .earbuds)
@@ -303,6 +370,7 @@ public actor ContinuityBLECollector {
         case 0x0E20: return ("AirPods Pro", .earbuds)
         case 0x1420: return ("AirPods Pro (2nd Gen)", .earbuds)
         case 0x2420: return ("AirPods Pro (2nd Gen, USB-C)", .earbuds)
+        case 0x2720: return ("AirPods Pro (3rd Gen)", .earbuds)
         case 0x0A20: return ("AirPods Max", .headset)
         case 0x1F20: return ("AirPods Max (USB-C)", .headset)
         case 0x0320: return ("Powerbeats3", .earbuds)
@@ -310,6 +378,8 @@ public actor ContinuityBLECollector {
         case 0x0620: return ("Beats Solo3", .headset)
         case 0x0920: return ("Beats Studio3", .headset)
         case 0x0B20: return ("Powerbeats Pro", .earbuds)
+        case 0x1D20: return ("Powerbeats Pro 2", .earbuds)
+        case 0x2020: return ("Powerbeats 4", .earbuds)
         case 0x0C20: return ("Beats Solo Pro", .headset)
         case 0x1020: return ("Beats Flex", .earbuds)
         case 0x1120: return ("Beats Studio Buds", .earbuds)
@@ -318,7 +388,7 @@ public actor ContinuityBLECollector {
         case 0x1720: return ("Beats Studio Pro", .headset)
         case 0x2520: return ("Beats Solo Buds", .earbuds)
         case 0x2620: return ("Beats Solo 4", .headset)
-        default: return ("Apple Audio (\(String(format: "0x%04X", modelID)))", .earbuds)
+        default: return nil
         }
     }
 }
@@ -453,9 +523,9 @@ private final class CoreBluetoothSession: NSObject, CBCentralManagerDelegate, CB
         rssi RSSI: NSNumber
     ) {
         guard !isStopped, !isScanPaused else { return }
-        // Ignore far-away AirPods from neighboring desks (< -78 dBm) to prevent noisy false cards.
+        // Ignore far-away AirPods from neighboring desks/rooms (< -68 dBm) to prevent noisy false cards.
         let rssiValue = RSSI.intValue
-        guard rssiValue != 127, rssiValue >= -78 else { return }
+        guard rssiValue != 127, rssiValue >= ContinuityBLECollector.minimumContinuityRSSI else { return }
 
         guard let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data else {
             return
@@ -471,8 +541,16 @@ private final class CoreBluetoothSession: NSObject, CBCentralManagerDelegate, CB
             return
         }
 
+        // Key by model ID so periodic BLE RPA UUID rotations overwrite in place instead of spawning duplicates.
+        let cacheKey: String
+        if let modelID = ContinuityBLECollector.continuityModelID(fromSnapshotID: snapshot.id) {
+            cacheKey = String(format: "ble:continuity:%04x", modelID)
+        } else {
+            cacheKey = snapshot.id
+        }
+
         cacheLock.lock()
-        continuityByModelOrID[snapshot.id] = snapshot
+        continuityByModelOrID[cacheKey] = snapshot
         cacheLock.unlock()
     }
 
@@ -598,6 +676,18 @@ private final class CoreBluetoothSession: NSObject, CBCentralManagerDelegate, CB
 
     private static func inferCategory(from name: String) -> DeviceCategory {
         let lower = name.lowercased()
+        if lower.contains("pencil") || lower.contains("stylus") || lower.contains("手写笔") {
+            return .other
+        }
+        if lower.contains("iphone") {
+            return .phone
+        }
+        if lower.contains("ipad") {
+            return .tablet
+        }
+        if lower.contains("apple watch") {
+            return .watch
+        }
         if lower.contains("airpods max") || lower.contains("headset") || lower.contains("headphone") {
             return .headset
         }

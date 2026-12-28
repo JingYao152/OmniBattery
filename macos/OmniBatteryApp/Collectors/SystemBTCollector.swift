@@ -30,13 +30,26 @@ public struct BluetoothDeviceIdentity: Sendable, Equatable {
     public let address: String
     /// Optional Bluetooth minor class/appearance string (e.g. `"Headset"`, `"Keyboard"`).
     public let minorType: String?
+    /// Optional USB/Bluetooth SIG Vendor ID parsed from `device_vendorID` (e.g. `0x004C` for Apple).
+    public let vendorID: UInt16?
+    /// Optional Bluetooth Product ID parsed from `device_productID` (e.g. `0x200E` for AirPods Pro).
+    public let productID: UInt16?
 
     /// Creates a `BluetoothDeviceIdentity`.
-    public init(canonicalID: String, displayName: String, address: String, minorType: String?) {
+    public init(
+        canonicalID: String,
+        displayName: String,
+        address: String,
+        minorType: String?,
+        vendorID: UInt16? = nil,
+        productID: UInt16? = nil
+    ) {
         self.canonicalID = canonicalID
         self.displayName = displayName
         self.address = address
         self.minorType = minorType
+        self.vendorID = vendorID
+        self.productID = productID
     }
 }
 
@@ -698,13 +711,19 @@ public actor SystemBTCollector {
 
                         if let rawAddr, !rawAddr.isEmpty {
                             let canonical = canonicalBluetoothID(from: rawAddr, fallbackName: trimmedName)
+                            let vendorID = parseHexOrInteger(attrs["device_vendorID"])
+                                .flatMap { (0...Int(UInt16.max)).contains($0) ? UInt16($0) : nil }
+                            let productID = parseHexOrInteger(attrs["device_productID"])
+                                .flatMap { (0...Int(UInt16.max)).contains($0) ? UInt16($0) : nil }
                             connectedIDs.insert(canonical)
                             pairedIDs.insert(canonical)
                             byCanonicalID[canonical] = BluetoothDeviceIdentity(
                                 canonicalID: canonical,
                                 displayName: trimmedName,
                                 address: rawAddr,
-                                minorType: minor
+                                minorType: minor,
+                                vendorID: vendorID,
+                                productID: productID
                             )
                         }
                     }
@@ -723,6 +742,10 @@ public actor SystemBTCollector {
                         }
                         let minor = (attrs["device_minorType"] as? String)?
                             .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let vendorID = parseHexOrInteger(attrs["device_vendorID"])
+                            .flatMap { (0...Int(UInt16.max)).contains($0) ? UInt16($0) : nil }
+                        let productID = parseHexOrInteger(attrs["device_productID"])
+                            .flatMap { (0...Int(UInt16.max)).contains($0) ? UInt16($0) : nil }
                         let canonical = canonicalBluetoothID(from: rawAddr, fallbackName: trimmedName)
                         pairedIDs.insert(canonical)
                         if byCanonicalID[canonical] == nil {
@@ -730,7 +753,9 @@ public actor SystemBTCollector {
                                 canonicalID: canonical,
                                 displayName: trimmedName,
                                 address: rawAddr,
-                                minorType: minor
+                                minorType: minor,
+                                vendorID: vendorID,
+                                productID: productID
                             )
                         }
                     }

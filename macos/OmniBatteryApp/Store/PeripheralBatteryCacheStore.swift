@@ -106,8 +106,12 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
     private let autoPersist: Bool
     private var entriesByKey: [String: CachedPeripheralEntry] = [:]
     private var lastFlushedUnix: UInt64 = 0
+    private var needsLegacyCompactionFlush: Bool = false
 
     /// Creates a `PeripheralBatteryCacheStore` and loads any valid on-disk `peripheral-cache.v1.json`.
+    ///
+    /// Legacy ephemeral `ble:continuity:*` entries persisted by earlier builds are purged immediately
+    /// on load and compacted out of `peripheral-cache.v1.json` on the first reconciliation pass.
     ///
     /// - Parameters:
     ///   - fileURL: Backing JSON file URL (defaults to `AppGroupStore.containerURL()/peripheral-cache.v1.json`).
@@ -119,7 +123,9 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
         self.fileURL = fileURL
         self.autoPersist = autoPersist
         if autoPersist, let url = fileURL {
-            self.entriesByKey = Self.loadEntries(from: url)
+            let loaded = Self.loadEntries(from: url)
+            self.entriesByKey = loaded.entries
+            self.needsLegacyCompactionFlush = loaded.prunedLegacyEntries
         }
     }
 
@@ -129,12 +135,16 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
     }
 
     /// Evaluates whether `device` belongs to a wireless Bluetooth or external 2.4GHz headset channel
-    /// managed by `PeripheralBatteryCacheStore` (excluding internal Mac/UPS, Rust `hid-cache`, and `idevice`).
+    /// managed by `PeripheralBatteryCacheStore` (excluding internal Mac/UPS, Rust `hid-cache`,
+    /// `idevice`, and unbound ephemeral `ble:continuity:*` advertisements).
     ///
     /// - Parameter device: Candidate hardware snapshot.
     /// - Returns: `true` if `device` carries a verified wireless peripheral reading eligible for caching.
     public static func isCacheEligible(_ device: UnifiedDeviceSnapshot) -> Bool {
         guard device.hasKnownReading, (0...100).contains(device.capacityPct) else {
+            return false
+        }
+        if isEphemeralContinuityEntry(id: device.id, sourceDriver: device.sourceDriver) {
             return false
         }
         if device.sourceDriver.hasPrefix("hub_core::")
@@ -148,6 +158,19 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
             return true
         }
         if device.sourceDriver.hasPrefix("external::headsetcontrol") {
+            return true
+        }
+        return false
+    }
+
+    /// Tests whether `(id, sourceDriver)` represents an unbound ephemeral Continuity BLE broadcast
+    /// (`ble:continuity:*` or `macos::ContinuityBLE` without a verified canonical `bt:<mac>` ID)
+    /// that must never be persisted for 72 hours.
+    public static func isEphemeralContinuityEntry(id: String, sourceDriver: String) -> Bool {
+        if id.lowercased().hasPrefix("ble:continuity:") {
+            return true
+        }
+        if sourceDriver == "macos::ContinuityBLE" && !isCanonicalBluetoothMACID(id) {
             return true
         }
         return false
@@ -199,8 +222,13 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
         var mutatedStructureOrValue = false
         var touchedTimestamp = false
 
-        // 1. Prune expired (> 72h) or explicitly unpaired Bluetooth MAC entries first.
+        // 1. Prune expired (> 72h), legacy unbound `ble:continuity:*`, or explicitly unpaired Bluetooth MAC entries first.
         for (key, entry) in Array(entriesByKey) {
+            if Self.isEphemeralContinuityEntry(id: entry.id, sourceDriver: entry.sourceDriver) {
+                entriesByKey.removeValue(forKey: key)
+                mutatedStructureOrValue = true
+                continue
+            }
             let age = nowUnix >= entry.lastUpdatedUnix ? (nowUnix - entry.lastUpdatedUnix) : 0
             if age > Self.maxRetentionSeconds {
                 entriesByKey.removeValue(forKey: key)
@@ -336,8 +364,11 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
         }
 
         let throttleElapsed = nowUnix >= lastFlushedUnix + Self.unchangedFlushIntervalSeconds
-        if autoPersist && fileURL != nil && (mutatedStructureOrValue || (touchedTimestamp && throttleElapsed)) {
+        if autoPersist && fileURL != nil
+            && (mutatedStructureOrValue || needsLegacyCompactionFlush || (touchedTimestamp && throttleElapsed))
+        {
             lastFlushedUnix = nowUnix
+            needsLegacyCompactionFlush = false
             archiveToFlush = PeripheralBatteryCacheArchive(
                 schemaVersion: PeripheralBatteryCacheArchive.currentSchemaVersion,
                 updatedAtUnix: nowUnix,
@@ -356,6 +387,16 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
     // MARK: - Cross-Channel Matching & Atomic I/O Helpers
 
     private func findMatchingCacheKey(for liveDevice: UnifiedDeviceSnapshot) -> String? {
+        // Unbound ephemeral `ble:continuity:*` advertisements must never hijack or suppress
+        // a paired `bt:<mac>` cache entry; verified Continuity readings are already bound to
+        // their canonical `bt:<mac>` identity upstream by `BatteryDashboardStore`.
+        guard !Self.isEphemeralContinuityEntry(
+            id: liveDevice.id,
+            sourceDriver: liveDevice.sourceDriver
+        ) else {
+            return nil
+        }
+
         let exactKey = liveDevice.id.lowercased()
         if entriesByKey[exactKey] != nil {
             return exactKey
@@ -368,25 +409,6 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
                    Self.normalizedAlphanumeric(entry.displayName) == liveNormName
                 {
                     return key
-                }
-            }
-        }
-
-        if liveDevice.sourceDriver == "macos::ContinuityBLE",
-           (liveDevice.category == .earbuds || liveDevice.category == .headset)
-        {
-            let token = Self.audioFamilyToken(for: liveNormName)
-            if !token.isEmpty {
-                let candidates = entriesByKey.keys.filter { key in
-                    guard let entry = entriesByKey[key],
-                          Self.areCategoriesCompatible(entry.category, liveDevice.category)
-                    else {
-                        return false
-                    }
-                    return Self.normalizedAlphanumeric(entry.displayName).contains(token)
-                }
-                if candidates.count == 1 {
-                    return candidates[0]
                 }
             }
         }
@@ -409,15 +431,6 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
             .joined()
     }
 
-    private static func audioFamilyToken(for normalizedName: String) -> String {
-        if normalizedName.contains("airpodspro") { return "airpodspro" }
-        if normalizedName.contains("airpodsmax") { return "airpodsmax" }
-        if normalizedName.contains("airpods") { return "airpods" }
-        if normalizedName.contains("powerbeats") { return "powerbeats" }
-        if normalizedName.contains("beats") { return "beats" }
-        return ""
-    }
-
     private func persistAtomically(_ archive: PeripheralBatteryCacheArchive, to url: URL) {
         ioLock.lock()
         defer { ioLock.unlock() }
@@ -431,15 +444,22 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
         }
     }
 
-    private static func loadEntries(from url: URL) -> [String: CachedPeripheralEntry] {
+    private static func loadEntries(
+        from url: URL
+    ) -> (entries: [String: CachedPeripheralEntry], prunedLegacyEntries: Bool) {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(PeripheralBatteryCacheArchive.self, from: data),
               decoded.schemaVersion == PeripheralBatteryCacheArchive.currentSchemaVersion
         else {
-            return [:]
+            return ([:], false)
         }
         var normalized: [String: CachedPeripheralEntry] = [:]
+        var prunedLegacyEntries = false
         for (_, entry) in decoded.entriesByDeviceID {
+            if isEphemeralContinuityEntry(id: entry.id, sourceDriver: entry.sourceDriver) {
+                prunedLegacyEntries = true
+                continue
+            }
             let key = entry.id.lowercased()
             normalized[key] = CachedPeripheralEntry(
                 id: entry.id,
@@ -454,6 +474,6 @@ public final class PeripheralBatteryCacheStore: @unchecked Sendable {
                 lastUpdatedUnix: entry.lastUpdatedUnix
             )
         }
-        return normalized
+        return (normalized, prunedLegacyEntries)
     }
 }
