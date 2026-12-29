@@ -3095,6 +3095,76 @@ private enum OmniBatteryBehaviorTests {
         print("[PASS] testContinuityBLEStrictParserPairedOwnershipAndGhostCachePurge")
     }
 
+    /// 25. Verifies `MacPowerCollector.resolveInternalChargingState` requires confirmed external
+    /// power before emitting `.full` so an unplugged 100% MacBook with a latched `FullyCharged`
+    /// hardware flag never displays a charging bolt badge.
+    private static func testMacInternalFullyChargedRequiresExternalPower() {
+        let unpluggedLatchedFull = MacBatteryDiagnostics(
+            healthPercent: 98.0,
+            cycleCount: 120,
+            nominalChargeCapacityMah: 5000,
+            designCapacityMah: 5100,
+            voltageMv: 12550,
+            isExternalConnected: false,
+            isCharging: false,
+            isFullyCharged: true,
+            adapterWatts: nil
+        )
+        expect(
+            MacPowerCollector.resolveInternalChargingState(
+                smartBattery: unpluggedLatchedFull,
+                isChargingIOPS: false,
+                isChargedIOPS: true,
+                onAC: false
+            ) == .discharging,
+            "Unplugged internal battery with latched FullyCharged=true must report .discharging, not .full"
+        )
+
+        let pluggedFull = MacBatteryDiagnostics(
+            healthPercent: 98.0,
+            cycleCount: 120,
+            nominalChargeCapacityMah: 5000,
+            designCapacityMah: 5100,
+            voltageMv: 12600,
+            isExternalConnected: true,
+            isCharging: false,
+            isFullyCharged: true,
+            adapterWatts: 67
+        )
+        expect(
+            MacPowerCollector.resolveInternalChargingState(
+                smartBattery: pluggedFull,
+                isChargingIOPS: false,
+                isChargedIOPS: true,
+                onAC: true
+            ) == .full,
+            "Plugged-in internal battery with ExternalConnected=true and FullyCharged=true must report .full"
+        )
+
+        let activelyCharging = MacBatteryDiagnostics(
+            healthPercent: 98.0,
+            cycleCount: 120,
+            nominalChargeCapacityMah: 5000,
+            designCapacityMah: 5100,
+            voltageMv: 12400,
+            isExternalConnected: true,
+            isCharging: true,
+            isFullyCharged: false,
+            adapterWatts: 67
+        )
+        expect(
+            MacPowerCollector.resolveInternalChargingState(
+                smartBattery: activelyCharging,
+                isChargingIOPS: true,
+                isChargedIOPS: false,
+                onAC: true
+            ) == .charging,
+            "Actively charging internal battery must report .charging"
+        )
+
+        print("[PASS] testMacInternalFullyChargedRequiresExternalPower")
+    }
+
     static func runAll() async {
         testShouldReloadWidgetOnHasKnownReadingWake()
         await testColdStartFirstFrameAbsorptionOrder()
@@ -3121,11 +3191,12 @@ private enum OmniBatteryBehaviorTests {
             try testUnsignedAppGroupRealHomeResolutionAndLanguageMirrorHelper()
             testRustSnapshotSyncFingerprintChangeDetection()
             try testContinuityBLEStrictParserPairedOwnershipAndGhostCachePurge()
+            testMacInternalFullyChargedRequiresExternalPower()
         } catch {
             fputs("[FAIL] Behavioral test threw: \(error)\n", stderr)
             exit(1)
         }
-        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (24/24).")
+        print("ALL SWIFT 6 BEHAVIOR TESTS PASSED (25/25).")
     }
 }
 

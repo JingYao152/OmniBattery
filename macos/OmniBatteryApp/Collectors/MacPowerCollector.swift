@@ -157,13 +157,12 @@ public actor MacPowerCollector {
 
             let chargingState: ChargingState
             if isInternal, let diag = smartBattery {
-                if diag.isFullyCharged || (isChargedIOPS && (diag.isExternalConnected || onAC)) {
-                    chargingState = .full
-                } else if diag.isCharging || isChargingIOPS {
-                    chargingState = .charging
-                } else {
-                    chargingState = .discharging
-                }
+                chargingState = Self.resolveInternalChargingState(
+                    smartBattery: diag,
+                    isChargingIOPS: isChargingIOPS,
+                    isChargedIOPS: isChargedIOPS,
+                    onAC: onAC
+                )
             } else {
                 if isChargedIOPS && onAC {
                     chargingState = .full
@@ -258,6 +257,38 @@ public actor MacPowerCollector {
             isFullyCharged: isFullyCharged,
             adapterWatts: adapterWatts
         )
+    }
+
+    /// Resolves the normalized `ChargingState` for an internal Mac battery from combined
+    /// `AppleSmartBattery` IORegistry and `IOPowerSources` flags.
+    ///
+    /// `AppleSmartBattery`'s `FullyCharged` hardware flag can stay latched `true` after unplugging
+    /// while the battery remains at 100%, so `.full` is only emitted when external power or active
+    /// charging is confirmed (`isExternalConnected || onAC || isCharging || isChargingIOPS`).
+    ///
+    /// - Parameters:
+    ///   - smartBattery: Parsed `AppleSmartBattery` IORegistry telemetry.
+    ///   - isChargingIOPS: `kIOPSIsChargingKey` boolean from `IOPowerSources`.
+    ///   - isChargedIOPS: `kIOPSIsChargedKey` boolean from `IOPowerSources`.
+    ///   - onAC: `true` when `kIOPSPowerSourceStateKey == kIOPSACPowerValue`.
+    /// - Returns: Normalized `ChargingState` (`.full`, `.charging`, or `.discharging`).
+    public nonisolated static func resolveInternalChargingState(
+        smartBattery: MacBatteryDiagnostics,
+        isChargingIOPS: Bool,
+        isChargedIOPS: Bool,
+        onAC: Bool
+    ) -> ChargingState {
+        let onExternalPower = smartBattery.isExternalConnected
+            || onAC
+            || smartBattery.isCharging
+            || isChargingIOPS
+        if onExternalPower && (smartBattery.isFullyCharged || isChargedIOPS) {
+            return .full
+        }
+        if smartBattery.isCharging || isChargingIOPS {
+            return .charging
+        }
+        return .discharging
     }
 
     private nonisolated static func queryAppleSmartBattery() -> MacBatteryDiagnostics? {

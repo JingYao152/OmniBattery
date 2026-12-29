@@ -1235,14 +1235,19 @@ fn resolve_ios_charging_state(
         .and_then(parse_plist_bool);
     let external_connected = dict.get("ExternalConnected").and_then(parse_plist_bool);
 
-    if fully_charged == Some(true)
-        || (capacity_pct >= 100
-            && (is_charging == Some(true) || external_connected == Some(true)))
-    {
+    // On iOS / iPadOS / watchOS (`AppleSmartBattery` IORegistry and `com.apple.mobile.battery`),
+    // `FullyCharged` is a gas-gauge cell latch that remains `true` after unplugging while the
+    // battery is still at 100%. Because `ChargingState::Full` represents an active external-power
+    // state across OmniBattery (bolt badge, charge-complete alerts, discharge history reset),
+    // only report `Full` when external power is confirmed (`ExternalConnected == true` or
+    // `IsCharging == true`).
+    let on_external_power = external_connected == Some(true) || is_charging == Some(true);
+
+    if on_external_power && (fully_charged == Some(true) || capacity_pct >= 100) {
         ChargingState::Full
     } else if is_charging == Some(true) {
         ChargingState::Charging
-    } else if is_charging == Some(false) {
+    } else if is_charging == Some(false) || external_connected == Some(false) {
         ChargingState::Discharging
     } else {
         ChargingState::Unknown
@@ -3674,6 +3679,7 @@ mod tests {
             "GasGauge": {
                 "CurrentCapacity": 100,
                 "Voltage": 999_999,
+                "ExternalConnected": true,
                 "FullyCharged": true
             }
         });
@@ -3681,6 +3687,106 @@ mod tests {
         assert_eq!(parsed_full.capacity_pct, 100);
         assert_eq!(parsed_full.voltage_mv, None);
         assert_eq!(parsed_full.charging_state, ChargingState::Full);
+    }
+
+    #[test]
+    fn ios_parser_requires_external_power_for_fully_charged_state() {
+        // Real iPadOS/iOS `com.apple.mobile.battery` payload after unplugging at 100%:
+        // the gas gauge still latches `FullyCharged = true` while `ExternalConnected = false`
+        // and `BatteryIsCharging = false`. Must report `Discharging` (never `Full` / bolt badge).
+        let unplugged_lockdown = json!({
+            "BatteryCurrentCapacity": 100,
+            "BatteryIsCharging": false,
+            "ExternalChargeCapable": false,
+            "ExternalConnected": false,
+            "FullyCharged": true,
+            "GasGaugeCapability": true,
+            "HasBattery": true
+        });
+        let parsed_unplugged = parse_lockdown_battery_json(&unplugged_lockdown).unwrap();
+        assert_eq!(parsed_unplugged.capacity_pct, 100);
+        assert_eq!(parsed_unplugged.charging_state, ChargingState::Discharging);
+
+        // `AppleSmartBattery` IORegistry payload unplugged at 100% with latched `FullyCharged`.
+        let unplugged_ioreg = json!({
+            "CurrentCapacity": 100,
+            "Voltage": 4240,
+            "IsCharging": false,
+            "ExternalConnected": false,
+            "FullyCharged": true
+        });
+        let parsed_ioreg = parse_diagnostics_battery_json(&unplugged_ioreg).unwrap();
+        assert_eq!(parsed_ioreg.capacity_pct, 100);
+        assert_eq!(parsed_ioreg.voltage_mv, Some(4240));
+        assert_eq!(parsed_ioreg.charging_state, ChargingState::Discharging);
+
+        // `ExternalConnected = false` without an explicit `IsCharging` key must also discharge.
+        let unplugged_no_charging_key = json!({
+            "CurrentCapacity": 100,
+            "ExternalConnected": false,
+            "FullyCharged": true
+        });
+        assert_eq!(
+            parse_diagnostics_battery_json(&unplugged_no_charging_key)
+                .unwrap()
+                .charging_state,
+            ChargingState::Discharging
+        );
+
+        // Without external-power confirmation (`ExternalConnected` / `IsCharging` both absent),
+        // `FullyCharged = true` alone must not fabricate an external-power `Full` state.
+        let ambiguous_full = json!({
+            "CurrentCapacity": 100,
+            "FullyCharged": true
+        });
+        assert_eq!(
+            parse_diagnostics_battery_json(&ambiguous_full)
+                .unwrap()
+                .charging_state,
+            ChargingState::Unknown
+        );
+
+        // Plugged-in at 100% (trickle/done) and plugged-in at 80% Charge Limit (`FullyCharged = true`)
+        // both confirm external power and report `ChargingState::Full`.
+        let plugged_full_100 = json!({
+            "BatteryCurrentCapacity": 100,
+            "BatteryIsCharging": false,
+            "ExternalConnected": true,
+            "FullyCharged": true
+        });
+        assert_eq!(
+            parse_lockdown_battery_json(&plugged_full_100)
+                .unwrap()
+                .charging_state,
+            ChargingState::Full
+        );
+
+        let plugged_charge_limit_80 = json!({
+            "BatteryCurrentCapacity": 80,
+            "BatteryIsCharging": false,
+            "ExternalConnected": true,
+            "FullyCharged": true
+        });
+        assert_eq!(
+            parse_lockdown_battery_json(&plugged_charge_limit_80)
+                .unwrap()
+                .charging_state,
+            ChargingState::Full
+        );
+
+        // Plugged-in at 100% while still topping off (`IsCharging = true`, `FullyCharged = false`).
+        let plugged_topping_off = json!({
+            "BatteryCurrentCapacity": 100,
+            "BatteryIsCharging": true,
+            "ExternalConnected": true,
+            "FullyCharged": false
+        });
+        assert_eq!(
+            parse_lockdown_battery_json(&plugged_topping_off)
+                .unwrap()
+                .charging_state,
+            ChargingState::Full
+        );
     }
 
     #[test]
