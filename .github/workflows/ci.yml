@@ -17,6 +17,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  governance-verify:
+    name: Governance & Brain Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify Poteto governance and brain integrity
+        run: ./scripts/check-brain-integrity.sh --mode project
+
   build-and-verify:
     name: macOS 15 Presubmit, Universal Build & Preflight Gate
     runs-on: macos-15
@@ -44,7 +59,7 @@ jobs:
           fi
           openspec --version
 
-      - name: Run Google SWE 6-gate presubmit suite
+      - name: Run Google SWE 8-gate presubmit suite
         run: ./scripts/verify-all.sh
 
       - name: Build Universal unsigned Release (.zip + .dmg)
