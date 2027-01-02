@@ -1,0 +1,57 @@
+# AUTO-GENERATED FROM OWNERS.md BY scripts/sync-codeowners.py
+# DO NOT EDIT MANUALLY — update OWNERS.md and run `just sync-owners` (or `./scripts/sync-codeowners.py --write`).
+
+# Default repository owners
+* @JingYao152
+
+# 1. Parallel Module Seams (from OWNERS.md)
+# Lane: lane-a-hid-24g-drivers
+/crates/hub-core-fork/ @JingYao152
+/scripts/probe-local-devices.rs @JingYao152
+# Lane: lane-b-idevice-live-poller
+/crates/omnibattery-core/src/ @JingYao152
+# Lane: lane-c-macos-power-bt-store
+/macos/OmniBatteryApp/Collectors/ @JingYao152
+/macos/OmniBatteryApp/Bridge/ @JingYao152
+/macos/OmniBatteryApp/Notifications/ @JingYao152
+/macos/OmniBatteryApp/Store/ @JingYao152
+/macos/Tests/ @JingYao152
+# Lane: lane-d-apple-hig-experience
+/macos/Shared/DesignSystem/ @JingYao152
+/macos/Shared/History/ @JingYao152
+/macos/OmniBatteryApp/Views/ @JingYao152
+/macos/OmniBatteryWidget/ @JingYao152
+# Lane: lane-docs-packaging
+/openspec/changes/ @JingYao152
+/openspec/specs/ @JingYao152
+/docs/ @JingYao152
+/packaging/ @JingYao152
+/site/ @JingYao152
+
+# 2. Governance & Engineering Workflow Root Surfaces
+/AGENTS.md @JingYao152
+/OWNERS.md @JingYao152
+/.github/ @JingYao152
+/.githooks/ @JingYao152
+/brain/ @JingYao152
+/.agents/ @JingYao152
+/justfile @JingYao152
+/Justfile @JingYao152
+/scripts/check-brain-integrity.sh @JingYao152
+/scripts/agent-lane.sh @JingYao152
+/scripts/sync-codeowners.py @JingYao152
+
+# 3. Frozen Shared Contracts (Last-match-wins; GembridgeCF lease + owner review required)
+/crates/omnibattery-core/include/omnibattery_core.h @JingYao152
+/crates/omnibattery-core/include/module.modulemap @JingYao152
+/macos/Shared/UnifiedBatteryModels.swift @JingYao152
+/macos/Shared/AppGroupStore.swift @JingYao152
+/Cargo.toml @JingYao152
+/Cargo.lock @JingYao152
+/deny.toml @JingYao152
+/macos/project.yml @JingYao152
+/macos/OmniBatteryApp/Info.plist @JingYao152
+/macos/OmniBatteryApp/OmniBatteryApp.entitlements @JingYao152
+/macos/OmniBatteryWidget/Info.plist @JingYao152
+/macos/OmniBatteryWidget/OmniBatteryWidget.entitlements @JingYao152
+/openspec/config.yaml @JingYao152

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deterministic governance, brain wikilink, core skill, and de-Claude integrity checker.
+# Deterministic Poteto v3 governance, brain wikilink, core skill, Git hooks, CODEOWNERS, and de-Claude integrity checker.
+# POTETO_TEMPLATE_VERSION=3
 # Requires: Python 3.10+
 # Usage:
 #   ./scripts/check-brain-integrity.sh [--mode project|template] [--root /path/to/dir]
@@ -33,6 +34,7 @@ python3 - "${ROOT_DIR}" "${MODE}" <<'PY'
 import os
 import posixpath
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -194,7 +196,58 @@ snap = root / ".agents/skills/meditate/scripts/snapshot.sh"
 if snap.is_file() and not os.access(snap, os.X_OK):
     errors.append("meditate/scripts/snapshot.sh is not executable (expected chmod +x)")
 
-# Scan all text files inside the 7 core skill dirs + AGENTS file for host lock-in
+# Poteto v3 template & installed hook/CODEOWNERS checks
+hook_names = [".githooks/pre-commit", ".githooks/commit-msg", ".githooks/pre-push"]
+if mode == "template":
+    v3_required_files = [
+        *hook_names,
+        "OWNERS.md.tmpl",
+        "justfile.tmpl",
+        ".github/pull_request_template.md",
+        "scripts/agent-lane.sh",
+        "scripts/apply-template.sh",
+        "scripts/check-brain-integrity.sh",
+        "scripts/sync-codeowners.py",
+    ]
+    v3_exec_files = [
+        *hook_names,
+        "scripts/agent-lane.sh",
+        "scripts/apply-template.sh",
+        "scripts/check-brain-integrity.sh",
+        "scripts/sync-codeowners.py",
+    ]
+    for rel in v3_required_files:
+        p = root / rel
+        if p.is_symlink() or not p.is_file() or not is_within(p, root):
+            errors.append(f"Missing or invalid v3 template asset: {rel}")
+        elif not p.read_text(encoding="utf-8", errors="strict").strip():
+            errors.append(f"Empty v3 template asset: {rel}")
+    for rel in v3_exec_files:
+        p = root / rel
+        if p.is_file() and not os.access(p, os.X_OK):
+            errors.append(f"Template script/hook is not executable (expected chmod +x): {rel}")
+
+    sync_co = root / "scripts/sync-codeowners.py"
+    if sync_co.is_file():
+        st = subprocess.run([sys.executable, str(sync_co), "--self-test"], capture_output=True, text=True)
+        if st.returncode != 0:
+            errors.append(f"sync-codeowners.py --self-test failed: {st.stderr.strip() or st.stdout.strip()}")
+else:
+    if (root / ".githooks").is_dir():
+        for rel in hook_names:
+            hp = root / rel
+            if not hp.is_file() or hp.is_symlink() or not is_within(hp, root):
+                errors.append(f"Missing or invalid git hook in .githooks/: {rel}")
+            elif not os.access(hp, os.X_OK):
+                errors.append(f"Git hook is not executable (expected chmod +x): {rel}")
+
+    sync_co = root / "scripts/sync-codeowners.py"
+    if sync_co.is_file() and (root / "OWNERS.md").is_file() and (root / ".github/CODEOWNERS").is_file():
+        co = subprocess.run([sys.executable, str(sync_co), "--check", "--root", str(root)], capture_output=True, text=True)
+        if co.returncode != 0:
+            errors.append(f"CODEOWNERS drift: {co.stderr.strip() or co.stdout.strip()}")
+
+# Scan all text files inside the 7 core skill dirs + AGENTS/OWNERS files for host lock-in
 forbidden_patterns = [
     (r"~/\.claude/", "Hardcoded ~/.claude/ path"),
     (r"\.claude/skills/", "Hardcoded .claude/skills/ directory"),
@@ -215,6 +268,9 @@ for sdir in core_skill_dirs:
                 scan_targets.append(p)
 if agents_file.is_file() and not agents_file.is_symlink():
     scan_targets.append(agents_file)
+owners_file = root / ("OWNERS.md.tmpl" if mode == "template" else "OWNERS.md")
+if owners_file.is_file() and not owners_file.is_symlink():
+    scan_targets.append(owners_file)
 
 for target in scan_targets:
     rel = target.relative_to(root).as_posix()
@@ -229,10 +285,16 @@ for target in scan_targets:
             errors.append(f"Forbidden host lock-in ({label}) in {rel}:{line_no}")
 
 if errors:
-    print(f"[FAIL] Poteto governance & brain integrity check failed (mode={mode}):", file=sys.stderr)
+    print(f"[FAIL] Poteto v3 governance & brain integrity check failed (mode={mode}):", file=sys.stderr)
     for err in errors:
         print(f"  - {err}", file=sys.stderr)
     sys.exit(1)
 
-print(f"[OK] Poteto governance & brain integrity passed (mode={mode}, {len(md_files)} brain files, 0 broken links, 0 orphans, 7 core skills clean).")
+v3_extras = []
+if (root / ".githooks").is_dir():
+    v3_extras.append("3 git hooks")
+if mode == "template" or (root / ".github/CODEOWNERS").is_file():
+    v3_extras.append("CODEOWNERS compiler")
+extra_str = (", " + ", ".join(v3_extras)) if v3_extras else ""
+print(f"[OK] Poteto v3 governance & brain integrity passed (mode={mode}, {len(md_files)} brain files, 0 broken links, 0 orphans, 7 core skills clean{extra_str}).")
 PY
